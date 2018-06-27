@@ -1,1 +1,4 @@
+#PATH/sbin/named
+nic #
+ iptables -F
 
