@@ -1,3 +1,13 @@
+libreswan (3.29-2) unstable; urgency=medium
+
+  * Release to unstable
+  * fix up more upstream orthography
+  * standards-version: bump to 4.4.0 (no changes needed
+  * change lintian override of spelling-error-in-copyright to match new
+    reporting
+
+ -- Daniel Kahn Gillmor <dkg@fifthhorseman.net>  Mon, 19 Aug 2019 18:57:33 -0400
+
 libreswan (3.29-1) experimental; urgency=medium
 
   * New upstream release
@@ -19,6 +29,19 @@ libreswan (3.28-1) experimental; urgency=medium
   * d/copyright: lib/libswan/{tto,ip}range.c were merged into ip_range.c
 
  -- Daniel Kahn Gillmor <dkg@fifthhorseman.net>  Tue, 11 Jun 2019 07:23:45 +0100
+
+libreswan (3.27-6) unstable; urgency=medium
+
+  * fix CVE-2019-10155 (closes: #930338)
+
+ -- Daniel Kahn Gillmor <dkg@fifthhorseman.net>  Mon, 10 Jun 2019 23:04:05 +0100
+
+libreswan (3.27-5) unstable; urgency=medium
+
+  * fix CVE-2019-12312 (Closes: #929916)
+  * bump Standards-Version to 4.3.0 (no changes needed)
+
+ -- Daniel Kahn Gillmor <dkg@fifthhorseman.net>  Mon, 03 Jun 2019 19:36:16 -0400
 
 libreswan (3.27-4) unstable; urgency=medium
 
