@@ -22,11 +22,11 @@ endif
 CV25519_AVAILABILITY=$(shell if grep -q SEC_OID_CURVE25519 /usr/include/nss/secoidt.h; then echo true; else echo false; fi)
 
 override_dh_auto_build:
-	$(MAKE) programs \
+	dh_auto_build -- programs \
 		ARCH=$(DEB_HOST_ARCH) \
 		IPSECVERSION=$(DEB_VERSION_UPSTREAM) \
 		INC_USRLOCAL=/usr \
-		FINALLIBEXECDIR=/usr/lib/ipsec \
+		FINALLIBEXECDIR=/usr/libexec/ipsec \
 		INC_MANDIR=share/man \
 		FINALNSSDIR=/var/lib/ipsec/nss \
 		USE_LDAP=true \
@@ -45,7 +45,7 @@ override_dh_auto_install-arch:
 	$(MAKE) install \
 		ARCH=$(DEB_HOST_ARCH) \
 		INC_USRLOCAL=/usr \
-		FINALLIBEXECDIR=/usr/lib/ipsec \
+		FINALLIBEXECDIR=/usr/libexec/ipsec \
 		INC_MANDIR=share/man \
 		FINALNSSDIR=/var/lib/ipsec/nss \
 		USE_KLIPS=false \
@@ -53,5 +53,5 @@ override_dh_auto_install-arch:
 
 override_dh_auto_test:
 ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
-	echo "Skip dh_auto_test"
+	debian/tests/cryptocheck
 endif
