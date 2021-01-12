@@ -24,7 +24,7 @@ east #
  /testing/pluto/bin/wait-until-pluto-started
 east #
  ipsec auto --add westnet-eastnet-x509
-002 added connection description "westnet-eastnet-x509"
+002 added IKEv2 connection "westnet-eastnet-x509"
 east #
  echo "initdone"
 initdone
@@ -38,4 +38,5 @@ east #
  ../bin/check-for-core.sh
 east #
  if [ -f /sbin/ausearch ]; then ausearch -r -m avc -ts recent ; fi
-
+east #
+ 

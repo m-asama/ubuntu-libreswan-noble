@@ -6,7 +6,7 @@ east #
  /testing/pluto/bin/wait-until-pluto-started
 east #
  ipsec auto --add road-east-vti
-002 added connection description "road-east-vti"
+002 added IKEv1 connection "road-east-vti"
 east #
  echo "initdone"
 initdone
@@ -22,4 +22,5 @@ east #
  ../bin/check-for-core.sh
 east #
  if [ -f /sbin/ausearch ]; then ausearch -r -m avc -ts recent ; fi
-
+east #
+ 

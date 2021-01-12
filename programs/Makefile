@@ -1,5 +1,3 @@
-# Makefile for the KLIPS interface utilities
-#
 # Copyright (C) 1998, 1999  Henry Spencer.
 # Copyright (C) 1999, 2000, 2001  Richard Guy Briggs
 # Copyright (C) 2012 Paul Wouters <paul@libreswan.org>
@@ -22,31 +20,42 @@ include $(top_srcdir)/Makefile.inc
 
 SUBDIRS=
 
-SUBDIRS+=pluto
-SUBDIRS+=whack
-SUBDIRS+=proc addconn
-SUBDIRS+=configs _plutorun _stackmanager
-SUBDIRS+=_secretcensor _updown _unbound-hook
-SUBDIRS+=auto barf verify show ipsec look newhostkey
-SUBDIRS+=rsasigkey setup showhostkey
-SUBDIRS+=readwriteconf
-SUBDIRS+=_import_crl
-SUBDIRS+=algparse
-SUBDIRS+=cavp
-SUBDIRS+=letsencrypt
+SUBDIRS += pluto
+SUBDIRS += whack
+SUBDIRS += addconn
+SUBDIRS += _plutorun
+SUBDIRS += _stackmanager
+SUBDIRS += _secretcensor
+SUBDIRS += _updown
+SUBDIRS += _unbound-hook
+SUBDIRS += auto
+SUBDIRS += barf
+SUBDIRS += verify
+SUBDIRS += show
+SUBDIRS += ipsec
+SUBDIRS += look
+SUBDIRS += newhostkey
+SUBDIRS += rsasigkey
+SUBDIRS += setup
+SUBDIRS += showhostkey
+SUBDIRS += newhostkey
+SUBDIRS += readwriteconf
+SUBDIRS += _import_crl
+SUBDIRS += algparse
+SUBDIRS += cavp
+SUBDIRS += letsencrypt
 
 ifeq ($(USE_PORTEXCLUDES),true)
-SUBDIRS+=portexcludes
+SUBDIRS += portexcludes
 endif
 
-ifeq ($(USE_KLIPS),true)
-SUBDIRS+= _updown.klips eroute klipsdebug pf_key spi spigrp tncfg
+ifeq ($(USE_XFRM),true)
+SUBDIRS +=  _updown.xfrm
 endif
-ifeq ($(USE_NETKEY),true)
-SUBDIRS+= _updown.netkey
-endif
+
 ifeq ($(USE_BSDKAME),true)
-SUBDIRS+=_realsetup.bsd _updown.bsdkame
+SUBDIRS += _realsetup.bsd
+SUBDIRS += _updown.bsdkame
 endif
 
-include $(top_srcdir)/mk/subdirs.mk
+include $(top_srcdir)/mk/targets.mk

@@ -7,7 +7,7 @@ east #
  /testing/pluto/bin/wait-until-pluto-started
 east #
  ipsec auto --add east
-002 added connection description "east"
+002 added IKEv2 connection "east"
 east #
  ipsec whack --impair revival
 east #
@@ -33,4 +33,5 @@ east #
  ../bin/check-for-core.sh
 east #
  if [ -f /sbin/ausearch ]; then ausearch -r -m avc -ts recent ; fi
-
+east #
+ 

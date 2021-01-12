@@ -19,9 +19,9 @@ XMLTO ?= xmlto
 
 # $(MANDIR$(suffix $(MANPAGE))) will expand one of the below, roughly:
 # 3 is libraries; 8 is for system programs; and 5 is for file formats.
-MANDIR.3 ?= $(MANTREE)/man3
-MANDIR.5 ?= $(MANTREE)/man5
-MANDIR.8 ?= $(MANTREE)/man8
+MANDIR.3 ?= $(MANDIR)/man3
+MANDIR.5 ?= $(MANDIR)/man5
+MANDIR.8 ?= $(MANDIR)/man8
 
 # List of the intermediate (transformed) man pages.  Don't let GNU
 # make delete these.
@@ -60,7 +60,7 @@ local-clean-manpages:
 
 # Default rule for creating the TRANSFORMED_MANPAGES.
 #
-# Directories, such as programs/configs/, that generate the man page
+# Directories, such as configs/, that generate the man page
 # source, should provide a custom equivalent of this rule.
 
 $(builddir)/%.tmp: $(srcdir)/%.xml | $(builddir)

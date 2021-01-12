@@ -1,3 +1,19 @@
+libreswan (4.1-1) unstable; urgency=medium
+
+  * New upstream version (Closes: #957473, #966017)
+  * Standards-Version: bumped to 4.5.1 (no changes needed)
+  * Set upstream metadata fields: Bug-Database, Bug-Submit, Repository,
+    Repository-Browse.
+  * refresh patches
+  * clean up debian/copyright, following upstream cleanup
+  * indicate that neither of these patches need to be forwarded upstream
+  * d/rules: track new compilation configuration from upstream
+  * drop unneeded lintian overrides
+  * clean up spelling
+  * avoid shipping accidental backup files
+
+ -- Daniel Kahn Gillmor <dkg@fifthhorseman.net>  Tue, 12 Jan 2021 09:24:42 -0500
+
 libreswan (3.32-3) unstable; urgency=medium
 
   * allow stderr on CAVP tests

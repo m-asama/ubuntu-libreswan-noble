@@ -16,18 +16,12 @@
 
 LIBRARY=ipsecconf
 LIB=lib${LIBRARY}.a
-MANDIR=$(MANTREE)/man3
-
-CFLAGS += -DXFRM_LIFETIME_DEFAULT=$(XFRM_LIFETIME_DEFAULT)
 
 SRCS=confread.c confwrite.c starterwhack.c starterlog.c
 SRCS+=parser.tab.c lex.yy.c keywords.c
 SRCS+=interfaces.c
 
 OBJS=${SRCS:.c=.o}
-
-# pick up generated LEX/YACC files
-INCLUDES += -I$(builddir)
 
 ifdef top_srcdir
 include ${top_srcdir}/mk/library.mk
@@ -97,6 +91,7 @@ ifeq ($(USE_YACC),true)
 BISON=yacc -b parser
 else
 BISON=bison
+BISONOSFLAGS=-g --verbose
 endif
 
 $(builddir)/%.tab.h $(builddir)/%.tab.c: %.y
@@ -110,4 +105,4 @@ $(builddir)/%.tab.h $(builddir)/%.tab.c: %.y
 clean: parser-clean
 .PHONY: parser-clean
 parser-clean:
-	cd $(builddir) && $(RM) -f *.tab.[cdho] *.dot *.output lex.yy.[cdho] *tmp
+	cd $(builddir) && rm -f *.tab.[cdho] *.dot *.output lex.yy.[cdho] *tmp

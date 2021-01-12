@@ -2,12 +2,8 @@ ifndef top_srcdir
 include ../../mk/dirs.mk
 endif
 
-SYSTEMUNITDIR=$(shell pkg-config systemd --variable=systemdsystemunitdir)
 UNITFILE=ipsec.service
-UNITDIR=$(DESTDIR)$(SYSTEMUNITDIR)
-SYSTEMTMPFILESDIR=$(shell pkg-config systemd --variable=tmpfilesdir)
 TMPFILESCONFIG=libreswan.conf
-TMPFILESDIR=$(DESTDIR)$(SYSTEMTMPFILESDIR)
 
 include $(top_srcdir)/Makefile.inc
 
@@ -78,13 +74,5 @@ postcheck: installsystemdservice installtmpfilesconfig oldinitdcheck
 		echo "**********************************************************************" ; \
 	fi
 
-# XXX: identical to program.mk?
-
-$(builddir)/%: $(srcdir)/%.in $(top_srcdir)/Makefile.inc $(top_srcdir)/Makefile.ver | $(builddir)
-	@echo  'IN' $< '->' $@
-	$(TRANSFORM_VARIABLES) < $< > $@
-	@if [ -x $< ]; then chmod +x $@; fi
-	@if [ "$(PROGRAM).in" = $< ]; then chmod +x $@; fi
-
 include ${top_srcdir}/mk/targets.mk
-include ${top_srcdir}/mk/builddir.mk
+include ${top_srcdir}/mk/rules.mk

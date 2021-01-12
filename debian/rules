@@ -5,10 +5,10 @@ include /usr/share/dpkg/default.mk
 %:
 	dh $@
 
-# this should track the definition of USERCOMPILE in mk/userland-cflags.mk:43
+# this should track the definition of USERCOMPILE in mk/config.mk:104
 # but without -fstack-protector-all for arches that lack stack-protector
 ifneq (,$(filter $(DEB_HOST_ARCH), hppa alpha ia64))
-export USERCOMPILE = -fexceptions -fno-strict-aliasing -fPIE -DPIE
+export USERCOMPILE =  -fstack-protector-all -fno-strict-aliasing -fPIE -DPIE
 endif
 
 ifeq ($(DEB_HOST_ARCH_OS),linux)
@@ -25,9 +25,9 @@ override_dh_auto_build:
 	dh_auto_build -- programs \
 		ARCH=$(DEB_HOST_ARCH) \
 		IPSECVERSION=$(DEB_VERSION_UPSTREAM) \
-		INC_USRLOCAL=/usr \
+		PREFIX=/usr \
 		FINALLIBEXECDIR=/usr/libexec/ipsec \
-		INC_MANDIR=share/man \
+		FINALMANDIR=/usr/share/man \
 		FINALNSSDIR=/var/lib/ipsec/nss \
 		USE_LDAP=true \
 		USE_LIBCURL=true \
@@ -36,7 +36,6 @@ override_dh_auto_build:
 		$(ENABLE_LIBCAP_NG) \
 		$(ENABLE_SELINUX) \
 		USE_DH31=$(CV25519_AVAILABILITY) \
-		USE_KLIPS=false \
 		USE_DNSSEC=true \
 		DEFAULT_DNSSEC_ROOTKEY_FILE=/usr/share/dns/root.key
 
@@ -44,12 +43,13 @@ override_dh_auto_install-arch:
 	# Add here commands to install the package into debian/libreswan
 	$(MAKE) install \
 		ARCH=$(DEB_HOST_ARCH) \
-		INC_USRLOCAL=/usr \
+		PREFIX=/usr \
 		FINALLIBEXECDIR=/usr/libexec/ipsec \
-		INC_MANDIR=share/man \
+		FINALMANDIR=/usr/share/man \
 		FINALNSSDIR=/var/lib/ipsec/nss \
 		USE_KLIPS=false \
 		DESTDIR=$(CURDIR)/debian/libreswan
+	find $(CURDIR)/debian/libreswan -iname '*~' -ls -delete
 
 override_dh_auto_test:
 ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))

@@ -8,17 +8,6 @@ include $(top_srcdir)/mk/config.mk
 include $(top_srcdir)/mk/version.mk
 include $(top_srcdir)/mk/targets.mk
 
-INCLUDES+=-I${LIBRESWANSRCDIR}/include
-# nss
-INCLUDES+=${NSSFLAGS}
-
-CFLAGS+=${PORTINCLUDE} ${INCLUDES} ${CROSSFLAGS}
-
-CFLAGS+=-pthread
-
-# XXX: hack until everything uses a consistent .c.o rule
-CFLAGS+=$(USERLAND_CFLAGS)
-
 ARFLAGS=crvs
 
 local-base: $(LIB)
@@ -40,5 +29,4 @@ $(LIB): $(OBJS) $(srcdir)/Makefile | $(builddir)
 	cd $(builddir) && $(AR) $(ARFLAGS) $(LIB).tmp $(OBJS)
 	mv $(builddir)/$(LIB).tmp $(builddir)/$(LIB)
 
-include $(top_srcdir)/mk/depend.mk
-include $(top_srcdir)/mk/builddir.mk
+include $(top_srcdir)/mk/rules.mk

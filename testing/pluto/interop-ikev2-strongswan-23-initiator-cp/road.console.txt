@@ -45,4 +45,6 @@ road #
  echo done
 done
 road #
+ ../bin/check-for-core.sh
+road #
  

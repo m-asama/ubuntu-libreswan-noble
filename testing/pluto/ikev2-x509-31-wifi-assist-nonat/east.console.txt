@@ -9,7 +9,7 @@ east #
  /testing/pluto/bin/wait-until-pluto-started
 east #
  ipsec auto --add rw
-002 added connection description "rw"
+002 added IKEv2 connection "rw"
 east #
  echo "initdone"
 initdone
@@ -69,4 +69,5 @@ east #
  ../bin/check-for-core.sh
 east #
  if [ -f /sbin/ausearch ]; then ausearch -r -m avc -ts recent ; fi
-
+east #
+ 

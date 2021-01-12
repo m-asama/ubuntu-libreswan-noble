@@ -5,9 +5,8 @@ initdone
 west #
  # config contains a conn option in config setup, addconn must deal
 west #
- cd /tmp; ipsec addconn --config /etc/ipsec.conf --checkconfig ; cd -
+ ipsec addconn --config /etc/ipsec.conf --checkconfig
 cannot load config '/etc/ipsec.conf': unexpected keyword 'retransmit-interval' in section 'config setup'
-/testing/pluto/addconn-01
 west #
  echo done
 done
@@ -15,4 +14,5 @@ west #
  ../bin/check-for-core.sh
 west #
  if [ -f /sbin/ausearch ]; then ausearch -r -m avc -ts recent ; fi
-
+west #
+ 

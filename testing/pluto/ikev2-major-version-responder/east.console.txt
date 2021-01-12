@@ -8,7 +8,7 @@ east #
  ipsec whack --impair major-version-bump
 east #
  ipsec auto --add westnet-eastnet-ikev2-major
-002 added connection description "westnet-eastnet-ikev2-major"
+002 added IKEv2 connection "westnet-eastnet-ikev2-major"
 east #
  echo "initdone"
 initdone
@@ -18,4 +18,5 @@ east #
  ../bin/check-for-core.sh
 east #
  if [ -f /sbin/ausearch ]; then ausearch -r -m avc -ts recent ; fi
-
+east #
+ 

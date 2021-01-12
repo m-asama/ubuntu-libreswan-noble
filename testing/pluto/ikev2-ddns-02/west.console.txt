@@ -38,7 +38,7 @@ west #
 west #
  ipsec whack --ddns
 002 updating pending dns lookups
-1v2 "named" #1: initiating IKEv2 IKE SA
+1v2 "named" #1: initiating IKEv2 connection
 west #
  # give conn time to establish by itself
 west #
@@ -63,4 +63,5 @@ west #
  ../bin/check-for-core.sh
 west #
  if [ -f /sbin/ausearch ]; then ausearch -r -m avc -ts recent ; fi
-
+west #
+ 

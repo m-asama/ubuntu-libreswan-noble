@@ -7,7 +7,7 @@ east #
  /testing/pluto/bin/wait-until-pluto-started
 east #
  ipsec auto --add northnet-eastnet-nat
-002 added connection description "northnet-eastnet-nat"
+002 added IKEv1 connection "northnet-eastnet-nat"
 east #
  echo "initdone"
 initdone
@@ -18,4 +18,5 @@ east #
  ../bin/check-for-core.sh
 east #
  if [ -f /sbin/ausearch ]; then ausearch -r -m avc -ts recent ; fi
-
+east #
+ 
