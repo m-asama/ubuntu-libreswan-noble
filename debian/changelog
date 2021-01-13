@@ -1,3 +1,10 @@
+libreswan (4.1-3) unstable; urgency=medium
+
+  * Use proper toolchain feature tests (and include IPSEC_PROFILE)
+  * make cryptocheck tests more verbose
+
+ -- Daniel Kahn Gillmor <dkg@fifthhorseman.net>  Wed, 13 Jan 2021 15:28:30 -0500
+
 libreswan (4.1-2) unstable; urgency=medium
 
   * change default development branch to debian/main

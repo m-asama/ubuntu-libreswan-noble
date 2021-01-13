@@ -13,9 +13,13 @@ else
 fi
 
 
-$algparse -v -tp || { echo prooposal test failed; exit 1; }
-$algparse -v -ta || { echo algorithm test failed; exit 1; }
+printf "testing -tp\n"
+$algparse -v --debug -tp || { echo prooposal test failed; exit 1; }
+printf "testing -ta\n"
+$algparse -v --debug -ta || { echo algorithm test failed; exit 1; }
 tmpdir=$(mktemp -d)
+printf "initializing NSS db\n"
 certutil -N -d "sql:$tmpdir" --empty-password
+printf "running pluto selftest\n"
 $pluto --selftest --nssdir "$tmpdir" --rundir "$tmpdir"
 rm -rf "$tmpdir"
