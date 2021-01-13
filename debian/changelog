@@ -1,3 +1,14 @@
+libreswan (4.1-2) unstable; urgency=medium
+
+  * change default development branch to debian/main
+  * handle platforms without a stack-protector
+  * Autodetect whether to use pure NSS for KDF
+  * drop unnecessary rejection of KLIPS
+  * make algparse test more verbose
+  * Drop bsdmainutils as a dependency (Closes: #964535)
+
+ -- Daniel Kahn Gillmor <dkg@fifthhorseman.net>  Tue, 12 Jan 2021 21:50:15 -0500
+
 libreswan (4.1-1) unstable; urgency=medium
 
   * New upstream version (Closes: #957473, #966017)
