@@ -4,7 +4,7 @@
 %global with_efence 0
 # There is no new enough unbound on rhel6
 %global with_dnssec 0
-%global nss_version 3.34.0-4
+%global nss_version 3.28.4
 # _rundir is not defined on rhel6
 %{!?_rundir:%global _rundir %{_localstatedir}/run}
 # Libreswan config options
@@ -17,7 +17,7 @@
     FIPSPRODUCTCHECK=%{_sysconfdir}/system-fips \\\
     INITSYSTEM=sysvinit \\\
     PREFIX=%{_prefix} \\\
-    PYTHON_BINARY=%{__python} \\\
+    PYTHON_BINARY=python2 \\\
     USE_DNSSEC=%{USE_DNSSEC} \\\
     USE_FIPSCHECK=true \\\
     USE_LABELED_IPSEC=true \\\
@@ -30,7 +30,7 @@
     USE_NSS_KDF=false \\\
     USE_OLD_SELINUX=true \\\
     USE_SECCOMP=false \\\
-    USE_XAUTHPAM=true \\\
+    USE_AUTHPAM=true \\\
     USE_XFRM_INTERFACE_IFLA_HEADER=true \\\
 %{nil}
 
@@ -38,7 +38,7 @@
 
 Name: libreswan
 Summary: Internet Key Exchange (IKEv1 and IKEv2) implementation for IPsec
-Version: 4.1
+Version: 4.2
 Release: %{?prever:0.}1%{?prever:.%{prever}}%{?dist}
 License: GPLv2
 Url: https://libreswan.org/
@@ -205,6 +205,7 @@ fi
 %attr(0644,root,root) %config(noreplace) %{_sysconfdir}/ipsec.d/policies/*
 %attr(0755,root,root) %dir %{_rundir}/pluto
 %attr(0644,root,root) %config(noreplace) %{_sysconfdir}/pam.d/pluto
+%config(noreplace) %{_sysconfdir}/logrotate.d/libreswan
 %{_sbindir}/ipsec
 %attr(0755,root,root) %dir %{_libexecdir}/ipsec
 %{_libexecdir}/ipsec/*
@@ -216,5 +217,5 @@ fi
 %{_sysconfdir}/prelink.conf.d/libreswan-fips.conf
 
 %changelog
-* Sun Oct 18 2020 Team Libreswan <team@libreswan.org> - 4.1-1
+* Tue Feb 02 2021 Team Libreswan <team@libreswan.org> - 4.2-1
 - Automated build from release tar ball

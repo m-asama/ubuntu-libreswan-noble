@@ -149,7 +149,7 @@ err_t ttorange(const char *src, const struct ip_info *afi, ip_range *dst)
 		return err;
 	}
 
-	if (address_eq_any(&start_address)) {
+	if (address_is_any(&start_address)) {
 		/* XXX: being more specific would mean diag_t */
 		return "0.0.0.0 or :: not allowed in range";
 	}
@@ -175,14 +175,20 @@ err_t ttorange(const char *src, const struct ip_info *afi, ip_range *dst)
 	{
 		/* START/MASK */
 		uintmax_t maskbits = afi->mask_cnt;
-		err = shunk_to_uint(end, NULL, 0, &maskbits, afi->mask_cnt);
+		err = shunk_to_uintmax(end, NULL, 0, &maskbits, afi->mask_cnt);
 		if (err != NULL) {
 			return err;
 		}
 		/* XXX: should this reject bad addresses */
 		*dst = (ip_range) {
-			.start = address_blit(start_address, &keep_bits, &clear_bits, maskbits),
-			.end = address_blit(start_address, &keep_bits, &set_bits, maskbits),
+			.start = address_from_blit(afi, start_address.bytes,
+						   /*routing-prefix*/&keep_bits,
+						   /*host-identifier*/&clear_bits,
+						   maskbits),
+			.end = address_from_blit(afi, start_address.bytes,
+						 /*routing-prefix*/&keep_bits,
+						 /*host-identifier*/&set_bits,
+						 maskbits),
 		};
 		dst->is_subnet = (afi == &ipv6_info);
 		return NULL;
@@ -209,17 +215,22 @@ err_t ttorange(const char *src, const struct ip_info *afi, ip_range *dst)
 	return "error";
 }
 
-void jam_range(struct jambuf *buf, const ip_range *range)
+size_t jam_range(struct jambuf *buf, const ip_range *range)
 {
-	jam_address(buf, &range->start);
+	if (range == NULL) {
+		return jam(buf, "<none-none>");
+	}
+	size_t s = 0;
+	s += jam_address(buf, &range->start);
 	if (range->is_subnet) {
 		ip_subnet tmp_subnet;
 		rangetosubnet(&range->start, &range->end, &tmp_subnet);
-		jam(buf, "/%u", tmp_subnet.maskbits);
+		s += jam(buf, "/%u", tmp_subnet.maskbits);
 	} else {
-		jam(buf, "-");
-		jam_address(buf, &range->end);
+		s += jam(buf, "-");
+		s += jam_address(buf, &range->end);
 	}
+	return s;
 }
 
 const char *str_range(const ip_range *range, range_buf *out)
@@ -231,35 +242,49 @@ const char *str_range(const ip_range *range, range_buf *out)
 
 ip_range range_from_subnet(const ip_subnet *subnet)
 {
+	const struct ip_info *afi = subnet_type(subnet);
+	if (afi == NULL) {
+		return unset_range;
+	}
 	ip_range r = {
-		/* SHHHHH */
-		.start = address_blit(endpoint_address(&subnet->addr),
-				      &keep_bits, &clear_bits,
-				      subnet->maskbits),
-		.end = address_blit(endpoint_address(&subnet->addr),
-				    &keep_bits, &set_bits,
-				    subnet->maskbits),
+		.start = address_from_blit(afi, subnet->addr.bytes,
+					   /*routing-prefix*/&keep_bits,
+					   /*host-identifier*/&clear_bits,
+					   subnet->maskbits),
+		.end = address_from_blit(afi, subnet->addr.bytes,
+					 /*routing-prefix*/&keep_bits,
+					 /*host-identifier*/&set_bits,
+					 subnet->maskbits),
 	};
 	return r;
 }
 
 const struct ip_info *range_type(const ip_range *range)
 {
-	const struct ip_info *start = address_type(&range->start);
-	const struct ip_info *end = address_type(&range->end);
+	if (range == NULL) {
+		return NULL;
+	}
+	const struct ip_info *start = ip_version_info(range->start.version);
+	const struct ip_info *end = ip_version_info(range->end.version);
 	if (!pexpect(start == end)) {
 		return NULL;
 	}
 	return start;
 }
 
-bool range_is_set(const ip_range *r)
+bool range_is_unset(const ip_range *range)
 {
-	return range_type(r) != NULL;
+	if (range == NULL) {
+		return true;
+	}
+	return thingeq(*range, unset_range);
 }
 
 bool range_is_specified(const ip_range *r)
 {
+	if (r == NULL) {
+		return false;
+	}
 	bool start = address_is_specified(&r->start);
 	bool end = address_is_specified(&r->end);
 	if (!pexpect(start == end)) {
@@ -293,4 +318,20 @@ bool range_size(ip_range *r, uint32_t *size) {
 
 	*size = n;
 	return truncated;
+}
+
+bool range_eq(const ip_range *l, const ip_range *r)
+{
+	const struct ip_info *lt = range_type(l);
+	const struct ip_info *rt = range_type(r);
+	if (lt == NULL && rt == NULL) {
+		/* unset/NULL ranges are equal */
+		return true;
+	}
+	if (lt != rt) {
+		return false;
+	}
+	/* ignore .is_subnet */
+	return (address_eq(&l->start, &r->start) &&
+		address_eq(&l->end, &r->end));
 }

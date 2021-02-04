@@ -92,6 +92,13 @@ static void check_str_subnet(struct logger *logger)
 		{ 6, "3049:12::9000:3200/128_", NULL },
 		{ 6, "3049:12::9000:3200/", NULL },
 		{ 6, "%default", "::/0" },
+
+		/* any:0 */
+		{ 4, "0.0.0.0/0:0", NULL, },
+		{ 6, "::/0:0", NULL, },
+		/* longest:port */
+		{ 4, "101.102.103.104/32:65535", NULL, },
+		{ 6, "1001:1002:1003:1004:1005:1006:1007:1008/128:65535", NULL, },
 	};
 
 	const char *oops;
@@ -101,10 +108,8 @@ static void check_str_subnet(struct logger *logger)
 		PRINT_IN(stdout, " -> '%s'",
 			 t->out ? t->out : "<error>");
 
-		sa_family_t af = SA_FAMILY(t->family);
-
 		ip_subnet s;
-		oops = ttosubnet(t->in, 0, af, '6', &s, logger);
+		oops = ttosubnet(shunk1(t->in), IP_TYPE(t->family), '6', &s, logger);
 		if (oops != NULL && t->out == NULL) {
 			/* Error was expected, do nothing */
 			continue;
@@ -122,60 +127,6 @@ static void check_str_subnet(struct logger *logger)
 		const char *out = str_subnet(&s, &buf);
 		if (!streq(t->out, out)) {
 			FAIL_IN("str_subnet() returned '%s', expected '%s'",
-				out, t->out);
-		}
-	}
-}
-
-static void check_str_subnet_port(struct logger *logger)
-{
-	/*
-	 * XXX: can't yet do invalid ports.
-	 */
-	static const struct test {
-		int family;
-		char *in;
-		char *out;	/* NULL means error expected */
-	} tests[] = {
-		/* no port as in :0 should not appear (broken as uint16_t port) */
-		{ 4, "0.0.0.0/0", "0.0.0.0/0:0" },
-		{ 6, "::/0", "::/0:0", },
-		/* any */
-		{ 4, "0.0.0.0/0:0", "0.0.0.0/0:0" },
-		{ 6, "::/0:0", "::/0:0", },
-		/* longest */
-		{ 4, "101.102.103.104/32:65535", "101.102.103.104/32:65535" },
-		{ 6, "1001:1002:1003:1004:1005:1006:1007:1008/128:65535", "1001:1002:1003:1004:1005:1006:1007:1008/128:65535", },
-	};
-
-	const char *oops;
-
-	for (size_t ti = 0; ti < elemsof(tests); ti++) {
-		const struct test *t = &tests[ti];
-		PRINT_IN(stdout, " -> '%s'",
-			 t->out ? t->out : "<error>");
-
-		sa_family_t af = SA_FAMILY(t->family);
-
-		ip_subnet s;
-		oops = ttosubnet(t->in, 0, af, '6', &s, logger);
-		if (oops != NULL && t->out == NULL) {
-			/* Error was expected, do nothing */
-			continue;
-		} else if (oops != NULL && t->out != NULL) {
-			/* Error occurred, but we didn't expect one  */
-			FAIL_IN("ttosubnet failed: %s", oops);
-		} else if (oops == NULL && t->out == NULL) {
-			/* If no errors, but we expected one */
-			FAIL_IN("ttosubnet succeeded unexpectedly");
-		}
-
-		CHECK_TYPE(PRINT_IN, subnet_type(&s));
-
-		selector_buf buf;
-		const char *out = str_selector(&s, &buf);
-		if (!streq(t->out, out)) {
-			FAIL_IN("str_subnet_port() returned '%s', expected '%s'",
 				out, t->out);
 		}
 	}
@@ -206,10 +157,8 @@ static void check_subnet_mask(struct logger *logger)
 		const struct test *t = &tests[ti];
 		PRINT_IN(stdout, " -> %s", t->mask);
 
-		sa_family_t af = SA_FAMILY(t->family);
-
 		ip_subnet s;
-		err_t oops = ttosubnet(t->in, 0, af, '6', &s, logger);
+		err_t oops = ttosubnet(shunk1(t->in), IP_TYPE(t->family), '6', &s, logger);
 		if (oops != NULL) {
 			FAIL_IN("ttosubnet() failed: %s", oops);
 		}
@@ -256,10 +205,8 @@ static void check_subnet_prefix(struct logger *logger)
 		const struct test *t = &tests[ti];
 		PRINT_IN(stdout, " -> %s", t->out);
 
-		sa_family_t af = SA_FAMILY(t->family);
-
 		ip_subnet s;
-		err_t oops = ttosubnet(t->in, 0, af, '6', &s, logger);
+		err_t oops = ttosubnet(shunk1(t->in), IP_TYPE(t->family), '6', &s, logger);
 		if (oops != NULL) {
 			FAIL_IN("ttosubnet() failed: %s", oops);
 		}
@@ -275,82 +222,6 @@ static void check_subnet_prefix(struct logger *logger)
 			FAIL_IN("subnet_prefix() returned '%s', expected '%s'",
 				out, t->out);
 		}
-	}
-}
-
-static void check_cidr_to_subnet(void)
-{
-	static const struct test {
-		int family;
-		const char *in;
-		const char *prefix;
-		const char *host;
-	} tests[] = {
-		{ 4, "128.0.0.0/0", "0.0.0.0", "128.0.0.0", },
-		{ 6, "8000::/0", "::", "8000::", },
-
-		{ 4, "128.0.0.0/1", "128.0.0.0", "0.0.0.0", },
-		{ 6, "8000::/1", "8000::", "::", },
-
-		{ 4, "1.2.255.4/23", "1.2.254.0", "0.0.1.4", },
-		{ 4, "1.2.255.255/24", "1.2.255.0", "0.0.0.255", },
-		{ 4, "1.2.3.255/25", "1.2.3.128", "0.0.0.127", },
-
-		{ 6, "1:2:3:ffff::/63", "1:2:3:fffe::", "0:0:0:1::", },
-		{ 6, "1:2:3:ffff:ffff::/64", "1:2:3:ffff::", "::ffff:0:0:0", },
-		{ 6, "1:2:3:4:ffff::/65", "1:2:3:4:8000::", "::7fff:0:0:0", },
-
-		{ 4, "1.2.3.255/31", "1.2.3.254", "0.0.0.1", },
-		{ 4, "1.2.3.255/32", "1.2.3.255", "0.0.0.0", },
-		{ 6, "1:2:3:4:5:6:7:ffff/127", "1:2:3:4:5:6:7:fffe", "::1", },
-		{ 6, "1:2:3:4:5:6:7:ffff/128", "1:2:3:4:5:6:7:ffff", "::", },
-
-		{ 4, "1.2.3.4", NULL, NULL, },
-		{ 6, "1:2:3:4:5:6:7:8", NULL, NULL, },
-		{ 4, "1.2.3.255/33", NULL, NULL, },
-		{ 6, "1:2:3:4:5:6:7:ffff/129", NULL, NULL, },
-	};
-
-#define OUT(FILE, FMT, ...)						\
-	PRINT(FILE, "%s %s %s"FMT,					\
-	      t->in,							\
-	      t->prefix != NULL ? t->prefix : "N/A",			\
-	      t->host != NULL ? t->host : "N/A",			\
-	      ##__VA_ARGS__)
-
-	for (size_t ti = 0; ti < elemsof(tests); ti++) {
-		const struct test *t = &tests[ti];
-		OUT(stdout, "");
-
-		ip_subnet subnet;
-		err_t err = text_cidr_to_subnet(shunk1(t->in), IP_TYPE(t->family), &subnet);
-		if (err != NULL) {
-			if (t->prefix != NULL) {
-				FAIL(OUT, "cidr_to_subnet() unexpectedly failed: %s", err);
-			}
-			continue;
-		} else if (t->prefix == NULL) {
-			FAIL(OUT, "cidr_to_subnet() unexpectedly succeeded");
-		}
-
-		CHECK_TYPE(OUT, subnet_type(&subnet));
-
-		ip_address prefix = subnet_prefix(&subnet);
-		address_buf pb;
-		const char *p = str_address(&prefix, &pb);
-		if (!streq(p, t->prefix)) {
-			FAIL(OUT, "subnet_prefix() returned '%s', expected '%s'",
-			     p, t->prefix);
-		}
-
-		ip_address host = subnet_host(&subnet);
-		address_buf hb;
-		const char *h = str_address(&host, &hb);
-		if (!streq(h, t->host)) {
-			FAIL(OUT, "subnet_host() returned '%s', expected '%s'",
-			     h, t->host);
-		}
-#undef OUT
 	}
 }
 
@@ -397,8 +268,7 @@ static void check_subnet_contains(struct logger *logger)
 
 		ip_subnet s = unset_subnet;
 		if (t->family != 0) {
-			sa_family_t af = SA_FAMILY(t->family);
-			err_t oops = ttosubnet(t->in, 0, af, '6', &s, logger);
+			err_t oops = ttosubnet(shunk1(t->in), IP_TYPE(t->family), '6', &s, logger);
 			if (oops != NULL) {
 				FAIL(OUT, "ttosubnet() failed: %s", oops);
 			}
@@ -462,7 +332,7 @@ static void check_subnet_from_address(void)
 
 		CHECK_TYPE(PRINT_IN, subnet_type(&s));
 
-		int hport = subnet_hport(&s);
+		int hport = selector_hport(&s);
 		if (hport != 0) {
 			FAIL_IN("subnet_port() returned %d, expecting 0", hport);
 		}
@@ -570,11 +440,9 @@ static void check_address_mask_to_subnet(void)
 void ip_subnet_check(struct logger *logger)
 {
 	check_str_subnet(logger);
-	check_str_subnet_port(logger);
 	check_subnet_prefix(logger);
 	check_subnet_mask(logger);
 	check_subnet_contains(logger);
 	check_subnet_from_address();
 	check_address_mask_to_subnet();
-	check_cidr_to_subnet();
 }

@@ -47,7 +47,7 @@ typedef struct {
 	 * We need something that makes static IPv4 initializers possible
 	 * (struct in_addr requires htonl() which is run-time only).
 	 */
-	struct ip_bytes { uint8_t byte[16]; } bytes;
+	struct ip_bytes bytes;
 	/*
 	 * In pluto "0" denotes all ports (or, in the context of an
 	 * endpoint, is that none?).
@@ -55,13 +55,27 @@ typedef struct {
 	int hport;
 	unsigned ipproto;
 	bool is_endpoint;
+/*ifndef ENDPOINT_TYPE*/
+	bool is_address;
+/*#endif*/
 } ip_endpoint;
 #else
 typedef ip_address ip_endpoint;
 #endif
 
+#define PRI_ENDPOINT "%s (version=%d hport=%u ipproto=%u is_address=%s is_endpoint=%s)"
+#define pri_endpoint(A, B)						\
+		str_endpoint(A, B),					\
+		(A)->version,						\
+		(A)->hport,						\
+		(A)->ipproto,						\
+		bool_str((A)->is_address),				\
+		bool_str((A)->is_endpoint)
+
 void pexpect_endpoint(const ip_endpoint *e, const char *t, where_t where);
 #define pendpoint(E) pexpect_endpoint(E, #E, HERE)
+
+ip_address strip_endpoint(const ip_endpoint *address, where_t where);
 
 /*
  * Constructors.
@@ -93,7 +107,8 @@ size_t jam_sensitive_endpoint(struct jambuf *, const ip_endpoint*);
  * Logic
  */
 
-bool endpoint_eq(const ip_endpoint l, ip_endpoint r);
+bool endpoint_eq(const ip_endpoint *l, const ip_endpoint *r);
+bool endpoint_address_eq(const ip_endpoint *endpoint, const ip_address *address);
 
 /*
  * Magic values.
@@ -104,39 +119,27 @@ bool endpoint_eq(const ip_endpoint l, ip_endpoint r);
  * term "unspecified" underspecified.
  *
  * Consequently an AF_UNSPEC address (i.e., uninitialized or unset),
- * is identified by *_type() returning NULL.
+ * is identified by *_unset().
  */
 
 extern const ip_endpoint unset_endpoint;
+bool endpoint_is_unset(const ip_endpoint *endpoint);
 
 const struct ip_info *endpoint_type(const ip_endpoint *endpoint);
 const struct ip_protocol *endpoint_protocol(const ip_endpoint *endpoint);
-ip_address endpoint_address(const ip_endpoint *endpoint);
 
-bool endpoint_is_set(const ip_endpoint *endpoint);
 bool endpoint_is_any(const ip_endpoint *endpoint);
 bool endpoint_is_specified(const ip_endpoint *endpoint);
 
-/* Host or Network byte order */
-int endpoint_hport(const ip_endpoint *endpoint);
-ip_port endpoint_port(const ip_endpoint *endpoint);
-
-ip_endpoint set_endpoint_hport(const ip_endpoint *endpoint,
-			       int hport) MUST_USE_RESULT;
+ip_address endpoint_address(const ip_endpoint *endpoint);
 ip_endpoint set_endpoint_address(const ip_endpoint *endpoint,
 				 const ip_address) MUST_USE_RESULT;
 
-/*
- * Old style.
- */
+ip_port endpoint_port(const ip_endpoint *endpoint);
+ip_endpoint set_endpoint_port(const ip_endpoint *endpoint,
+			      ip_port port) MUST_USE_RESULT;
+void update_endpoint_port(ip_endpoint *endpoint, ip_port port);
 
-/*
- * XXX: compatibility.
- *
- * setportof() should be replaced by update_{subnet,endpoint}_nport();
- * code is assuming ip_subnet.addr is an endpoint.
- */
-#define portof(SRC) nport(endpoint_port((SRC)))
-#define setportof(NPORT, ENDPOINT) { *(ENDPOINT) = set_endpoint_hport((ENDPOINT), ntohs(NPORT)); }
+int endpoint_hport(const ip_endpoint *endpoint);
 
 #endif

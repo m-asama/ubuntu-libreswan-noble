@@ -34,9 +34,7 @@ extern void ikev2_parent_outI1(struct fd *whack_sock,
 			      struct state *predecessor,
 			      lset_t policy,
 			      unsigned long try,
-			      const threadtime_t *inception,
-			      struct xfrm_user_sec_ctx_ike *uctx
-			      );
+			      const threadtime_t *inception);
 
 extern void log_ipsec_sa_established(const char *m, const struct state *st);
 
@@ -155,7 +153,8 @@ bool ikev2_proposal_to_trans_attrs(const struct ikev2_proposal *chosen,
 
 struct ipsec_proto_info *ikev2_child_sa_proto_info(struct child_sa *child, lset_t policy);
 
-ipsec_spi_t ikev2_child_sa_spi(const struct spd_route *spd_route, lset_t policy);
+ipsec_spi_t ikev2_child_sa_spi(const struct spd_route *spd_route, lset_t policy,
+			       struct logger *logger);
 
 extern bool ikev2_decode_peer_id(struct msg_digest *md);
 

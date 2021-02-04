@@ -70,6 +70,7 @@
 #include "pluto_stats.h"
 #include "ikev2_send.h"
 #include "iface.h"
+#include "impair_message.h"
 
 /*
  * read the message.
@@ -78,8 +79,9 @@
  * buffer and then copy it to a new, properly sized buffer.
  */
 
-static enum iface_status read_message(const struct iface_port *ifp,
-				      struct msg_digest **mdp)
+static enum iface_status read_message(const struct iface_endpoint *ifp,
+				      struct msg_digest **mdp,
+				      struct logger *logger)
 {
 	pexpect(*mdp == NULL);
 
@@ -88,9 +90,10 @@ static enum iface_status read_message(const struct iface_port *ifp,
 	struct iface_packet packet = {
 		.ptr = bigbuffer,
 		.len = sizeof(bigbuffer),
+		.logger = logger,
 	};
 
-	enum iface_status status = ifp->io->read_packet(ifp, &packet);
+	enum iface_status status = ifp->io->read_packet(ifp, &packet, logger);
 	if (status != IFACE_OK) {
 		/* already logged */
 		return status;
@@ -176,10 +179,24 @@ void process_packet(struct msg_digest **mdp)
 		 * IKEv2 doesn't say what to do with low versions,
 		 * just drop them.
 		 */
-		log_md(RC_LOG, md, "ignoring packet with IKE major version '%d'", vmaj);
+		llog(RC_LOG, md->md_logger,
+		     "ignoring packet with IKE major version '%d'", vmaj);
 		return;
 
 	case ISAKMP_MAJOR_VERSION: /* IKEv1 */
+		if (pluto_ikev1_pol == GLOBAL_IKEv1_DROP) {
+			llog(RC_LOG, md->md_logger,
+			     "ignoring IKEv1 packet as policy is set to silently drop all IKEv1 packets");
+			return;
+		}
+#ifdef USE_IKEv1
+		if (pluto_ikev1_pol == GLOBAL_IKEv1_REJECT) {
+			llog(RC_LOG, md->md_logger,
+			     "rejecting IKEv1 packet as policy is set to reject all IKEv1 packets");
+			send_notification_from_md(md, INVALID_MAJOR_VERSION);
+			return;
+		}
+
 		if (vmin > ISAKMP_MINOR_VERSION) {
 			/* RFC2408 3.1 ISAKMP Header Format:
 			 *
@@ -195,7 +212,8 @@ void process_packet(struct msg_digest **mdp)
 			 * own, given the major version numbers are
 			 * identical.
 			 */
-			log_md(RC_LOG, md, "ignoring packet with IKEv1 minor version number %d greater than %d", vmin, ISAKMP_MINOR_VERSION);
+			llog(RC_LOG, md->md_logger,
+			     "ignoring packet with IKEv1 minor version number %d greater than %d", vmin, ISAKMP_MINOR_VERSION);
 			send_notification_from_md(md, INVALID_MINOR_VERSION);
 			return;
 		}
@@ -205,6 +223,7 @@ void process_packet(struct msg_digest **mdp)
 		    md->hdr.isa_xchg);
 		process_v1_packet(md);
 		/* our caller will release_any_md(mdp) */
+#endif
 		break;
 
 	case IKEv2_MAJOR_VERSION: /* IKEv2 */
@@ -212,7 +231,8 @@ void process_packet(struct msg_digest **mdp)
 			/* Unlike IKEv1, for IKEv2 we are supposed to try to
 			 * continue on unknown minors
 			 */
-			log_md(RC_LOG, md, "Ignoring unknown IKEv2 minor version number %d", vmin);
+			llog(RC_LOG, md->md_logger,
+			     "Ignoring unknown IKEv2 minor version number %d", vmin);
 		}
 		dbg(" processing version=%u.%u packet with exchange type=%s (%d)",
 		    vmaj, vmin,
@@ -222,7 +242,8 @@ void process_packet(struct msg_digest **mdp)
 		break;
 
 	default:
-		log_md(RC_LOG, md, "message contains unsupported IKE major version '%d'", vmaj);
+		llog(RC_LOG, md->md_logger,
+		     "message contains unsupported IKE major version '%d'", vmaj);
 		/*
 		 * According to 1.5.  Informational Messages outside
 		 * of an IKE SA, [...] the message is always sent
@@ -272,7 +293,6 @@ void process_packet(struct msg_digest **mdp)
 static void process_md(struct msg_digest **mdp)
 {
 	process_packet(mdp);
-	reset_cur_state();
 }
 
 /* wrapper for read_packet and process_packet
@@ -291,11 +311,12 @@ static void process_md(struct msg_digest **mdp)
 
 static bool impair_incoming(struct msg_digest *md);
 
-enum iface_status handle_packet_cb(const struct iface_port *ifp)
+enum iface_status handle_packet_cb(const struct iface_endpoint *ifp,
+				   struct logger *logger)
 {
 	threadtime_t md_start = threadtime_start();
 	struct msg_digest *md = NULL;
-	enum iface_status status = read_message(ifp, &md);
+	enum iface_status status = read_message(ifp, &md, logger);
 	if (status != IFACE_OK) {
 		pexpect(md == NULL);
 	} else if (pexpect(md != NULL)) {
@@ -310,7 +331,6 @@ enum iface_status handle_packet_cb(const struct iface_port *ifp)
 	}
 	threadtime_stop(&md_start, SOS_NOBODY,
 			"%s() reading and processing packet", __func__);
-	pexpect_reset_globals();
 	return status;
 }
 
@@ -329,10 +349,9 @@ static void process_md_clone(struct msg_digest *orig, const char *fmt, ...) PRIN
 static void process_md_clone(struct msg_digest *orig, const char *fmt, ...)
 {
 	/* not whack FD yet is expected to be reset! */
-	pexpect_reset_globals();
-	struct msg_digest *md = clone_raw_md(orig, fmt /* good enough */);
+	struct msg_digest *md = clone_raw_md(orig, HERE);
 
-	LOG_JAMBUF(RC_LOG, md->md_logger, buf) {
+	LLOG_JAMBUF(RC_LOG, md->md_logger, buf) {
 		jam_string(buf, "IMPAIR: start processing ");
 		va_list ap;
 		va_start(ap, fmt);
@@ -346,7 +365,7 @@ static void process_md_clone(struct msg_digest *orig, const char *fmt, ...)
 
 	process_md(&md);
 
-	LOG_JAMBUF(RC_LOG, md->md_logger, buf) {
+	LLOG_JAMBUF(RC_LOG, md->md_logger, buf) {
 		jam(buf, "IMPAIR: stop processing ");
 		va_list ap;
 		va_start(ap, fmt);
@@ -356,7 +375,6 @@ static void process_md_clone(struct msg_digest *orig, const char *fmt, ...)
 
 	md_delref(&md, HERE);
 	pexpect(md == NULL);
-	pexpect_reset_globals();
 }
 
 static unsigned long replay_count;
@@ -384,7 +402,7 @@ static void save_md_for_replay(bool already_impaired, struct msg_digest *md)
 {
 	if (!already_impaired) {
 		struct replay_entry *e = alloc_thing(struct replay_entry, "replay");
-		e->md = clone_raw_md(md, "copy of real message");
+		e->md = clone_raw_md(md, HERE);
 		e->nr = ++replay_count; /* yes; pre-increment */
 		e->entry = list_entry(&replay_info, e); /* back-link */
 		insert_list_entry(&replay_packets, &e->entry);
@@ -393,6 +411,9 @@ static void save_md_for_replay(bool already_impaired, struct msg_digest *md)
 
 static bool impair_incoming(struct msg_digest *md)
 {
+	if (impair_incoming_message(md)) {
+		return true;
+	}
 	bool impaired = false;
 	if (impair.replay_duplicates) {
 		save_md_for_replay(impaired, md);
@@ -426,6 +447,16 @@ static bool impair_incoming(struct msg_digest *md)
 	return impaired;
 }
 
+void free_demux(void)
+{
+	struct replay_entry *e = NULL;
+	FOR_EACH_LIST_ENTRY_NEW2OLD(&replay_packets, e) {
+		md_delref(&e->md, HERE);
+		remove_list_entry(&e->entry);
+		pfreeany(e);
+	}
+}
+
 static callback_cb handle_md_event; /* type assertion */
 static void handle_md_event(struct state *st, void *context)
 {
@@ -434,7 +465,6 @@ static void handle_md_event(struct state *st, void *context)
 	process_md(&md);
 	md_delref(&md, HERE);
 	pexpect(md == NULL);
-	pexpect_reset_globals();
 }
 
 void schedule_md_event(const char *name, struct msg_digest *md)
@@ -501,7 +531,8 @@ enum message_role v2_msg_role(const struct msg_digest *md)
  * Result is allocated on heap so caller must ensure it is freed.
  */
 
-char *cisco_stringify(pb_stream *input_pbs, const char *attr_name)
+char *cisco_stringify(pb_stream *input_pbs, const char *attr_name,
+		      bool ignore, struct logger *logger)
 {
 	char strbuf[500]; /* Cisco maximum unknown - arbitrary choice */
 	struct jambuf buf = ARRAY_AS_JAMBUF(strbuf); /* let jambuf deal with overflow */
@@ -551,10 +582,14 @@ char *cisco_stringify(pb_stream *input_pbs, const char *attr_name)
 			break;
 		}
 	}
-	if (!jambuf_ok(&buf)) {
-		loglog(RC_INFORMATIONAL, "Received overlong %s: %s (truncated)", attr_name, strbuf);
-	} else {
-		loglog(RC_INFORMATIONAL, "Received %s: %s", attr_name, strbuf);
+	llog(RC_INFORMATIONAL, logger,
+		    "Received %s%s%s: %s%s",
+		    ignore ? "and ignored " : "",
+		    jambuf_ok(&buf) ? "" : "overlong ",
+		    attr_name, strbuf,
+		    jambuf_ok(&buf) ? "" : " (truncated)");
+	if (ignore) {
+		return NULL;
 	}
 	return clone_str(strbuf, attr_name);
 }

@@ -46,7 +46,6 @@
 #include <pk11pub.h>
 #include <x509.h>
 
-#include "labeled_ipsec.h"	/* for struct xfrm_user_sec_ctx_ike and friends */
 #include "list_entry.h"
 #include "retransmit.h"
 #include "ikev2_ts.h"		/* for struct traffic_selector */
@@ -161,42 +160,6 @@ struct ipsec_proto_info {
 	monotime_t our_lastused;
 	monotime_t peer_lastused;
 	uint64_t add_time;
-};
-
-struct v1_ike_rfrag {
-	struct v1_ike_rfrag *next;
-	struct msg_digest *md;
-	int index;
-	int last;
-	uint8_t *data;
-	size_t size;
-};
-
-struct v2_incomming_fragment {
-	chunk_t cipher;
-	unsigned int iv;
-};
-
-struct v2_incomming_fragments {
-	unsigned total;
-	unsigned count;
-	/*
-	 * Next-Payload from first fragment.
-	 */
-	int first_np;
-	/*
-	 * For simplicity, index by fragment number which is 1-based;
-	 * leaving element 0 empty.
-	 */
-	struct v2_incomming_fragment frags[MAX_IKE_FRAGMENTS + 1];
-};
-
-/* hunk like */
-
-struct v2_outgoing_fragment {
-	struct v2_outgoing_fragment *next;
-	size_t len;
-	uint8_t ptr[1]; /* can be bigger */
 };
 
 struct v2_id_payload {
@@ -344,8 +307,8 @@ struct state {
 	so_serial_t st_ike_pred;		/* IKEv2: replacing established IKE SA */
 	so_serial_t st_ipsec_pred;		/* replacing established IPsec SA */
 
-#ifdef XAUTH_HAVE_PAM
-	struct xauth *st_xauth;			/* per state xauth/pam thread */
+#ifdef AUTH_HAVE_PAM
+	struct pamauth *st_pamauth;		/* per state auth/pam thread */
 #endif
 
 	/*
@@ -363,7 +326,6 @@ struct state {
 
 	struct connection *st_connection;       /* connection for this SA */
  	struct logger *st_logger;
-#define st_whack_sock st_logger->object_whackfd
 
 	struct trans_attrs st_oakley;
 
@@ -399,19 +361,20 @@ struct state {
 	 * local endpoint.  pexpect_st_local_endpoint() is a place
 	 * holder as that idear gets explored.
 	 */
-	const struct iface_port *st_interface;  /* where to send from */
+	const struct iface_endpoint *st_interface;  /* where to send from */
 #define pexpect_st_local_endpoint(ST) /* see above */
 
 	bool st_mobike_del_src_ip;		/* for mobike migrate unroute */
 	/* IKEv2 MOBIKE probe copies */
-	ip_address st_mobike_remote_endpoint;
 	ip_address st_deleted_local_addr;	/* kernel deleted address */
+	ip_endpoint st_mobike_remote_endpoint;
 	ip_endpoint st_mobike_local_endpoint;	/* new address to initiate MOBIKE */
 	ip_address st_mobike_host_nexthop;	/* for updown script */
 
 	/** IKEv1-only things **/
 	/* XXX: union { struct { .. } v1; struct {...} v2;} st? */
 
+#ifdef USE_IKEv1
 	struct {
 		msgid_t id;             /* MSG-ID from header. Network Order?!? */
 		bool reserved;		/* is msgid reserved yet? */
@@ -432,8 +395,6 @@ struct state {
 	 */
 	const struct state_v1_microcode *st_v1_last_transition;
 	const struct state_v1_microcode *st_v1_transition; /* anyone? */
-	const struct state_v2_microcode *st_v2_last_transition;
-	const struct state_v2_microcode *st_v2_transition;
 
 	/* Initialization Vectors for IKEv1 IKE encryption */
 
@@ -442,9 +403,13 @@ struct state {
 	struct crypt_mac st_v1_ph1_iv;	/* IV at end of phase 1 */
 
 	/* end of IKEv1-only things */
+#endif
 
 	/** IKEv2-only things **/
 	/* XXX: union { struct { .. } v1; struct {...} v2;} st? */
+
+	const struct state_v2_microcode *st_v2_last_transition;
+	const struct state_v2_microcode *st_v2_transition;
 
 	/* collected received fragments */
 	struct v2_ike_rfrags *st_v2_rfrags;
@@ -505,8 +470,6 @@ struct state {
 
 	/* my stuff */
 
-	struct xfrm_user_sec_ctx_ike *sec_ctx;
-
 	/* Phase 2 ID payload info about my user */
 	uint8_t st_myuserprotoid;             /* IDcx.protoid */
 	uint16_t st_myuserport;
@@ -558,31 +521,31 @@ struct state {
 	 * In IKEv1, both the the DH exchange and authentication can
 	 * be combined into a single packet.  Consequently, processing
 	 * consists of: first DH is used to derive the shared secret
-	 * from DH_SECRET and the keying material; and then
+	 * from DH_LOCAL and the keying material; and then
 	 * authentication is performed.  However, should
 	 * authentication fail, everything thing derived from that
 	 * packet gets discarded and this includes the DH derived
 	 * shared secret.  When the real packet arrives (or a
 	 * re-transmit), the whole process is performed again, and
-	 * using the same DH_SECRET.
+	 * using the same DH_LOCAL.
 	 *
 	 * Consequently, when the crypto helper gets created, it gets
-	 * ownership of the DH_SECRET, and then when it finishes,
+	 * ownership of the DH_LOCAL, and then when it finishes,
 	 * ownership is passed back to state.
 	 *
 	 * This all assumes that the crypto helper gets to delete
-	 * DH_SECRET iff state has already been deleted.
+	 * DH_LOCAL iff state has already been deleted.
 	 *
-	 * (An alternative would be to reference count dh_secret; or
+	 * (An alternative would be to reference count dh_local; or
 	 * copy the underlying keying material using NSS, hmm, NSS).
 	 */
-	struct dh_secret *st_dh_secret;
+	struct dh_local_secret *st_dh_local_secret;
 
-	PK11SymKey *st_shared_nss;	/* Derived shared secret
-					 * Note: during Quick Mode,
-					 * presence indicates PFS
-					 * selected.
-					 */
+	PK11SymKey *st_dh_shared_secret;	/* Derived shared secret
+						 * Note: during Quick Mode,
+						 * presence indicates PFS
+						 * selected.
+						 */
 	/* end of DH values */
 
 	/* In a Phase 1 state, preserve peer's public key after authentication */
@@ -672,7 +635,7 @@ struct state {
 	 * (before ST_OFFLOADED_TASK was added), its presence would
 	 * have also served as a state-is-busy marker.
 	 */
-	struct pluto_crypto_req_cont *st_offloaded_task;
+	struct job *st_offloaded_task;
 	bool st_v1_offloaded_task_in_background;
 
 	struct msg_digest *st_suspended_md;     /* suspended state-transition */
@@ -759,7 +722,7 @@ struct state {
 	bool st_xauth_soft;                     /* XAUTH failed but policy is to soft fail */
 	bool st_seen_fragmentation_supported;	/* v1 frag vid; v2 frag notify */
 	bool st_seen_hashnotify;		/* did we receive hash algo notification in IKE_INIT, then send in response as well */
-	bool st_seen_fragments;                 /* did we receive ike fragments from peer, if so use them in return as well */
+	bool st_v1_seen_fragments;              /* did we receive ike fragments from peer, if so use them in return as well */
 	bool st_seen_no_tfc;			/* did we receive ESP_TFC_PADDING_NOT_SUPPORTED */
 	bool st_seen_use_transport;		/* did we receive USE_TRANSPORT_MODE */
 	bool st_seen_use_ipcomp;		/* did we receive request for IPCOMP */
@@ -773,6 +736,7 @@ struct state {
 	generalName_t *st_requested_ca;		/* collected certificate requests */
 	uint8_t st_reply_xchg;
 	bool st_peer_wants_null;		/* We received IDr payload of type ID_NULL (and we allow POLICY_AUTH_NULL */
+	chunk_t st_seen_sec_label;
 };
 
 /*
@@ -840,11 +804,12 @@ extern void release_any_whack(struct state *st, where_t where, const char *why);
 extern void state_eroute_usage(const ip_subnet *ours, const ip_subnet *peers,
 			       unsigned long count, monotime_t nw);
 extern void delete_state(struct state *st);
+extern void delete_other_state(struct state *st, struct state *other_st);
 extern void delete_states_by_connection(struct connection *c, bool relations, struct fd *whackfd);
 extern void rekey_p2states_by_connection(struct connection *c);
 enum send_delete { PROBABLY_SEND_DELETE, DONT_SEND_DELETE, };
 extern void delete_ike_family(struct ike_sa *ike, enum send_delete send_delete);
-extern void schedule_next_child_delete(struct state *st, struct ike_sa *ike);
+extern void ikev2_schedule_next_child_delete(struct state *st, struct ike_sa *ike);
 
 struct state *ikev1_duplicate_state(struct state *st, struct fd *whackfd);
 
@@ -901,7 +866,7 @@ extern void v1_delete_state_by_username(struct state *st, void *name);
 extern void delete_state_by_id_name(struct state *st, void *name);
 
 extern void delete_cryptographic_continuation(struct state *st);
-extern void delete_states_dead_interfaces(struct fd *whackfd);
+extern void delete_states_dead_interfaces(struct logger *logger);
 extern bool dpd_active_locally(const struct state *st);
 
 /*
@@ -933,7 +898,6 @@ extern bool ikev2_viable_parent(const struct ike_sa *ike);
 
 extern bool uniqueIDs;  /* --uniqueids? */
 extern void IKE_SA_established(const struct ike_sa *ike);
-extern void revive_conns(struct fd *whackfd);
 
 void list_state_events(struct show *s, monotime_t now);
 

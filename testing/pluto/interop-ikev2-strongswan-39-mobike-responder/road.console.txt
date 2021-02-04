@@ -26,7 +26,7 @@ road #
  /testing/pluto/bin/wait-until-pluto-started
 road #
  ipsec auto --add road-eastnet
-002 added IKEv2 connection "road-eastnet"
+002 "road-eastnet": added IKEv2 connection
 road #
  echo "initdone"
 initdone
@@ -37,7 +37,7 @@ road #
 002 "road-eastnet"[1] 192.1.2.23 #1: Received unauthenticated INVALID_KE_PAYLOAD response to DH MODP2048; resending with suggested DH DH19
 1v2 "road-eastnet"[1] 192.1.2.23 #1: sent IKE_SA_INIT request
 1v2 "road-eastnet"[1] 192.1.2.23 #1: sent IKE_AUTH request {auth=IKEv2 cipher=AES_CBC_256 integ=HMAC_SHA2_256_128 prf=HMAC_SHA2_256 group=DH19}
-002 "road-eastnet"[1] 192.1.2.23 #2: IKEv2 mode peer ID is ID_FQDN: '@east'
+002 "road-eastnet"[1] 192.1.2.23 #1: IKEv2 mode peer ID is ID_FQDN: '@east'
 003 "road-eastnet"[1] 192.1.2.23 #1: authenticated using authby=secret
 002 "road-eastnet"[1] 192.1.2.23 #2: received INTERNAL_IP4_ADDRESS 192.0.3.1
 002 "road-eastnet"[1] 192.1.2.23 #2: negotiated connection [192.0.3.1-192.0.3.1:0-65535 0] -> [192.0.2.0-192.0.2.255:0-65535 0]
@@ -144,7 +144,7 @@ PING 192.0.2.254 (192.0.2.254) from 192.0.3.1 : 56(84) bytes of data.
 rtt min/avg/max/mdev = 0.XXX/0.XXX/0.XXX/0.XXX ms
 road #
  ipsec whack --trafficstatus
-006 #2: "road-eastnet"[1] 192.1.2.23, type=ESP, add_time=1234567890, inBytes=336, outBytes=336, id='@east', lease=192.0.3.1/32
+006 #2: "road-eastnet"[1] 192.1.2.23, type=ESP, add_time=1234567890, inBytes=504, outBytes=504, id='@east', lease=192.0.3.1/32
 road #
  echo done
 done
@@ -187,7 +187,7 @@ Certificate Nickname                                         Trust Attributes
                                                              SSL,S/MIME,JAR/XPI
 road #
  if [ -f /var/run/pluto/pluto.pid ]; then ipsec whack --trafficstatus ; fi
-006 #2: "road-eastnet"[1] 192.1.2.23, type=ESP, add_time=1234567890, inBytes=336, outBytes=336, id='@east', lease=192.0.3.1/32
+006 #2: "road-eastnet"[1] 192.1.2.23, type=ESP, add_time=1234567890, inBytes=504, outBytes=504, id='@east', lease=192.0.3.1/32
 road #
  if [ -f /var/run/charon.pid -o -f /var/run/strongswan/charon.pid ]; then strongswan status ; fi
 road #

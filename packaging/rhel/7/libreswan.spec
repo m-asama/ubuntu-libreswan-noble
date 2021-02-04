@@ -15,7 +15,7 @@
     FINALNSSDIR=%{_sysconfdir}/ipsec.d \\\
     INITSYSTEM=systemd \\\
     PREFIX=%{_prefix} \\\
-    PYTHON_BINARY=%{__python} \\\
+    PYTHON_BINARY=python2 \\\
     SHELL_BINARY=/bin/sh \\\
     USE_DNSSEC=%{USE_DNSSEC} \\\
     USE_FIPSCHECK=true \\\
@@ -27,14 +27,15 @@
     USE_NSS_IPSEC_PROFILE=true \\\
     USE_NSS_KDF=false \\\
     USE_SECCOMP=true \\\
-    USE_XAUTHPAM=true \\\
+    USE_AUTHPAM=true \\\
     USE_XFRM_INTERFACE_IFLA_HEADER=true \\\
 %{nil}
+
 #global prever rc1
 
 Name: libreswan
 Summary: Internet Key Exchange (IKEv1 and IKEv2) implementation for IPsec
-Version: 4.1
+Version: 4.2
 Release: %{?prever:0.}1%{?prever:.%{prever}}%{?dist}
 License: GPLv2
 Url: https://libreswan.org/
@@ -220,6 +221,7 @@ prelink -u %{_libexecdir}/ipsec/* 2>/dev/null || :
 %attr(0644,root,root) %{_tmpfilesdir}/libreswan.conf
 %attr(0644,root,root) %{_unitdir}/ipsec.service
 %attr(0644,root,root) %config(noreplace) %{_sysconfdir}/pam.d/pluto
+%config(noreplace) %{_sysconfdir}/logrotate.d/libreswan
 %{_sbindir}/ipsec
 %{_libexecdir}/ipsec
 %doc %{_mandir}/*/*
@@ -229,5 +231,5 @@ prelink -u %{_libexecdir}/ipsec/* 2>/dev/null || :
 %{_sysconfdir}/prelink.conf.d/libreswan-fips.conf
 
 %changelog
-* Sun Oct 18 2020 Team Libreswan <team@libreswan.org> - 4.1-1
+* Tue Feb 02 2021 Team Libreswan <team@libreswan.org> - 4.2-1
 - Automated build from release tar ball

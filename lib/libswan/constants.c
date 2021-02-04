@@ -1833,14 +1833,15 @@ enum_names ikev2_notify_names = {
 
 /* https://www.iana.org/assignments/ikev2-parameters/ikev2-parameters.xml#ikev2-parameters-19 */
 static const char *const ikev2_ts_type_name[] = {
-	"IKEv2_TS_IPV4_ADDR_RANGE",
-	"IKEv2_TS_IPV6_ADDR_RANGE",
-	"IKEv2_TS_FC_ADDR_RANGE",	/* not implemented */
+	"IKEv2_TS_IPV4_ADDR_RANGE",     /* 7 */
+	"IKEv2_TS_IPV6_ADDR_RANGE",     /* 8 */
+	"IKEv2_TS_FC_ADDR_RANGE",	/* 9; not implemented */
+	"IKEv2_TS_SECLABEL", /* 10; Early Code Point */
 };
 
 enum_names ikev2_ts_type_names = {
 	IKEv2_TS_IPV4_ADDR_RANGE,
-	IKEv2_TS_FC_ADDR_RANGE,
+	IKEv2_TS_SECLABEL,
 	ARRAY_REF(ikev2_ts_type_name),
 	NULL, /* prefix */
 	NULL

@@ -33,9 +33,9 @@
 #include <arpa/inet.h>
 #include <resolv.h>
 
-
 #include "sysdep.h"
 #include "constants.h"
+#include "ip_info.h"
 #include "defs.h"
 #include "id.h"
 #include "x509.h"
@@ -256,7 +256,7 @@ err_t RSA_signature_verify_nss(const struct RSA_public_key *k,
 				  + decrypted_signature.len
 				  - expected_hash->len);
 		if (!memeq(start, expected_hash->ptr, expected_hash->len)) {
-			loglog(RC_LOG_SERIOUS, "RSA Signature NOT verified");
+			llog(RC_LOG_SERIOUS, logger, "RSA Signature NOT verified");
 			SECKEY_DestroyPublicKey(publicKey);
 			return "14""NSS error: Not able to verify";
 		}
@@ -338,8 +338,8 @@ static bool take_a_crack(struct tac_state *s,
 		    kr->type->name, str_keyid(*key_id_str), story);
 		return true;
 	} else {
-		loglog(RC_LOG_SERIOUS, "an %s Sig check failed '%s' with *%s [%s]",
-		       kr->type->name, ugh + 1, str_keyid(*key_id_str), story);
+		log_state(RC_LOG_SERIOUS, s->st, "an %s Sig check failed '%s' with *%s [%s]",
+			  kr->type->name, ugh + 1, str_keyid(*key_id_str), story);
 		if (s->best_ugh == NULL || s->best_ugh[0] < ugh[0])
 			s->best_ugh = ugh;
 		if (ugh[0] > '0') {
@@ -393,9 +393,9 @@ static bool try_all_keys(const char *pubkey_description,
 			 * cheap?
 			 */
 			id_buf printkid;
-			loglog(RC_LOG_SERIOUS,
-			       "cached %s public key '%s' has expired and has been deleted",
-			       s->type->name, str_id(&key->id, &printkid));
+			log_state(RC_LOG_SERIOUS, s->st,
+				  "cached %s public key '%s' has expired and has been deleted",
+				  s->type->name, str_id(&key->id, &printkid));
 			*pp = free_public_keyentry(p);
 			continue; /* continue with next public key */
 		} else {
@@ -521,7 +521,8 @@ static struct secret *lsw_get_secret(const struct connection *c,
 	    /* case 1: */
 	    ( remote_id_was_instantiated(c) &&
 	      !(c->policy & POLICY_AGGRESSIVE) &&
-	      isanyaddr(&c->spd.that.host_addr) ) ||
+	      (address_is_unset(&c->spd.that.host_addr) ||
+	       address_is_any(&c->spd.that.host_addr)) ) ||
 
 	    /* case 2 */
 	    ( (c->policy & POLICY_PSK) &&
@@ -531,11 +532,11 @@ static struct secret *lsw_get_secret(const struct connection *c,
 		( c->kind == CK_INSTANCE &&
 		  id_is_ipaddr(&c->spd.that.id) &&
 		  /* Check if we are a road warrior instantiation, not a vnet: instantiation */
-		  isanyaddr(&c->spd.that.host_addr) ) ) )
+		  (address_is_unset(&c->spd.that.host_addr) ||
+		   address_is_any(&c->spd.that.host_addr)) ) ) )
 		) {
 		/* roadwarrior: replace that with %ANYADDR */
-		rw_id.kind = addrtypeof(&c->spd.that.host_addr) == AF_INET ?
-			     ID_IPV4_ADDR : ID_IPV6_ADDR;
+		rw_id.kind = address_type(&c->spd.that.host_addr)->id_ip_addr;
 		rw_id.ip_addr = address_any(address_type(&c->spd.that.host_addr));
 		id_buf old_buf, new_buf;
 		dbg("%s() switching remote roadwarrier ID from %s to %s (%%ANYADDR)",
@@ -689,7 +690,7 @@ const struct private_key_stuff *get_connection_private_key(const struct connecti
 			 * lacks a counted reference to the private
 			 * key.
 			 */
-			log_message(RC_LOG|LOG_STREAM/*not-whack-grrr*/, logger,
+			llog(RC_LOG|LOG_STREAM/*not-whack-grrr*/, logger,
 				    "reloaded private key matching %s certificate '%s'",
 				    c->spd.this.leftright, nickname);
 		}
@@ -719,7 +720,7 @@ const struct private_key_stuff *get_connection_private_key(const struct connecti
 							      &pks, &load_needed, logger);
 		if (err != NULL) {
 			ckaid_buf ckb;
-			log_message(RC_LOG_SERIOUS, logger,
+			llog(RC_LOG_SERIOUS, logger,
 				    "private key matching CKAID '%s' not found: %s",
 				    str_ckaid(c->spd.this.ckaid, &ckb), err);
 			return NULL;
@@ -734,7 +735,7 @@ const struct private_key_stuff *get_connection_private_key(const struct connecti
 			 * key.
 			 */
 			ckaid_buf ckb;
-			log_message(RC_LOG|LOG_STREAM/*not-whack-grr*/, logger,
+			llog(RC_LOG|LOG_STREAM/*not-whack-grr*/, logger,
 				    "reloaded private key matching %s CKAID %s",
 				    c->spd.this.leftright, str_ckaid(c->spd.this.ckaid, &ckb));
 		}
@@ -809,58 +810,36 @@ void list_public_keys(struct show *s, bool utc, bool check_pub_keys)
 
 	while (p != NULL) {
 		struct pubkey *key = p->key;
-
-		switch (key->type->alg) {
-		case PUBKEY_ALG_RSA:
-		case PUBKEY_ALG_ECDSA:
-		{
-			const char *check_expiry_msg = check_expiry(key->until_time,
-							PUBKEY_WARNING_INTERVAL,
-							TRUE);
-
-			if (!check_pub_keys ||
-			    !startswith(check_expiry_msg, "ok")) {
-				SHOW_JAMBUF(RC_COMMENT, s, buf) {
-					jam_realtime(buf, key->installed_time, utc);
-					jam(buf, ", ");
-					switch (key->type->alg) {
-					case PUBKEY_ALG_RSA:
-						jam(buf, "%4d RSA Key *%s",
-						    8 * key->u.rsa.k,
-						    str_keyid(key->u.rsa.keyid));
-						break;
-					case PUBKEY_ALG_ECDSA:
-						jam(buf, "%4d ECDSA Key *%s",
-						    8 * key->u.ecdsa.k,
-						    str_keyid(key->u.ecdsa.keyid));
-						break;
-					default:
-						bad_case(key->type->alg);
-					}
-					jam(buf, " (%s private key), until ",
-					    (lsw_has_private_rawkey(pluto_secrets, key) ? "has" : "no"));
-					jam_realtime(buf, key->until_time, utc);
-					jam(buf, " %s", check_expiry_msg);
-				}
-
-				/* XXX could be ikev2_idtype_names */
-				id_buf idb;
-
-				show_comment(s, "       %s '%s'",
-					     enum_show(&ike_idtype_names,
-						       key->id.kind),
-					     str_id(&key->id, &idb));
-
-				if (key->issuer.len > 0) {
-					dn_buf b;
-					show_comment(s, "       Issuer '%s'",
-						     str_dn(key->issuer, &b));
-				}
+		const char *check_expiry_msg = check_expiry(key->until_time,
+							    PUBKEY_WARNING_INTERVAL,
+							    TRUE);
+		if (!check_pub_keys ||
+		    !startswith(check_expiry_msg, "ok")) {
+			SHOW_JAMBUF(RC_COMMENT, s, buf) {
+				jam_realtime(buf, key->installed_time, utc);
+				jam(buf, ", ");
+				jam(buf, "%4zd %s Key %s",
+				    8 * key->size,
+				    key->type->name,
+				    str_keyid(key->keyid));
+				jam(buf, " (%s private key), until ",
+				    (lsw_has_private_rawkey(pluto_secrets, key) ? "has" : "no"));
+				jam_realtime(buf, key->until_time, utc);
+				jam(buf, " %s", check_expiry_msg);
 			}
-			break;
-		}
-		default:
-			dbg("ignoring key with unsupported alg %d", key->type->alg);
+
+			/* XXX could be ikev2_idtype_names */
+			id_buf idb;
+			show_comment(s, "       %s '%s'",
+				     enum_show(&ike_idtype_names,
+					       key->id.kind),
+				     str_id(&key->id, &idb));
+
+			if (key->issuer.len > 0) {
+				dn_buf b;
+				show_comment(s, "       Issuer '%s'",
+					     str_dn(key->issuer, &b));
+			}
 		}
 		p = p->next;
 	}

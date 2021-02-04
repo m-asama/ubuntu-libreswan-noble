@@ -63,6 +63,9 @@ typedef ip_subnet ip_selector;
 
 #endif
 
+#define PRI_SELECTOR "%s"
+#define pri_selector(S,B) str_selector(S, B)
+
 void pexpect_selector(const ip_selector *s, const char *t, where_t where);
 #define pselector(S) pexpect_selector(S, #S, HERE)
 
@@ -79,20 +82,37 @@ err_t range_to_selector(const ip_range *range,
 			const ip_protoport *protoport,
 			ip_selector *selector);
 
-/* attributes */
+err_t numeric_to_selector(shunk_t src, const struct ip_info *afi, ip_selector *dst);
+
+/*
+ * Magic values.
+ *
+ * XXX: While the headers call the all-zero address "ANY" (INADDR_ANY,
+ * IN6ADDR_ANY_INIT), the headers also refer to the IPv6 value as
+ * unspecified (for instance IN6_IS_ADDR_UNSPECIFIED()) leaving the
+ * term "unspecified" underspecified.
+ *
+ * Consequently an AF_UNSPEC address (i.e., uninitialized or unset),
+ * is identified by *_unset().
+ */
 
 extern const ip_selector unset_selector;
-
 bool selector_is_unset(const ip_selector *selector);
-#define selector_is_set !selector_is_unset
 
-void update_selector_hport(ip_selector *selector, unsigned hport);
+/* attributes */
+
 const struct ip_info *selector_type(const ip_selector *selector);
+
 unsigned selector_ipproto(const ip_selector *selector);
 const ip_protocol *selector_protocol(const ip_selector *selector);
 ip_range selector_range(const ip_selector *selector);
 ip_protoport selector_protoport(const ip_selector *selector);
+
 ip_port selector_port(const ip_selector *selector);
+
+int selector_hport(const ip_selector *selector);
+void update_selector_hport(ip_selector *selector, unsigned hport);
+
 
 /* assuming a subnet like XFRM does */
 ip_address selector_prefix(const ip_selector *selector);
@@ -107,7 +127,6 @@ bool endpoint_in_selector(const ip_endpoint *l, const ip_selector *r);
 bool address_in_selector(const ip_address *l, const ip_selector *r);
 
 bool selector_eq(const ip_selector *l, const ip_selector *r);
-bool selector_address_eq(const ip_selector *l, const ip_selector *r);
 
 /* printing */
 

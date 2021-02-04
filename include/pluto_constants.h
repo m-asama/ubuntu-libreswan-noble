@@ -50,7 +50,7 @@ enum ike_version {
  * FIPS SP800-77 sayas IKE max is 24h, IPsec max is 8h
  * We say maximum for either is 1d
  */
-#define IKE_SA_LIFETIME_DEFAULT secs_per_hour
+#define IKE_SA_LIFETIME_DEFAULT secs_per_hour * 8
 #define IKE_SA_LIFETIME_MAXIMUM secs_per_day
 #define IPSEC_SA_LIFETIME_DEFAULT secs_per_hour * 8
 #define IPSEC_SA_LIFETIME_MAXIMUM secs_per_day
@@ -131,6 +131,12 @@ enum keyword_xauthfail {
 enum keyword_ocsp_method {
 	OCSP_METHOD_GET = 0, /* really GET plus POST - see NSS code */
 	OCSP_METHOD_POST = 1, /* only POST */
+};
+
+enum global_ikev1_policy {
+	GLOBAL_IKEv1_ACCEPT = 0,
+	GLOBAL_IKEv1_REJECT = 1,
+	GLOBAL_IKEv1_DROP = 2,
 };
 
 /* corresponding name table is sd_action_names */
@@ -383,6 +389,7 @@ enum {
 
 	/* below are also enabled by debug=all */
 	DBG_CPU_USAGE_IX,
+	DBG_REFCNT_IX,
 
 	/* below are excluded from debug=base */
 	DBG_TMI_IX,
@@ -402,7 +409,8 @@ enum {
 
 #define DBG_BASE        LELEM(DBG_BASE_IX)
 #define DBG_CPU_USAGE	LELEM(DBG_CPU_USAGE_IX)
-#define DBG_ALL         (DBG_BASE | DBG_CPU_USAGE)
+#define DBG_REFCNT	LELEM(DBG_REFCNT_IX)
+#define DBG_ALL         (DBG_BASE | DBG_CPU_USAGE | DBG_REFCNT)
 
 /* singleton sets: must be kept in sync with the items! */
 
@@ -454,6 +462,7 @@ enum state_kind {
 
 	/* IKE states */
 
+#ifdef USE_IKEv1
 	STATE_IKEv1_FLOOR,
 
 	STATE_MAIN_R0 = STATE_IKEv1_FLOOR,
@@ -491,8 +500,8 @@ enum state_kind {
 
 	STATE_XAUTH_I0,                 /* client state is awaiting request */
 	STATE_XAUTH_I1,                 /* client state is awaiting result code */
-
 	STATE_IKEv1_ROOF,	/* not a state! */
+#endif
 
 	/*
 	 * IKEv2 states.
@@ -567,7 +576,7 @@ extern enum_names perspective_names;
  * (to a request) as determined by the IKEv2 "R (Response)" flag.
  *
  * Since either end can initiate a request either end can set the
- * R(Repsonse) flag.
+ * R(Response) flag.
  *
  * During a CHILD_SA exchange it is the request initiator (receives
  * the MESSAGE_RESPONSE) and request responder (receives the
@@ -610,7 +619,7 @@ enum sa_role {
 
 extern struct keywords sa_role_names;
 
-
+#ifdef USE_IKEv1
 #define PHASE1_INITIATOR_STATES  (LELEM(STATE_MAIN_I1) | \
 				  LELEM(STATE_MAIN_I2) | \
 				  LELEM(STATE_MAIN_I3) | \
@@ -622,13 +631,13 @@ extern struct keywords sa_role_names;
 				  LELEM(STATE_MODE_CFG_I1))
 
 
-#define IS_PHASE1_INIT(s) ((LELEM(s->kind) & PHASE1_INITIATOR_STATES) != LEMPTY)
+#define IS_PHASE1_INIT(ST) ((LELEM((ST)->kind) & PHASE1_INITIATOR_STATES) != LEMPTY)
 
-#define IS_PHASE1(s) (STATE_MAIN_R0 <= (s) && (s) <= STATE_AGGR_R2)
+#define IS_PHASE1(ST) (STATE_MAIN_R0 <= (ST) && (ST) <= STATE_AGGR_R2)
 
-#define IS_PHASE15(s) (STATE_XAUTH_R0 <= (s) && (s) <= STATE_XAUTH_I1)
+#define IS_PHASE15(ST) (STATE_XAUTH_R0 <= (ST) && (ST) <= STATE_XAUTH_I1)
 
-#define IS_QUICK(s) (STATE_QUICK_R0 <= (s) && (s) <= STATE_QUICK_R2)
+#define IS_QUICK(ST) (STATE_QUICK_R0 <= (ST) && (ST) <= STATE_QUICK_R2)
 
 #define ISAKMP_ENCRYPTED_STATES  (LRANGE(STATE_MAIN_R2, STATE_MAIN_I4) | \
 				  LRANGE(STATE_AGGR_R1, STATE_AGGR_R2) | \
@@ -636,17 +645,19 @@ extern struct keywords sa_role_names;
 				  LELEM(STATE_INFO_PROTECTED) | \
 				  LRANGE(STATE_XAUTH_R0, STATE_XAUTH_I1))
 
-#define IS_ISAKMP_ENCRYPTED(s) ((LELEM(s) & ISAKMP_ENCRYPTED_STATES) != LEMPTY)
+#define IS_ISAKMP_ENCRYPTED(ST) ((LELEM(ST) & ISAKMP_ENCRYPTED_STATES) != LEMPTY)
 
 /* ??? Is this really authenticate?  Even in xauth case? In STATE_INFO case? */
-#define IS_ISAKMP_AUTHENTICATED(s) (STATE_MAIN_R3 <= (s->kind) && \
-				    STATE_AGGR_R0 != (s->kind) && \
-				    STATE_AGGR_I1 != (s->kind))
+#define IS_ISAKMP_AUTHENTICATED(ST) (STATE_MAIN_R3 <= ((ST)->kind) && \
+				     STATE_AGGR_R0 != ((ST)->kind) && \
+				     STATE_AGGR_I1 != ((ST)->kind))
+#endif
 
 #define IKEV2_ISAKMP_INITIATOR_STATES (LELEM(STATE_PARENT_I0) |	\
 				       LELEM(STATE_PARENT_I1) |	\
 				       LELEM(STATE_PARENT_I2))
 
+#ifdef USE_IKEv1
 #define ISAKMP_SA_ESTABLISHED_STATES  (LELEM(STATE_MAIN_R3) | \
 				       LELEM(STATE_MAIN_I4) | \
 				       LELEM(STATE_AGGR_I2) | \
@@ -660,35 +671,49 @@ extern struct keywords sa_role_names;
 				       LELEM(STATE_XAUTH_I0) | \
 				       LELEM(STATE_XAUTH_I1) | \
 				       LELEM(STATE_V2_ESTABLISHED_IKE_SA))
+#else
+#define ISAKMP_SA_ESTABLISHED_STATES  (LELEM(STATE_V2_ESTABLISHED_IKE_SA))
+#endif
 
-#define IS_ISAKMP_SA_ESTABLISHED(s) ((LELEM(s->kind) & ISAKMP_SA_ESTABLISHED_STATES) != LEMPTY)
+#define IS_ISAKMP_SA_ESTABLISHED(ST) ((LELEM((ST)->kind) & ISAKMP_SA_ESTABLISHED_STATES) != LEMPTY)
 
-#define IPSECSA_PENDING_STATES (LELEM(STATE_V2_NEW_CHILD_I1) | \
-				LELEM(STATE_V2_NEW_CHILD_I0) | \
-				LELEM(STATE_V2_NEW_CHILD_R0) | \
-	/* due to a quirk in initiator duplication next one is also needed */ \
+#define IPSECSA_PENDING_STATES (LELEM(STATE_V2_NEW_CHILD_I1) |		\
+				LELEM(STATE_V2_NEW_CHILD_I0) |		\
+				LELEM(STATE_V2_NEW_CHILD_R0) |		\
+				/* due to a quirk in initiator duplication next one is also needed */ \
 				LELEM(STATE_PARENT_I2))
 
 /* IKEv1 or IKEv2 */
-#define IS_IPSEC_SA_ESTABLISHED(s) (IS_CHILD_SA(s) &&			\
-				    ((s->st_state->kind) == STATE_QUICK_I2 || \
-				     (s->st_state->kind) == STATE_QUICK_R1 || \
-				     (s->st_state->kind) == STATE_QUICK_R2 || \
-				     (s->st_state->kind) == STATE_V2_ESTABLISHED_CHILD_SA))
+#ifdef USE_IKEv1
+#define IS_IPSEC_SA_ESTABLISHED(ST) (IS_CHILD_SA(ST) &&			\
+				     (((ST)->st_state->kind) == STATE_QUICK_I2 || \
+				      ((ST)->st_state->kind) == STATE_QUICK_R1 || \
+				      ((ST)->st_state->kind) == STATE_QUICK_R2 || \
+				      ((ST)->st_state->kind) == STATE_V2_ESTABLISHED_CHILD_SA))
+#else
+#define IS_IPSEC_SA_ESTABLISHED(ST) (IS_CHILD_SA(ST) &&			\
+				     ((ST)->st_state->kind) == STATE_V2_ESTABLISHED_CHILD_SA)
+#endif
 
-#define IS_MODE_CFG_ESTABLISHED(s) ((s->kind) == STATE_MODE_CFG_R2)
+#define IS_MODE_CFG_ESTABLISHED(ST) (((ST)->kind) == STATE_MODE_CFG_R2)
 
 /* Only relevant to IKEv2 */
 
 /* adding for just a R2 or I3 check. Will need to be changed when parent/child discerning is fixed */
 
-#define IS_V2_ESTABLISHED(s) ((s->kind) == STATE_V2_ESTABLISHED_IKE_SA || \
-			      (s->kind) == STATE_V2_ESTABLISHED_CHILD_SA)
+#define IS_V2_ESTABLISHED(ST) (((ST)->kind) == STATE_V2_ESTABLISHED_IKE_SA || \
+			       ((ST)->kind) == STATE_V2_ESTABLISHED_CHILD_SA)
 
+#ifdef USE_IKEv1
 #define IS_IKE_SA_ESTABLISHED(ST) \
 	( IS_ISAKMP_SA_ESTABLISHED((ST)->st_state) ||	\
 		(IS_PARENT_SA_ESTABLISHED(ST) && \
 		 ((ST)->st_clonedfrom == SOS_NOBODY)))
+#else
+#define IS_IKE_SA_ESTABLISHED(ST) \
+		(IS_PARENT_SA_ESTABLISHED(ST) && \
+		 ((ST)->st_clonedfrom == SOS_NOBODY))
+#endif
 
 /*
  * ??? Issue here is that our child SA appears as a
@@ -699,8 +724,8 @@ extern struct keywords sa_role_names;
 	((ST)->st_state->kind == STATE_V2_ESTABLISHED_CHILD_SA && \
 	 IS_CHILD_SA(ST))
 
-#define IS_PARENT_SA_ESTABLISHED(st) (((st)->st_state->kind == STATE_V2_ESTABLISHED_IKE_SA) && \
-				      !IS_CHILD_SA(st))
+#define IS_PARENT_SA_ESTABLISHED(ST) (((ST)->st_state->kind == STATE_V2_ESTABLISHED_IKE_SA) && \
+				      !IS_CHILD_SA(ST))
 
 #define IS_CHILD_SA(st)  ((st)->st_clonedfrom != SOS_NOBODY)
 #define IS_IKE_SA(st)	 ((st)->st_clonedfrom == SOS_NOBODY)
@@ -915,6 +940,7 @@ enum sa_policy_bits {
 	POLICY_ESN_NO_IX,		/* send/accept ESNno */
 	POLICY_ESN_YES_IX,		/* send/accept ESNyes */
 	POLICY_INTERMEDIATE_IX, /* allow Intermediate Exchange */
+	POLICY_IGNORE_PEER_DNS_IX, /* install obtained DNS servers locally */
 	POLICY_RSASIG_v1_5_IX,
 #define POLICY_IX_LAST	POLICY_RSASIG_v1_5_IX
 };
@@ -967,6 +993,7 @@ enum sa_policy_bits {
 #define POLICY_ESN_NO		LELEM(POLICY_ESN_NO_IX)	/* accept or request ESNno */
 #define POLICY_ESN_YES		LELEM(POLICY_ESN_YES_IX)	/* accept or request ESNyes */
 #define POLICY_INTERMEDIATE	LELEM(POLICY_INTERMEDIATE_IX) /* allow Intermediate Exchange */
+#define POLICY_IGNORE_PEER_DNS	LELEM(POLICY_IGNORE_PEER_DNS_IX)
 #define POLICY_RSASIG_v1_5	LELEM(POLICY_RSASIG_v1_5_IX)
 
 #define NEGOTIATE_AUTH_HASH_SHA1		LELEM(IKEv2_HASH_ALGORITHM_SHA1)	/* rfc7427 does responder support SHA1? */
@@ -1059,6 +1086,11 @@ enum pluto_exit_code {
 	PLUTO_EXIT_UNBOUND_FAIL = 9,
 	PLUTO_EXIT_LOCK_FAIL = 10, /* historic value */
 	PLUTO_EXIT_SELINUX_FAIL = 11,
+	PLUTO_EXIT_LEAVE_STATE = 12, /* leave kernel state and routes */
+	/**/
+	PLUTO_EXIT_GIT_BISECT_CAN_NOT_TEST = 125,
+	PLUTO_EXIT_SHELL_COMMAND_NOT_FOUND = 126,
+	PLUTO_EXIT_SHELL_COMMAND_NOT_EXECUTABLE = 127,
 };
 
 #define SWAN_MAX_DOMAIN_LEN 256 /* includes nul termination */

@@ -34,7 +34,6 @@
 #include <stdlib.h>
 #include <stddef.h>
 #include <string.h>
-#include <ctype.h>
 #include <unistd.h>
 #include <errno.h>
 #include <sys/types.h>
@@ -119,7 +118,7 @@ static void help(void)
 		"	[--nm-configured] \\\n"
 #endif
 #ifdef HAVE_LABELED_IPSEC
-		"	[--labeledipsec] [--policylabel <label>] \\\n"
+		"	[--policylabel <label>] \\\n"
 #endif
 		"	[--xauthby file|pam|alwaysok] [--xauthfail hard|soft] \\\n"
 		"	[--dontrekey] [--aggressive] \\\n"
@@ -195,7 +194,7 @@ static void help(void)
 		"\n"
 		"status: whack [--status] | [--trafficstatus] | [--globalstatus] | \\\n"
 		"	[--clearstats] | [--shuntstatus] | [--fipsstatus] | [--briefstatus] \n"
-		"	[--showstates] | [--addresspoolstatus]\n"
+		"	[--showstates] | [--addresspoolstatus] [--processstatus]\n"
 		"\n"
 		"refresh dns: whack --ddns\n"
 		"\n"
@@ -203,7 +202,7 @@ static void help(void)
 		"testing: whack --seccomp-crashtest (CAREFUL!)\n"
 		"\n"
 #endif
-		"shutdown: whack --shutdown\n"
+		"shutdown: whack --shutdown [--leave-state]\n"
 		"\n"
 		"Libreswan %s\n",
 		ipsec_version_code());
@@ -324,12 +323,14 @@ enum option_enums {
 	OPT_GLOBAL_STATUS,
 	OPT_CLEAR_STATS,
 	OPT_SHUTDOWN,
+	OPT_SHUTDOWN_DIRTY,
 	OPT_TRAFFIC_STATUS,
 	OPT_SHUNT_STATUS,
 	OPT_SHOW_STATES,
 	OPT_ADDRESSPOOL_STATUS,
 	OPT_FIPS_STATUS,
 	OPT_BRIEF_STATUS,
+	OPT_PROCESS_STATUS,
 
 #ifdef HAVE_SECCOMP
 	OPT_SECCOMP_CRASHTEST,
@@ -458,7 +459,7 @@ enum option_enums {
 	CD_SHA2_TRUNCBUG,
 	CD_NMCONFIGURED,
 	CD_LABELED_IPSEC,
-	CD_POLICY_LABEL,
+	CD_SEC_LABEL,
 	CD_XAUTHBY,
 	CD_XAUTHFAIL,
 	CD_NIC_OFFLOAD,
@@ -531,6 +532,8 @@ enum option_enums {
 #define NUMERIC_ARG (1 << 11)	/* expect a numeric argument */
 #define AUX_SHIFT   12	/* amount to shift for aux information */
 
+int long_index;
+
 static const struct option long_opts[] = {
 #   define OO   OPTION_OFFSET
 	/* name, has_arg, flag, val */
@@ -590,11 +593,13 @@ static const struct option long_opts[] = {
 	{ "addresspoolstatus", no_argument, NULL, OPT_ADDRESSPOOL_STATUS + OO },
 	{ "fipsstatus", no_argument, NULL, OPT_FIPS_STATUS + OO },
 	{ "briefstatus", no_argument, NULL, OPT_BRIEF_STATUS + OO },
+	{ "processstatus", no_argument, NULL, OPT_PROCESS_STATUS + OO },
 	{ "showstates", no_argument, NULL, OPT_SHOW_STATES + OO },
 #ifdef HAVE_SECCOMP
 	{ "seccomp-crashtest", no_argument, NULL, OPT_SECCOMP_CRASHTEST + OO },
 #endif
 	{ "shutdown", no_argument, NULL, OPT_SHUTDOWN + OO },
+	{ "leave-state", no_argument, NULL, OPT_SHUTDOWN_DIRTY + OO },
 	{ "username", required_argument, NULL, OPT_USERNAME + OO },
 	{ "xauthuser", required_argument, NULL, OPT_USERNAME + OO }, /* old name */
 	{ "xauthname", required_argument, NULL, OPT_USERNAME + OO }, /* old name */
@@ -783,7 +788,7 @@ static const struct option long_opts[] = {
 	PS("ikev2-propose", IKEV2_ALLOW), /* obsolete, map onto allow */
 
 	PS("allow-narrowing", IKEV2_ALLOW_NARROWING),
-#ifdef XAUTH_HAVE_PAM
+#ifdef AUTH_HAVE_PAM
 	PS("ikev2-pam-authorize", IKEV2_PAM_AUTHORIZE),
 #endif
 	PS("ikefrag-allow", IKE_FRAG_ALLOW),
@@ -796,6 +801,7 @@ static const struct option long_opts[] = {
 	PS("nopmtudisc", NOPMTUDISC),
 	PS("ms-dh-downgrade", MSDH_DOWNGRADE),
 	PS("dns-match-id", DNS_MATCH_ID),
+	PS("ignore-peer-dns", IGNORE_PEER_DNS),
 #undef PS
 
 	{ "tcp", required_argument, NULL, CD_IKE_TCP + OO },
@@ -805,10 +811,8 @@ static const struct option long_opts[] = {
 	{ "nm_configured", no_argument, NULL, CD_NMCONFIGURED + OO }, /* backwards compat */
 	{ "nm-configured", no_argument, NULL, CD_NMCONFIGURED + OO },
 #endif
-#ifdef HAVE_LABELED_IPSEC
-	{ "labeledipsec", no_argument, NULL, CD_LABELED_IPSEC + OO },
-	{ "policylabel", required_argument, NULL, CD_POLICY_LABEL + OO },
-#endif
+
+	{ "policylabel", required_argument, NULL, CD_SEC_LABEL + OO },
 
 	{ "debug-none", no_argument, NULL, DBGOPT_NONE + OO },
 	{ "debug-all", no_argument, NULL, DBGOPT_ALL + OO },
@@ -821,6 +825,48 @@ static const struct option long_opts[] = {
 #   undef OO
 	{ 0, 0, 0, 0 }
 };
+
+/*
+ * figure out an adress family.
+ */
+struct family {
+	const char *used_by;
+	const struct ip_info *type;
+};
+
+static err_t opt_numeric_to_address(struct family *family, ip_address *address)
+{
+	err_t err = numeric_to_address(shunk1(optarg), family->type, address);
+	if (err == NULL && family->type == NULL) {
+		family->type = address_type(address);
+		family->used_by = long_opts[long_index].name;
+	}
+	return err;
+}
+
+static err_t opt_domain_to_address(struct family *family, ip_address *address)
+{
+	err_t err = domain_to_address(shunk1(optarg), family->type, address);
+	if (err == NULL && family->type == NULL) {
+		family->type = address_type(address);
+		family->used_by = long_opts[long_index].name;
+	}
+	return err;
+}
+
+static void opt_to_address(struct family *family, ip_address *address)
+{
+	diagq(opt_domain_to_address(family, address), optarg);
+}
+
+static ip_address any_address(struct family *family)
+{
+	if (family->type == NULL) {
+		family->type = &ipv4_info;
+		family->used_by = long_opts[long_index].name;
+	}
+	return family->type->any_address;
+}
 
 struct sockaddr_un ctl_addr = {
 	.sun_family = AF_UNIX,
@@ -863,17 +909,17 @@ static void check_life_time(deltatime_t life, time_t raw_limit,
 }
 
 static void check_end(struct whack_end *this, struct whack_end *that,
-		      sa_family_t caf, sa_family_t taf)
+		      struct family *caf, const struct ip_info *taf)
 {
-	if (caf != addrtypeof(&this->host_addr))
+	if (caf->type != NULL && caf->type != address_type(&this->host_addr))
 		diag("address family of host inconsistent");
 
 	if (this->has_client) {
-		if (aftoinfo(taf) != subnet_type(&this->client))
+		if (taf != subnet_type(&this->client))
 			diag("address family of client subnet inconsistent");
 	} else {
 		/* fill in anyaddr-anyaddr as (missing) client subnet */
-		ip_address cn = address_any(aftoinfo(caf));
+		ip_address cn = any_address(caf);
 		diagq(rangetosubnet(&cn, &cn, &this->client), NULL);
 	}
 
@@ -913,9 +959,7 @@ int main(int argc, char **argv)
 		cdp_seen = LEMPTY,
 		end_seen = LEMPTY,
 		algo_seen = LEMPTY;
-	const char
-		*af_used_by = NULL,
-		*tunnel_af_used_by = NULL;
+	const char *tunnel_af_used_by = NULL;
 	/* space for at most one RSA key */
 	char keyspace[RSA_MAX_ENCODING_BYTES];
 
@@ -941,6 +985,8 @@ int main(int argc, char **argv)
 
 	clear_end(&msg.right);	/* left set from this after --to */
 
+	struct family host_family = { 0, };
+
 	msg.name = NULL;
 	msg.remote_host = NULL;
 	msg.dnshostname = NULL;
@@ -957,11 +1003,6 @@ int main(int argc, char **argv)
 	/* Network Manager support */
 #ifdef HAVE_NM
 	msg.nmconfigured = FALSE;
-#endif
-
-#ifdef HAVE_LABELED_IPSEC
-	msg.labeled_ipsec = FALSE;
-	msg.policy_label = NULL;
 #endif
 
 	msg.xauthby = XAUTHBY_FILE;
@@ -983,7 +1024,6 @@ int main(int argc, char **argv)
 
 	msg.active_redirect_dests = NULL;
 
-	msg.addr_family = AF_INET;
 	msg.tunnel_addr_family = AF_INET;
 
 	msg.right.updown = DEFAULT_UPDOWN;
@@ -995,7 +1035,6 @@ int main(int argc, char **argv)
 	msg.xfrm_if_id = UINT32_MAX;
 
 	for (;;) {
-		int long_index;
 		/* numeric argument for some flags */
 		unsigned long opt_whole = 0;
 
@@ -1300,12 +1339,11 @@ int main(int argc, char **argv)
 			continue;
 
 		case OPT_DELETECRASH:	/* --crash <ip-address> */
-			msg.whack_crash = TRUE;
-			diagq(ttoaddr(optarg, 0, msg.tunnel_addr_family,
-				      &msg.whack_crash_peer), optarg);
-			if (isanyaddr(&msg.whack_crash_peer)) {
+			msg.whack_crash = true;
+			opt_to_address(&host_family, &msg.whack_crash_peer);
+			if (address_is_any(&msg.whack_crash_peer)) {
 				diagq("0.0.0.0 or 0::0 isn't a valid client address",
-					optarg);
+				      optarg);
 			}
 			continue;
 
@@ -1396,6 +1434,11 @@ int main(int argc, char **argv)
 			ignore_errors = TRUE;
 			continue;
 
+		case OPT_PROCESS_STATUS:	/* --processstatus */
+			msg.whack_process_status = true;
+			ignore_errors = true;
+			continue;
+
 		case OPT_SHOW_STATES:	/* --showstates */
 			msg.whack_show_states = TRUE;
 			ignore_errors = TRUE;
@@ -1410,11 +1453,15 @@ int main(int argc, char **argv)
 			msg.whack_shutdown = TRUE;
 			continue;
 
+		case OPT_SHUTDOWN_DIRTY:	/* --leave-state */
+			msg.whack_leave_state = TRUE;
+			continue;
+
 		case OPT_OPPO_HERE:	/* --oppohere <ip-address> */
 			tunnel_af_used_by = long_opts[long_index].name;
 			diagq(ttoaddr(optarg, 0, msg.tunnel_addr_family,
 				      &msg.oppo_my_client), optarg);
-			if (isanyaddr(&msg.oppo_my_client)) {
+			if (address_is_unset(&msg.oppo_my_client) || address_is_any(&msg.oppo_my_client)) {
 				diagq("0.0.0.0 or 0::0 isn't a valid client address",
 					optarg);
 			}
@@ -1424,7 +1471,7 @@ int main(int argc, char **argv)
 			tunnel_af_used_by = long_opts[long_index].name;
 			diagq(ttoaddr(optarg, 0, msg.tunnel_addr_family,
 				      &msg.oppo_peer_client), optarg);
-			if (isanyaddr(&msg.oppo_peer_client)) {
+			if (address_is_unset(&msg.oppo_peer_client) || address_is_any(&msg.oppo_peer_client)) {
 				diagq("0.0.0.0 or 0::0 isn't a valid client address",
 					optarg);
 			}
@@ -1473,27 +1520,28 @@ int main(int argc, char **argv)
 
 		case END_HOST:	/* --host <ip-address> */
 		{
-			lset_t new_policy = LEMPTY;
-
-			af_used_by = long_opts[long_index].name;
-			msg.right.host_addr = address_any(aftoinfo(msg.addr_family));
+			lset_t new_policy;
 			if (streq(optarg, "%any")) {
+				new_policy = LEMPTY;
+				msg.right.host_addr = any_address(&host_family);
 			} else if (streq(optarg, "%opportunistic")) {
 				/* always use tunnel mode; mark as opportunistic */
-				new_policy |= POLICY_TUNNEL | POLICY_OPPORTUNISTIC;
+				new_policy = POLICY_TUNNEL | POLICY_OPPORTUNISTIC;
+				msg.right.host_addr = any_address(&host_family);
 			} else if (streq(optarg, "%group")) {
 				/* always use tunnel mode; mark as group */
-				new_policy |= POLICY_TUNNEL | POLICY_GROUP;
+				new_policy = POLICY_TUNNEL | POLICY_GROUP;
+				msg.right.host_addr = any_address(&host_family);
 			} else if (streq(optarg, "%opportunisticgroup")) {
 				/* always use tunnel mode; mark as opportunistic */
-				new_policy |= POLICY_TUNNEL | POLICY_OPPORTUNISTIC |
-					      POLICY_GROUP;
+				new_policy = POLICY_TUNNEL | POLICY_OPPORTUNISTIC | POLICY_GROUP;
+				msg.right.host_addr = any_address(&host_family);
 			} else if (msg.left.id != NULL && !streq(optarg, "%null")) {
-				if (ttoaddr_num(optarg, 0, msg.addr_family,
-					&msg.right.host_addr) == NULL) {
+				new_policy = LEMPTY;
+				if (opt_numeric_to_address(&host_family, &msg.right.host_addr) == NULL) {
 					/*
 					 * we have a proper numeric IP
-					 * address
+					 * address.
 					 */
 				} else {
 					/*
@@ -1503,16 +1551,15 @@ int main(int argc, char **argv)
 					 * the syntax.
 					 */
 					msg.dnshostname = optarg;
-					ttoaddr(optarg, 0, msg.addr_family,
-						&msg.right.host_addr);
+					opt_domain_to_address(&host_family, &msg.right.host_addr);
 					/*
-					 * we don't fail here.
-					 * pluto will re-check the DNS later
+					 * we don't fail here.  pluto
+					 * will re-check the DNS later
 					 */
 				}
 			} else {
-				diagq(ttoaddr(optarg, 0, msg.addr_family,
-				      &msg.right.host_addr), optarg);
+				new_policy = LEMPTY;
+				opt_to_address(&host_family, &msg.right.host_addr);
 			}
 
 			msg.policy |= new_policy;
@@ -1595,25 +1642,20 @@ int main(int argc, char **argv)
 			continue;
 
 		case END_NEXTHOP:	/* --nexthop <ip-address> */
-			af_used_by = long_opts[long_index].name;
 			if (streq(optarg, "%direct")) {
-				msg.right.host_nexthop = address_any(aftoinfo(msg.addr_family));
+				msg.right.host_nexthop = any_address(&host_family);
 			} else {
-				diagq(ttoaddr(optarg, 0, msg.addr_family,
-					      &msg.right.host_nexthop),
-				      optarg);
+				opt_to_address(&host_family, &msg.right.host_nexthop);
 			}
 			continue;
 
 		case END_SRCIP:	/* --srcip <ip-address> */
-			af_used_by = long_opts[long_index].name;
-			diagq(ttoaddr(optarg, 0, msg.addr_family,
-				      &msg.right.host_srcip), optarg);
+			opt_to_address(&host_family, &msg.right.host_srcip);
 			continue;
 
 		case END_VTIIP:	/* --vtiip <ip-address/mask> */
-			diagq(text_cidr_to_subnet(shunk1(optarg), aftoinfo(msg.tunnel_addr_family),
-						  &msg.right.host_vtiip), optarg);
+			diagq(numeric_to_cidr(shunk1(optarg), aftoinfo(msg.tunnel_addr_family),
+					      &msg.right.host_vtiip), optarg);
 			continue;
 
 		/*
@@ -1640,8 +1682,8 @@ int main(int argc, char **argv)
 			    startswith(optarg, "vnet:")) {
 				msg.right.virt = optarg;
 			} else {
-				diagq(ttosubnet(optarg, 0,
-						msg.tunnel_addr_family,
+				diagq(ttosubnet(shunk1(optarg),
+						aftoinfo(msg.tunnel_addr_family),
 						'6', &msg.right.client,
 						logger),
 					optarg);
@@ -1974,27 +2016,14 @@ int main(int argc, char **argv)
 				diag("--tcp-options are 'yes', 'no' or 'fallback'");
 			continue;
 
-#ifdef HAVE_LABELED_IPSEC
-		case CD_LABELED_IPSEC:	/* --labeledipsec */
-			msg.labeled_ipsec = TRUE;
+		case CD_LABELED_IPSEC:	/* obsolete --labeledipsec */
+			/* ignore */
 			continue;
 
-		case CD_POLICY_LABEL:	/* --policylabel */
-			msg.policy_label = optarg;
-			continue;
-#endif
-
-		case CD_CONNIPV4:	/* --ipv4 */
-			if (LHAS(cd_seen, CD_CONNIPV6 - CD_FIRST))
-				diag("--ipv4 conflicts with --ipv6");
-
-			/*
-			 * Since this is the default, the flag is redundant.
-			 * So we don't need to set msg.addr_family
-			 * and we don't need to check af_used_by
-			 * and we don't have to consider defaulting
-			 * tunnel_addr_family.
-			 */
+		case CD_SEC_LABEL:	/* --sec-label */
+			/* we only support symmetric labels but put it in struct end */
+			msg.right.sec_label = optarg;
+			msg.left.sec_label = optarg;
 			continue;
 
 		case ALGO_RSASIG: /* --rsasig */
@@ -2055,23 +2084,59 @@ int main(int argc, char **argv)
 			msg.policy |= POLICY_ECDSA;
 			continue;
 
-		case CD_CONNIPV6:	/* --ipv6 */
-			if (LHAS(cd_seen, CD_CONNIPV4 - CD_FIRST))
-				diag("--ipv6 conflicts with --ipv4");
+		case CD_CONNIPV4:	/* --ipv4; mimic --ipv6 */
+			if (host_family.type == &ipv4_info) {
+				/* ignore redundant options */
+				continue;
+			}
 
-			if (af_used_by != NULL)
-				diagq("--ipv6 must precede", af_used_by);
+			if (LHAS(cd_seen, CD_CONNIPV6 - CD_FIRST)) {
+				/* i.e., --ipv6 ... --ipv4 */
+				diag("--ipv4 conflicts with --ipv6");
+			}
 
-			af_used_by = long_opts[long_index].name;
-			msg.addr_family = AF_INET6;
+			if (host_family.used_by != NULL) {
+				/* i.e., --host ::1 --ipv4; useful? wrong message? */
+				diagq("--ipv4 must precede", host_family.used_by);
+			}
+			host_family.used_by = long_opts[long_index].name;
+			host_family.type = &ipv4_info;
 
 			/*
 			 * Consider defaulting tunnel_addr_family to AF_INET6.
 			 * Do so only if it hasn't yet been specified or used.
 			 */
 			if (LDISJOINT(cd_seen,
-				      LELEM(CD_TUNNELIPV4 -
-					    CD_FIRST) |
+				      LELEM(CD_TUNNELIPV4 - CD_FIRST) |
+				      LELEM(CD_TUNNELIPV6 - CD_FIRST)) &&
+			    tunnel_af_used_by == NULL)
+				msg.tunnel_addr_family = AF_INET;
+			continue;
+
+		case CD_CONNIPV6:	/* --ipv6; mimic ipv4 */
+			if (host_family.type == &ipv6_info) {
+				/* ignore redundant options */
+				continue;
+			}
+
+			if (LHAS(cd_seen, CD_CONNIPV4 - CD_FIRST)) {
+				/* i.e., --ipv4 ... --ipv6 */
+				diag("--ipv6 conflicts with --ipv4");
+			}
+
+			if (host_family.used_by != NULL) {
+				/* i.e., --host 0.0.0.1 --ipv6; useful? wrong message? */
+				diagq("--ipv6 must precede", host_family.used_by);
+			}
+			host_family.used_by = long_opts[long_index].name;
+			host_family.type = &ipv6_info;
+
+			/*
+			 * Consider defaulting tunnel_addr_family to AF_INET6.
+			 * Do so only if it hasn't yet been specified or used.
+			 */
+			if (LDISJOINT(cd_seen,
+				      LELEM(CD_TUNNELIPV4 - CD_FIRST) |
 				      LELEM(CD_TUNNELIPV6 - CD_FIRST)) &&
 			    tunnel_af_used_by == NULL)
 				msg.tunnel_addr_family = AF_INET6;
@@ -2082,7 +2147,7 @@ int main(int argc, char **argv)
 				diag("--tunnelipv4 conflicts with --tunnelipv6");
 
 			if (tunnel_af_used_by != NULL)
-				diagq("--tunnelipv4 must precede", af_used_by);
+				diagq("--tunnelipv4 must precede", tunnel_af_used_by);
 
 			msg.tunnel_addr_family = AF_INET;
 			continue;
@@ -2092,7 +2157,7 @@ int main(int argc, char **argv)
 				diag("--tunnelipv6 conflicts with --tunnelipv4");
 
 			if (tunnel_af_used_by != NULL)
-				diagq("--tunnelipv6 must precede", af_used_by);
+				diagq("--tunnelipv6 must precede", tunnel_af_used_by);
 
 			msg.tunnel_addr_family = AF_INET6;
 			continue;
@@ -2181,7 +2246,7 @@ int main(int argc, char **argv)
 			if (streq(optarg, "file")) {
 				msg.xauthby = XAUTHBY_FILE;
 				continue;
-#ifdef XAUTH_HAVE_PAM
+#ifdef AUTH_HAVE_PAM
 			} else if (streq(optarg, "pam")) {
 				msg.xauthby = XAUTHBY_PAM;
 				continue;
@@ -2382,8 +2447,9 @@ int main(int argc, char **argv)
 	}
 
 
-	if (oppo_dport != 0)
-		setportof(htons(oppo_dport), &msg.oppo_peer_client);
+	if (oppo_dport != 0) {
+		update_endpoint_port(&msg.oppo_peer_client, ip_hport(oppo_dport));
+	}
 
 	if (optind != argc) {
 		/*
@@ -2434,11 +2500,11 @@ int main(int argc, char **argv)
 				diag("encryption required for opportunism");
 		}
 
-		check_end(&msg.left, &msg.right,
-			  msg.addr_family, msg.tunnel_addr_family);
+		check_end(&msg.left, &msg.right, &host_family,
+			  aftoinfo(msg.tunnel_addr_family));
 
-		check_end(&msg.right, &msg.left,
-			  msg.addr_family, msg.tunnel_addr_family);
+		check_end(&msg.right, &msg.left, &host_family,
+			  aftoinfo(msg.tunnel_addr_family));
 
 		if (subnet_type(&msg.left.client) !=
 		    subnet_type(&msg.right.client))
@@ -2510,6 +2576,7 @@ int main(int argc, char **argv)
 	      msg.whack_reread || msg.whack_crash || msg.whack_shunt_status ||
 	      msg.whack_status || msg.whack_global_status || msg.whack_traffic_status ||
 	      msg.whack_addresspool_status ||
+	      msg.whack_process_status ||
 	      msg.whack_fips_status || msg.whack_brief_status || msg.whack_clear_stats || msg.whack_options ||
 	      msg.whack_shutdown || msg.whack_purgeocsp || msg.whack_seccomp_crashtest || msg.whack_show_states ||
 	      msg.whack_rekey_ike || msg.whack_rekey_ipsec))

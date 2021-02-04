@@ -35,6 +35,7 @@
 #include "ip_range.h"
 #include "ip_subnet.h"
 #include "ip_protoport.h"
+#include "ip_cidr.h"
 
 #ifndef DEFAULT_RUNDIR
 # define DEFAULT_RUNDIR "/run/pluto/"
@@ -72,9 +73,12 @@
  * and because whack is a separate program from pluto.
  */
 struct whack_end {
-	char *id;	/* id string (if any) -- decoded by pluto */
-	char *ca;	/* distinguished name string (if any) -- parsed by pluto */
-	char *groups;	/* access control groups (if any) -- parsed by pluto */
+	char *leftright;	/* either "left" or "right" */
+
+	char *id;		/* id string (if any) -- decoded by pluto */
+	char *sec_label;	/* sec_label string (if any) -- decoded by pluto */
+	char *ca;		/* distinguished name string (if any) -- parsed by pluto */
+	char *groups;		/* access control groups (if any) -- parsed by pluto */
 
 	/*
 	 * Where, if anywhere, is the public/private key coming from?
@@ -92,8 +96,8 @@ struct whack_end {
 	unsigned host_ikeport;
 	ip_address host_nexthop;
 	ip_address host_srcip;
-	ip_subnet host_vtiip;
-	ip_subnet ifaceip;
+	ip_cidr host_vtiip;
+	ip_cidr ifaceip;
 
 	ip_subnet client;
 	ip_protoport protoport;
@@ -145,6 +149,9 @@ struct whack_message {
 	 * If you change anything earlier in this struct, update WHACK_BASIC_MAGIC.
 	 */
 
+	bool whack_process_status; /* non-basic */
+
+	bool whack_leave_state; /* dont send delete or  clean kernel state on shutdown */
 	/* name is used in connection and initiate */
 	size_t name_len; /* string 1 */
 	char *name;
@@ -235,8 +242,7 @@ struct whack_message {
 	reqid_t sa_reqid;
 	int nflog_group;
 
-	bool labeled_ipsec;
-	char *policy_label;
+	char *sec_label;
 
 	/*  note that each end contains string 2/5.id, string 3/6 cert,
 	 *  and string 4/7 updown
@@ -245,7 +251,6 @@ struct whack_message {
 	struct whack_end right;
 
 	/* note: if the client is the gateway, the following must be equal */
-	sa_family_t addr_family;	/* between gateways */
 	sa_family_t tunnel_addr_family;	/* between clients */
 
 	char *ike;			/* ike algo string (separated by commas) */
@@ -325,7 +330,7 @@ struct whack_message {
 	lset_t whack_list;
 
 	/* for WHACK_REREAD */
-	u_char whack_reread;
+	uint8_t whack_reread;
 
 	/* for connalias string */
 	char *connalias;

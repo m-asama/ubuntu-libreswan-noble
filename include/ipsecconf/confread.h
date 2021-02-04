@@ -22,6 +22,8 @@
 #ifndef _IPSEC_CONFREAD_H_
 #define _IPSEC_CONFREAD_H_
 
+#include <sys/queue.h>		/* for TAILQ_ENTRY() */
+
 #include "ipsecconf/keywords.h"
 
 # define DEFAULT_UPDOWN "ipsec _updown"
@@ -31,6 +33,7 @@
 #include "ip_range.h"
 #include "ip_subnet.h"
 #include "ip_protoport.h"
+#include "ip_cidr.h"
 #include "lswcdefs.h"
 
 struct logger;
@@ -62,10 +65,11 @@ struct starter_end {
 	ip_address sourceip;
 	bool has_client;
 	ip_subnet subnet;
-	ip_subnet vti_ip;
-	ip_subnet ifaceip;
+	ip_cidr vti_ip;
+	ip_cidr ifaceip;
 	char *iface;
 	char *id;
+	char *sec_label;
 	enum keyword_authby authby;
 
 	ip_protoport protoport;
@@ -126,7 +130,7 @@ struct starter_conn {
 	char *modecfg_dns;
 	char *modecfg_domains;
 	char *modecfg_banner;
-	char *policy_label;
+	char *sec_label;
 	char *conn_mark_both;
 	char *conn_mark_in;
 	char *conn_mark_out;

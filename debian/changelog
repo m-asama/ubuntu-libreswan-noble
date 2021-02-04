@@ -1,3 +1,12 @@
+libreswan (4.2-1) unstable; urgency=medium
+
+  * New upstream release 4.2
+  * drop spelling patch already merged upstream
+  * fix more spelling
+  * move from USE_XAUTHPAM to USE_AUTHPAM, as recommended by upstream
+
+ -- Daniel Kahn Gillmor <dkg@fifthhorseman.net>  Wed, 03 Feb 2021 19:37:09 -0500
+
 libreswan (4.1-4) unstable; urgency=medium
 
   * supply the same flags during install as during build

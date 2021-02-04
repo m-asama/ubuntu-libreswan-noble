@@ -23,6 +23,21 @@
 
 const ip_endpoint unset_endpoint; /* all zeros */
 
+ip_address strip_endpoint(const ip_endpoint *in, where_t where UNUSED)
+{
+	if (in->hport != 0 || in->ipproto != 0 || in->is_endpoint) {
+		endpoint_buf b;
+		dbg("stripping endpoint %s of is_endpoint=%d hport=%u ipproto=%u "PRI_WHERE,
+		    str_endpoint(in, &b), in->is_endpoint,
+		    in->hport, in->ipproto, pri_where(where));
+	}
+	ip_address out = {
+		.version = in->version,
+		.bytes = in->bytes,
+	};
+	return out;
+}
+
 static ip_endpoint raw_endpoint(const struct ip_protocol *protocol,
 				const ip_address *address, int hport)
 {
@@ -59,13 +74,7 @@ ip_address endpoint_address(const ip_endpoint *endpoint)
 	if (afi == NULL) {
 		return unset_address; /* empty_address? */
 	}
-	shunk_t bytes = {
-		.ptr = &endpoint->bytes,
-		.len = afi->ip_size,
-	};
-	ip_address address = address_from_shunk(afi, bytes);
-	paddress(&address);
-	return address;
+	return address_from_raw(afi, &endpoint->bytes);
 }
 
 int endpoint_hport(const ip_endpoint *endpoint)
@@ -90,7 +99,12 @@ ip_port endpoint_port(const ip_endpoint *endpoint)
 	return ip_hport(endpoint->hport);
 }
 
-ip_endpoint set_endpoint_hport(const ip_endpoint *endpoint, int hport)
+void update_endpoint_port(ip_endpoint *endpoint, ip_port port)
+{
+	*endpoint = set_endpoint_port(endpoint, port);
+}
+
+ip_endpoint set_endpoint_port(const ip_endpoint *endpoint, ip_port port)
 {
 	const struct ip_info *afi = endpoint_type(endpoint);
 	if (afi == NULL) {
@@ -98,30 +112,29 @@ ip_endpoint set_endpoint_hport(const ip_endpoint *endpoint, int hport)
 		dbg("endpoint has unspecified type");
 		return unset_endpoint;
 	}
-#ifdef ENDPOINT_TYPE
-	ip_endpoint dst = {
-		.address = endpoint->address,
-		.hport = hport,
-	};
-	return dst;
-#else
+
 	ip_endpoint dst = *endpoint;
-	dst.hport = hport;
-	return dst;
+	dst.hport = hport(port);
+#if 0
+	pendpoint(&dst);
 #endif
+	return dst;
 }
 
 const struct ip_info *endpoint_type(const ip_endpoint *endpoint)
 {
-	/*
-	 * Avoid endpoint*() functions as things quickly get
-	 * recursive.
-	 */
-#if defined(ENDPOINT_TYPE)
-	return address_type(&endpoint->address);
-#else
-	return address_type(endpoint);
-#endif
+	if (endpoint == NULL) {
+		return NULL;
+	}
+	return ip_version_info(endpoint->version);
+}
+
+bool endpoint_is_unset(const ip_endpoint *endpoint)
+{
+	if (endpoint == NULL) {
+		return true;
+	}
+	return thingeq(*endpoint, unset_endpoint);
 }
 
 const struct ip_protocol *endpoint_protocol(const ip_endpoint *endpoint)
@@ -129,18 +142,23 @@ const struct ip_protocol *endpoint_protocol(const ip_endpoint *endpoint)
 	return protocol_by_ipproto(endpoint->ipproto);
 }
 
-bool endpoint_is_set(const ip_endpoint *endpoint)
+bool endpoint_is_specified(const ip_endpoint *endpoint)
 {
-	return endpoint_type(endpoint) != NULL;
-}
-
-bool endpoint_is_specified(const ip_endpoint *e)
-{
-#ifdef ENDPOINT_TYPE
-	return address_is_specified(&e->address);
-#else
-	return address_is_specified(e);
-#endif
+	if (endpoint_is_unset(endpoint)) {
+		return false;
+	}
+	const struct ip_info *afi = endpoint_type(endpoint);
+	if (afi == NULL) {
+		return false;
+	}
+	if (memeq(&endpoint->bytes, &afi->any_address.bytes, afi->ip_size)) {
+		/* any address (but we know it is zero) */
+		return false;
+	}
+	if (endpoint->hport == 0) {
+		dbg("treating endpoint with unset port as specified");
+	}
+	return true;
 }
 
 /*
@@ -227,21 +245,52 @@ const char *str_sensitive_endpoint(const ip_endpoint *endpoint, endpoint_buf *ds
 	return dst->buf;
 }
 
-bool endpoint_eq(const ip_endpoint l, ip_endpoint r)
+bool endpoint_eq(const ip_endpoint *l, const ip_endpoint *r)
 {
-	if (l.version == r.version &&
-	    l.hport == r.hport &&
-	    memeq(&l.bytes, &r.bytes, sizeof(l.bytes))) {
-		if (l.ipproto == r.ipproto) {
-			/* both 0; or both valid */
-			return true;
-		}
-		if (l.ipproto == 0 || r.ipproto == 0) {
-			dbg("endpoint fuzzy ipproto match");
-			return true;
-		}
+	const struct ip_info *lt = endpoint_type(l);
+	const struct ip_info *rt = endpoint_type(r);
+	if (lt == NULL && rt == NULL) {
+		/* unset//NULL endpoints are equal */
+		return true;
 	}
-	return false;
+	if (lt != rt) {
+		return false;
+	}
+	if (l->hport != r->hport) {
+		return false;
+	}
+	if (!memeq(&l->bytes, &r->bytes, sizeof(l->bytes))) {
+		return false;
+	}
+	if (l->ipproto != 0 && r->ipproto != 0 &&
+	    l->ipproto != r->ipproto) {
+		return false;
+	}
+	if (l->ipproto == 0 || r->ipproto == 0) {
+		/*
+		 * XXX: note the <<#if 0 pendpoint()>> sprinkled all
+		 * over this file.
+		 *
+		 * There is (was?) code lurking in pluto that does not
+		 * initialize the ip_endpoint's .iproto field.  For
+		 * instance by assigning an ip_address to an
+		 * ip_endpoint (the two are still compatible).
+		 *
+		 * This dbg() line is one step towards tracking these
+		 * cases down.
+		 *
+		 * (If the intent is for some sort of wildcard match
+		 * then either ip_selector or ip_subnet can be used.)
+		 */
+		dbg("endpoint fuzzy ipproto match");
+	}
+	return true;
+}
+
+bool endpoint_address_eq(const ip_endpoint *endpoint, const ip_address *address)
+{
+	ip_address ea = endpoint_address(endpoint);
+	return address_eq(&ea, address);
 }
 
 void pexpect_endpoint(const ip_endpoint *e, const char *s, where_t where)
@@ -252,9 +301,9 @@ void pexpect_endpoint(const ip_endpoint *e, const char *s, where_t where)
 		    e->is_address == true ||
 		    e->hport == 0 ||
 		    e->ipproto == 0) {
-			address_buf b;
-			dbg("EXPECTATION FAILED: %s is not an endpoint; "PRI_ADDRESS" "PRI_WHERE,
-			    s, pri_address(e, &b),
+			endpoint_buf b;
+			dbg("EXPECTATION FAILED: %s is not an endpoint; "PRI_ENDPOINT" "PRI_WHERE,
+			    s, pri_endpoint(e, &b),
 			    pri_where(where));
 		}
 	}

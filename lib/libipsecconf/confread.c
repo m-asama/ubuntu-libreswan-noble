@@ -33,11 +33,12 @@
 #include <stdio.h>
 #include <string.h>
 #include <assert.h>
-#include <ctype.h>
 
 #include "lswalloc.h"
 #include "ip_address.h"
 #include "ip_info.h"
+#include "hunk.h"		/* for char_is_space() */
+#include "ip_cidr.h"
 
 #include "ipsecconf/confread.h"
 #include "ipsecconf/starterlog.h"
@@ -279,7 +280,7 @@ static char **tokens_from_string(const char *value, int *n)
 	int count = 0;
 	for (char *b = val; b < end; ) {
 		char *e;
-		for (e = b; *e != '\0' && !isblank(*e); e++)
+		for (e = b; *e != '\0' && !char_isspace(*e); e++)
 			;
 		*e = '\0';
 		if (e != b)
@@ -393,7 +394,8 @@ static bool load_setup(struct starter_config *cfg,
  *
  * The function checks that IP addresses are valid, nexthops are
  * present (if needed) as well as policies, and sets the leftID
- * from the left= if it isn't set.
+ * from the left= if it isn't set. It sets the conn's sec_label
+ * into its left/right struct end options
  *
  * @param conn_st a connection definition
  * @param end a connection end
@@ -510,7 +512,12 @@ static bool validate_end(struct starter_conn *conn_st,
 
 	if (end->strings_set[KSCF_VTI_IP]) {
 		const char *value = end->strings[KSCF_VTI_IP];
-		err_t oops = text_cidr_to_subnet(shunk1(value), NULL, &end->vti_ip);
+		err_t oops = numeric_to_cidr(shunk1(value), NULL, &end->vti_ip);
+		if (oops != NULL) {
+			ERR_FOUND("bad addr %s%s=%s [%s]",
+				  leftright, "vti", value, oops);
+		}
+		oops = cidr_specified(&end->vti_ip);
 		if (oops != NULL) {
 			ERR_FOUND("bad addr %s%s=%s [%s]",
 				  leftright, "vti", value, oops);
@@ -532,7 +539,7 @@ static bool validate_end(struct starter_conn *conn_st,
 			end->virt = clone_str(value, "validate_end item");
 		} else {
 			end->has_client = TRUE;
-			er = ttosubnet(value, 0, AF_UNSPEC, '0',
+			er = ttosubnet(shunk1(value), AF_UNSPEC, '0',
 				       &end->subnet, logger);
 		}
 		if (er != NULL)
@@ -601,6 +608,14 @@ static bool validate_end(struct starter_conn *conn_st,
 		}
 	}
 
+	/* Note label is conn option copied to both end's option */
+	if (conn_st->strings_set[KSCF_SA_SEC_LABEL]) {
+		char *value = conn_st->strings[KSCF_SA_SEC_LABEL];
+
+		pfreeany(end->sec_label);
+		end->sec_label = clone_str(value, "end->sec_label");
+	}
+
 	if (end->options_set[KSCF_RSASIGKEY]) {
 		end->rsasigkey_type = end->options[KSCF_RSASIGKEY];
 
@@ -653,11 +668,7 @@ static bool validate_end(struct starter_conn *conn_st,
 					leftright, value, er);
 		}
 		if (!end->has_client) {
-			er = endtosubnet(&end->sourceip, &end->subnet, HERE);
-			if (er != NULL) {
-				ERR_FOUND("attempt to default %ssubnet from %s failed: %s",
-					leftright, value, er);
-			}
+			end->subnet = subnet_from_address(&end->sourceip);
 			end->has_client = TRUE;
 		}
 		if (end->strings_set[KSCF_INTERFACE_IP]) {
@@ -727,7 +738,12 @@ static bool validate_end(struct starter_conn *conn_st,
 
 	if (end->strings_set[KSCF_INTERFACE_IP]) {
 		const char *value = end->strings[KSCF_INTERFACE_IP];
-		err_t oops = text_cidr_to_subnet(shunk1(value), NULL, &end->ifaceip);
+		err_t oops = numeric_to_cidr(shunk1(value), NULL, &end->ifaceip);
+		if (oops != NULL) {
+			ERR_FOUND("bad addr %s%s=%s [%s]",
+				  leftright, "interface-ip", value, oops);
+		}
+		oops = cidr_specified(&end->ifaceip);
 		if (oops != NULL) {
 			ERR_FOUND("bad addr %s%s=%s [%s]",
 				  leftright, "interface-ip", value, oops);
@@ -739,7 +755,6 @@ static bool validate_end(struct starter_conn *conn_st,
 					leftright,
 					end->strings[KSCF_SOURCEIP]);
 		}
-
 	}
 
 	if (end->options_set[KNCF_XAUTHSERVER] ||
@@ -1245,6 +1260,7 @@ static bool load_conn(struct starter_conn *conn,
 	KW_POLICY_FLAG(KNCF_DNS_MATCH_ID, POLICY_DNS_MATCH_ID);
 	KW_POLICY_FLAG(KNCF_SHA2_TRUNCBUG, POLICY_SHA2_TRUNCBUG);
 	KW_POLICY_FLAG(KNCF_INTERMEDIATE, POLICY_INTERMEDIATE);
+	KW_POLICY_FLAG(KNCF_IGNORE_PEER_DNS, POLICY_IGNORE_PEER_DNS);
 
 	if (conn->options_set[KNCF_SAN_ON_CERT]) {
 		if (!conn->options[KNCF_SAN_ON_CERT])
@@ -1269,12 +1285,7 @@ static bool load_conn(struct starter_conn *conn,
 	str_to_conn(modecfg_domains, KSCF_MODECFGDOMAINS);
 	str_to_conn(modecfg_banner, KSCF_MODECFGBANNER);
 
-#ifdef HAVE_LABELED_IPSEC
-	str_to_conn(policy_label, KSCF_POLICY_LABEL);
-	if (conn->policy_label != NULL)
-		starter_log(LOG_LEVEL_DEBUG, "connection's policy label: %s",
-				conn->policy_label);
-#endif
+	str_to_conn(sec_label, KSCF_SA_SEC_LABEL); /* copied to left/right later */
 
 	str_to_conn(conn_mark_both, KSCF_CONN_MARK_BOTH);
 	str_to_conn(conn_mark_in, KSCF_CONN_MARK_IN);
@@ -1522,6 +1533,9 @@ static bool load_conn(struct starter_conn *conn,
 	if (conn->options_set[KNCF_AUTO])
 		conn->desired_state = conn->options[KNCF_AUTO];
 
+	if (conn->desired_state == STARTUP_KEEP)
+		conn->policy |= POLICY_UP; /* auto=keep means once up, keep up */
+
 	return err;
 }
 
@@ -1558,7 +1572,7 @@ static void copy_conn_default(struct starter_conn *conn,
 	STR_FIELD(conn_mark_both);
 	STR_FIELD(conn_mark_in);
 	STR_FIELD(conn_mark_out);
-	STR_FIELD(policy_label);
+	STR_FIELD(sec_label);
 	STR_FIELD(conn_mark_both);
 	STR_FIELD(conn_mark_in);
 	STR_FIELD(conn_mark_out);
@@ -1575,6 +1589,7 @@ static void copy_conn_default(struct starter_conn *conn,
 
 	STR_FIELD_END(iface);
 	STR_FIELD_END(id);
+	STR_FIELD_END(sec_label);
 	STR_FIELD_END(rsasigkey);
 	STR_FIELD_END(virt);
 	STR_FIELD_END(certx);
@@ -1735,7 +1750,7 @@ static void confread_free_conn(struct starter_conn *conn)
 	STR_FIELD(conn_mark_both);
 	STR_FIELD(conn_mark_in);
 	STR_FIELD(conn_mark_out);
-	STR_FIELD(policy_label);
+	STR_FIELD(sec_label);
 	STR_FIELD(conn_mark_both);
 	STR_FIELD(conn_mark_in);
 	STR_FIELD(conn_mark_out);
@@ -1752,6 +1767,7 @@ static void confread_free_conn(struct starter_conn *conn)
 
 	STR_FIELD_END(iface);
 	STR_FIELD_END(id);
+	STR_FIELD_END(sec_label);
 	STR_FIELD_END(rsasigkey);
 	STR_FIELD_END(virt);
 	STR_FIELD_END(certx);

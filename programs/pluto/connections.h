@@ -30,8 +30,6 @@
 #ifndef CONNECTIONS_H
 #define CONNECTIONS_H
 
-#include <sys/queue.h>
-
 #include "fd.h"
 #include "id.h"    /* for struct id */
 #include "lmod.h"
@@ -161,8 +159,6 @@ typedef struct {
 size_t jam_policy_prio(struct jambuf *buf, policy_prio_t pp);
 const char *str_policy_prio(policy_prio_t pp, policy_prio_buf *buf);
 
-struct virtual_t;	/* opaque type */
-
 struct host_pair;	/* opaque type */
 
 struct end {
@@ -171,13 +167,14 @@ struct end {
 
 	enum keyword_host host_type;
 	char *host_addr_name;	/* string version from whack */
+	ip_address host_addr;
+	uint16_t host_port;		/* where the IKE port is */
+	bool host_encap;
 	ip_address
-		host_addr,
 		host_nexthop,
 		host_srcip;
-	ip_subnet
-		host_vtiip,
-		ifaceip;
+	ip_cidr host_vtiip;
+	ip_cidr ifaceip;
 
 	ip_selector client;
 
@@ -192,11 +189,11 @@ struct end {
 		} host;
 	} raw;
 
+	chunk_t sec_label;
 	bool key_from_DNS_on_demand;
 	bool has_client;
 	bool has_id_wildcards;
 	char *updown;
-	uint16_t host_port;		/* where the IKE port is */
 	/*
 	 * Was the PORT, in the PROTOPORT included in the whack
 	 * message "wild"?  Can't use .port as that will have been
@@ -211,7 +208,7 @@ struct end {
 	ckaid_t *ckaid;
 	chunk_t ca;			/* CA distinguished name of the end certificate's issuer */
 
-	struct virtual_t *virt;
+	struct virtual_ip *virt;
 
 	enum keyword_authby authby;
 
@@ -280,6 +277,7 @@ struct connection {
 	co_serial_t serialno;
 	co_serial_t serial_from;
 	char *name;
+	struct logger *logger;
 	enum ike_version ike_version;
 	char *foodgroup;
 	char *connalias;
@@ -334,7 +332,6 @@ struct connection {
 #ifdef HAVE_NM
 	bool nmconfigured;
 #endif
-	char *policy_label;
 
 	/* Cisco interop: remote peer type */
 	enum keyword_remotepeertype remotepeertype;
@@ -344,7 +341,6 @@ struct connection {
 
 	char *log_file_name;			/* name of log file */
 	FILE *log_file;				/* possibly open FILE */
-	CIRCLEQ_ENTRY(connection) log_link;	/* linked list of open conns {} */
 	bool log_file_err;			/* only bitch once */
 
 	struct spd_route spd;
@@ -355,7 +351,7 @@ struct connection {
 	policy_prio_t policy_prio;
 	bool instance_initiation_ok;		/* this is an instance of a policy that mandates initiate */
 	enum connection_kind kind;
-	const struct iface_port *interface;	/* filled in iff oriented */
+	const struct iface_endpoint *interface;	/* filled in iff oriented */
 
 	struct ephemeral_variables temp_vars;
 
@@ -448,12 +444,12 @@ extern void flush_revival(const struct connection *c);
 struct xfrm_user_sec_ctx_ike; /* forward declaration */
 
 extern void initiate_ondemand(const ip_address *our_client,
-			     const ip_address *peer_client,
+			      const ip_address *peer_client,
 			      int transport_proto,
-			      bool held,
-			      struct fd *whackfd, bool background,
-			      struct xfrm_user_sec_ctx_ike *uctx,
-			      const char *why);
+			      bool held, bool background,
+			      const chunk_t *sec_label,
+			      const char *why,
+			      struct logger *logger);
 
 extern void terminate_connection(const char *name, bool quiet,
 				 struct fd *whack);
@@ -462,8 +458,7 @@ extern void delete_connection(struct connection *c, bool relations);
 extern void delete_connections_by_name(const char *name, bool strict,
 				       struct fd *whack);
 extern void delete_every_connection(void);
-struct connection *add_group_instance(struct fd *whack,
-				      struct connection *group,
+struct connection *add_group_instance(struct connection *group,
 				      const ip_subnet *target,
 				      uint8_t proto,
 				      uint16_t sport,
@@ -506,7 +501,7 @@ extern struct connection
 	*find_connection_for_clients(struct spd_route **srp,
 				      const ip_address *our_client,
 				      const ip_address *peer_client,
-				      int transport_proto);
+				      int transport_proto, chunk_t sec_label);
 
 /* instantiating routines */
 
@@ -556,18 +551,7 @@ const char *str_connection_instance(const struct connection *c,
 #define PRI_CONNECTION "\"%s\"%s"
 #define pri_connection(C,B) (C)->name, str_connection_instance(C, B)
 
-/* operations on "pending", the structure representing Quick Mode
- * negotiations delayed until a Keying Channel has been negotiated.
- */
-
-struct pending; /* forward declaration (opaque outside connections.c) */
-
-extern void release_pending_whacks(struct state *st, err_t story);
-extern void unpend(struct ike_sa *ike, struct connection *cc);
-extern void update_pending(struct ike_sa *old_ike, struct ike_sa *new_ike);
-extern void flush_pending_by_state(struct ike_sa *ike);
-
-extern void connection_discard(struct connection *c);
+extern void connection_delete_unused_instance(struct connection **cp, struct state *old_state, struct fd *whackfd);
 extern void update_state_connection(struct state *st, struct connection *c);
 
 /* A template connection's eroute can be eclipsed by
@@ -587,8 +571,8 @@ extern void show_connections_status(struct show *s);
 extern int connection_compare(const struct connection *ca,
 			      const struct connection *cb);
 
-void connection_check_ddns(struct fd *whackfd);
-void connection_check_phase2(struct fd *whackfd);
+void connection_check_ddns(struct logger *logger);
+void connection_check_phase2(struct logger *logger);
 void init_connections(void);
 
 extern int foreach_connection_by_alias(const char *alias,
@@ -602,13 +586,16 @@ extern void unshare_connection_end(struct end *e);
 
 extern void liveness_clear_connection(struct connection *c, const char *v);
 
-extern void liveness_action(struct connection *c, enum ike_version ike_version);
+extern void liveness_action(struct state *st);
 
 extern uint32_t calculate_sa_prio(const struct connection *c, bool oe_shunt);
 
 so_serial_t get_newer_sa_from_connection(struct state *st);
 
-diag_t add_end_cert_and_preload_private_key(CERTCertificate *cert, struct end *dst_end, struct logger *logger);
+diag_t add_end_cert_and_preload_private_key(CERTCertificate *cert, struct end *dst_end,
+					    bool preserve_ca, struct logger *logger);
 extern void reread_cert_connections(struct fd *whackfd);
+
+ip_port end_host_port(const struct end *end, const struct end *other);
 
 #endif

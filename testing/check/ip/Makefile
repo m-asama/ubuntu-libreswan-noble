@@ -29,6 +29,7 @@ OBJS += ip_info_check.o
 OBJS += ip_protoport_check.o
 OBJS += ip_port_check.o
 OBJS += ip_port_range_check.o
+OBJS += ip_cidr_check.o
 
 OBJS += $(LIBRESWANLIB)
 OBJS += $(LSWTOOLLIBS)
@@ -39,5 +40,5 @@ else
 include ../../../mk/program.mk
 endif
 
-#local-selfcheck:
-#	$(builddir)/$(PROGRAM) | diff -u $(srcdir)/OUTPUT.$(PROGRAM).txt -
+local-check: $(PROGRAM)
+	$(builddir)/$(PROGRAM)

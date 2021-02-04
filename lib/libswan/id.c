@@ -25,7 +25,6 @@
 
 #include <stdlib.h>
 #include <string.h>
-#include <ctype.h>
 #include <errno.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -117,7 +116,7 @@ err_t atoid(const char *src, struct id *id)
 			return ugh;
 		}
 		*id = (struct id) {
-			.kind = afi->id_addr,
+			.kind = afi->id_ip_addr,
 			.ip_addr = addr,
 		};
 		return NULL;
@@ -217,7 +216,8 @@ void jam_id(struct jambuf *buf, const struct id *id, jam_bytes_fn *jam_bytes)
 		break;
 	case ID_IPV4_ADDR:
 	case ID_IPV6_ADDR:
-		if (isanyaddr(&id->ip_addr)) {
+		if (address_is_unset(&id->ip_addr) /*short-circuit*/||
+		    address_is_any(&id->ip_addr)) {
 			jam(buf, "%%any");
 		} else {
 			jam_address(buf, &id->ip_addr);
@@ -291,7 +291,7 @@ bool any_id(const struct id *a)
 
 	case ID_IPV4_ADDR:
 	case ID_IPV6_ADDR:
-		return isanyaddr(&a->ip_addr);
+		return (address_is_unset(&a->ip_addr) || address_is_any(&a->ip_addr));
 
 	case ID_FQDN:
 	case ID_USER_FQDN:
@@ -563,7 +563,7 @@ enum ike_id_type id_to_payload(const struct id *id, const ip_address *host, shun
 	shunk_t tl;
 	switch (id->kind) {
 	case ID_NONE:
-		type = address_type(host)->id_addr;
+		type = address_type(host)->id_ip_addr;
 		tl = address_as_shunk(host);
 		break;
 	case ID_FROMCERT:

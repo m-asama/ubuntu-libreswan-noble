@@ -22,6 +22,8 @@
 #include "lswcdefs.h"		/* for elemsof() */
 #include "constants.h"		/* for streq() */
 #include "ip_address.h"
+#include "ip_selector.h"
+#include "ip_range.h"
 
 #include "ipcheck.h"
 
@@ -31,21 +33,45 @@
 #define FAIL_INFO(FMT, ...)				\
 	FAIL(PRINT_INFO, FMT,##__VA_ARGS__)
 
+#define CHECK_EQ(TYPE) \
+	for (size_t ti = 0; ti < elemsof(tests); ti++) {		\
+		const struct test *t = &tests[ti];			\
+		const ip_##TYPE *ai = t->TYPE;				\
+		for (size_t tj = 0; tj < elemsof(tests); tj++) {	\
+			const ip_##TYPE *aj = tests[tj].TYPE;		\
+			TYPE##_buf bi, bj;				\
+			bool expected = eq[ti][tj];			\
+			PRINT_INFO(stdout, #TYPE"_eq(%s,%s) == %s",	\
+				   str_##TYPE(ai, &bi),			\
+				   str_##TYPE(aj, &bj),			\
+				   bool_str(expected));			\
+			bool actual = TYPE##_eq(ai, aj);		\
+			if (expected != actual) {			\
+				FAIL_INFO(#TYPE"_eq(%s,%s) returned %s, expecting %s", \
+					  str_##TYPE(ai, &bi),		\
+					  str_##TYPE(aj, &bj),		\
+					  bool_str(actual),		\
+					  bool_str(expected));		\
+			}						\
+		}							\
+	}
+
 static void check_ip_info_address(void)
 {
 	static const struct test {
 		int family;
 		const ip_address *address;
-		bool set;
+		bool unset;
 		bool any;
 		bool specified;
 		bool loopback;
 	} tests[] = {
-		{ 0, &unset_address,              .set = false, },
-		{ 4, &ipv4_info.any_address,      .set = true, .any = true },
-		{ 6, &ipv6_info.any_address,      .set = true, .any = true },
-		{ 4, &ipv4_info.loopback_address, .set = true, .specified = true, .loopback = true, },
-		{ 6, &ipv6_info.loopback_address, .set = true, .specified = true, .loopback = true, },
+		{ 0, NULL,                        .unset = true, },
+		{ 0, &unset_address,              .unset = true, },
+		{ 4, &ipv4_info.any_address,      .any = true },
+		{ 6, &ipv6_info.any_address,      .any = true },
+		{ 4, &ipv4_info.loopback_address, .specified = true, .loopback = true, },
+		{ 6, &ipv6_info.loopback_address, .specified = true, .loopback = true, },
 	};
 
 	for (size_t ti = 0; ti < elemsof(tests); ti++) {
@@ -54,6 +80,21 @@ static void check_ip_info_address(void)
 
 		CHECK_ADDRESS(PRINT_INFO, t->address);
 	}
+
+	/* must match table above */
+	bool eq[elemsof(tests)][elemsof(tests)] = {
+		/* unset/NULL */
+		[0][0] = true,
+		[0][1] = true,
+		[1][1] = true,
+		[1][0] = true,
+		/* other */
+		[2][2] = true,
+		[3][3] = true,
+		[4][4] = true,
+		[5][5] = true,
+	};
+	CHECK_EQ(address);
 }
 
 static void check_ip_info_endpoint(void)
@@ -61,35 +102,49 @@ static void check_ip_info_endpoint(void)
 	static const struct test {
 		int family;
 		const ip_endpoint *endpoint;
-		bool set;
+		bool unset;
 		bool any;
 		bool specified;
 		bool loopback;
 		int hport;
 	} tests[] = {
-		{ 0, &unset_endpoint,         .set = false, .hport = -1, },
-		{ 4, &ipv4_info.any_endpoint, .set = true, .any = true },
-		{ 6, &ipv6_info.any_endpoint, .set = true, .any = true },
+		{ 0, NULL,                    .unset = true, .hport = -1, },
+		{ 0, &unset_endpoint,         .unset = true, .hport = -1, },
+		{ 4, &ipv4_info.any_endpoint, .any = true },
+		{ 6, &ipv6_info.any_endpoint, .any = true },
 	};
 
 	for (size_t ti = 0; ti < elemsof(tests); ti++) {
 		const struct test *t = &tests[ti];
 		PRINT_INFO(stdout, "");
 
-		ip_endpoint e = *t->endpoint;
-		CHECK_TYPE(PRINT_INFO, endpoint_type(&e));
+		const ip_endpoint *e = t->endpoint;
+		CHECK_TYPE(PRINT_INFO, endpoint_type(e));
 
-		ip_address a = endpoint_address(&e);
+		ip_address a = endpoint_address(e);
 		CHECK_ADDRESS(PRINT_INFO, &a);
 
-		if (t->set) {
-			int hport = endpoint_hport(&e);
+		if (!t->unset) {
+			int hport = endpoint_hport(e);
 			if (hport != t->hport) {
 				FAIL(PRINT_INFO, " endpoint_port() returned %d, expecting %d",
 				     hport, t->hport);
 			}
 		}
 	}
+
+	/* must match table above */
+	bool eq[elemsof(tests)][elemsof(tests)] = {
+		/* unset/NULL */
+		[0][0] = true,
+		[0][1] = true,
+		[1][1] = true,
+		[1][0] = true,
+		/* other */
+		[2][2] = true,
+		[3][3] = true,
+	};
+	CHECK_EQ(endpoint);
 }
 
 static void check_ip_info_subnet(void)
@@ -103,11 +158,12 @@ static void check_ip_info_subnet(void)
 		bool contains_one_address;
 		bool contains_no_addresses;
 	} tests[] = {
-		{ 0, &unset_subnet,              true, false, false, false, false, },
-		{ 4, &ipv4_info.no_addresses,    false, false, false, false, true },
-		{ 6, &ipv6_info.no_addresses,    false, false, false, false, true },
-		{ 4, &ipv4_info.all_addresses,   false, true, false, false, false, },
-		{ 6, &ipv6_info.all_addresses,   false, true, false, false, false, },
+		{ 0, NULL,                       .is_unset = true, },
+		{ 0, &unset_subnet,              .is_unset = true, },
+		{ 4, &ipv4_info.no_addresses,    .contains_no_addresses = true, },
+		{ 6, &ipv6_info.no_addresses,    .contains_no_addresses = true, },
+		{ 4, &ipv4_info.all_addresses,   .contains_all_addresses = true, },
+		{ 6, &ipv6_info.all_addresses,   .contains_all_addresses = true, },
 	};
 #define OUT(FILE, FMT, ...)						\
 	PRINT(FILE, "%s unset=%s all=%s some=%s one=%s none=%s"FMT,	\
@@ -140,6 +196,83 @@ static void check_ip_info_subnet(void)
 		T(contains_no_addresses);
 #undef T
 	}
+
+	/* must match table above */
+	bool eq[elemsof(tests)][elemsof(tests)] = {
+		/* unset/NULL */
+		[0][0] = true,
+		[0][1] = true,
+		[1][1] = true,
+		[1][0] = true,
+		/* other */
+		[2][2] = true,
+		[3][3] = true,
+		[4][4] = true,
+		[5][5] = true,
+	};
+	CHECK_EQ(subnet);
+}
+
+static void check_ip_info_selector(void)
+{
+	static const struct test {
+		int family;
+		const ip_selector *selector;
+		bool unset;
+	} tests[] = {
+		{ 0, NULL,                    .unset = true, },
+		{ 0, &unset_selector,         .unset = true, },
+	};
+
+	for (size_t ti = 0; ti < elemsof(tests); ti++) {
+		const struct test *t = &tests[ti];
+		PRINT_INFO(stdout, "");
+
+		const ip_selector *s = t->selector;
+		CHECK_TYPE(PRINT_INFO, selector_type(s));
+	}
+
+	/* must match table above */
+	bool eq[elemsof(tests)][elemsof(tests)] = {
+		/* unset/NULL */
+		[0][0] = true,
+		[0][1] = true,
+		[1][1] = true,
+		[1][0] = true,
+		/* other */
+	};
+	CHECK_EQ(selector);
+}
+
+static void check_ip_info_range(void)
+{
+	static const struct test {
+		int family;
+		const ip_range *range;
+		bool unset;
+	} tests[] = {
+		{ 0, NULL,                 .unset = true, },
+		{ 0, &unset_range,         .unset = true, },
+	};
+
+	for (size_t ti = 0; ti < elemsof(tests); ti++) {
+		const struct test *t = &tests[ti];
+		PRINT_INFO(stdout, "");
+
+		const ip_range *r = t->range;
+		CHECK_TYPE(PRINT_INFO, range_type(r));
+	}
+
+	/* must match table above */
+	bool eq[elemsof(tests)][elemsof(tests)] = {
+		/* unset/NULL */
+		[0][0] = true,
+		[0][1] = true,
+		[1][1] = true,
+		[1][0] = true,
+		/* other */
+	};
+	CHECK_EQ(range);
 }
 
 void ip_info_check(void)
@@ -147,4 +280,6 @@ void ip_info_check(void)
 	check_ip_info_address();
 	check_ip_info_endpoint();
 	check_ip_info_subnet();
+	check_ip_info_range();
+	check_ip_info_selector();
 }

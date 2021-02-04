@@ -55,22 +55,18 @@
 struct jambuf;
 
 typedef struct {
-#ifdef SUBNET_TYPE
-	/* proper subnet, not libreswan mashup */
-	ip_address addr;
-#else
+	bool is_subnet;
 	/* (routing)prefix|host(id):port */
 	ip_endpoint addr;
-	bool is_selector;
-#endif
 	/* (routing prefix) bits */
-	int maskbits;
-	bool is_subnet;
+	unsigned maskbits;
+	/* to-be-deleted - selector */
+	bool is_selector;
 } ip_subnet;
 
-#define PRI_SUBNET "{"PRI_ADDRESS"} maskbits=%u is_subnet=%s is_selector=%s"
+#define PRI_SUBNET "%s; maskbits=%u is_subnet=%s is_selector=%s"
 #define pri_subnet(S, B)						\
-	pri_address(&(S)->addr, B),					\
+		str_subnet(S, B),					\
 		(S)->maskbits,						\
 		bool_str((S)->is_subnet),				\
 		bool_str((S)->is_selector)
@@ -84,12 +80,10 @@ void pexpect_subnet(const ip_subnet *s, const char *t, where_t where);
 
 /* ADDRESS..ADDRESS:0..65535 */
 ip_subnet subnet_from_address(const ip_address *address);
+ip_subnet subnet_from_address_maskbits(const ip_address *address, unsigned maskbits);
 
 err_t address_mask_to_subnet(const ip_address *address, const ip_address *mask,
 			     ip_subnet *subnet);
-
-/* convert CIDR address/mask to subnet */
-err_t text_cidr_to_subnet(shunk_t cidr, const struct ip_info *afi, ip_subnet *subnet);
 
 /*
  * Format as a string.
@@ -110,15 +104,13 @@ extern size_t jam_subnet(struct jambuf *buf, const ip_subnet *subnet);
  * term "unspecified" underspecified.
  *
  * Consequently an AF_UNSPEC address (i.e., uninitialized or unset),
- * is identified by *_type() returning NULL.
+ * is identified by *_unset().
  */
 
 extern const ip_subnet unset_subnet;
+bool subnet_is_unset(const ip_subnet *subnet);
 
 const struct ip_info *subnet_type(const ip_subnet *subnet);
-
-bool subnet_is_unset(const ip_subnet *subnet);
-#define subnet_is_set !subnet_is_unset
 
 /* default route - ::/0 or 0.0.0.0/0 - matches all addresses */
 bool subnet_contains_all_addresses(const ip_subnet *subnet);
@@ -132,15 +124,10 @@ bool subnet_contains_no_addresses(const ip_subnet *subnet);
 /* ADDRESS..ADDRESS in SUBNET */
 bool address_in_subnet(const ip_address *address, const ip_subnet *subnet);
 
-/* h(ost) or n(etwork) ordered */
-int subnet_hport(const ip_subnet *subnet);
-
 /* when applied to an address, leaves just the routing prefix */
 extern ip_address subnet_mask(const ip_subnet *subnet);
 /* Given ROUTING_PREFIX|HOST_ID return ROUTING_PREFIX|0 */
 ip_address subnet_prefix(const ip_subnet *subnet);
-/* Given ROUTING_PREFIX|HOST_ID return 0|HOST_ID */
-ip_address subnet_host(const ip_subnet *subnet);
 /* Given ROUTING_PREFIX|HOST_ID return ROUTING_PREFIX|HOST_ID */
 ip_address subnet_address(const ip_subnet *subnet);
 
@@ -149,11 +136,9 @@ ip_address subnet_address(const ip_subnet *subnet);
  */
 #include "err.h"
 
-extern err_t ttosubnet(const char *src, size_t srclen, int af, int clash,
-		       ip_subnet *dst, struct logger *logger);
+extern err_t ttosubnet(shunk_t src, const struct ip_info *afi,
+		       int clash, ip_subnet *dst, struct logger *logger);
 #define SUBNETTOT_BUF   sizeof(subnet_buf)
-extern err_t initsubnet(const ip_address *addr, int maskbits, int clash,
-			ip_subnet *dst, struct logger *logger);
 extern err_t endtosubnet(const ip_endpoint *end, ip_subnet *dst, where_t where);
 
 /* misc. conversions and related */
@@ -161,6 +146,7 @@ extern err_t rangetosubnet(const ip_address *from, const ip_address *to,
 		    ip_subnet *dst);
 
 /* tests */
+bool subnet_eq(const ip_subnet *a, const ip_subnet *b);
 extern bool samesubnet(const ip_subnet *a, const ip_subnet *b);
 extern bool addrinsubnet(const ip_address *a, const ip_subnet *s);
 extern bool subnetinsubnet(const ip_subnet *a, const ip_subnet *b);

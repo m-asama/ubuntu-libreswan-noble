@@ -27,13 +27,11 @@
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/un.h>
-#include <sys/queue.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <errno.h>
-#include <ctype.h>
 
 #include "sysdep.h"
 
@@ -293,7 +291,9 @@ static void set_whack_end(char *lr,
 			struct whack_end *w,
 			const struct starter_end *l)
 {
+	w->leftright = lr;
 	w->id = l->id;
+	w->sec_label = l->sec_label;
 	w->host_type = l->addrtype;
 
 	switch (l->addrtype) {
@@ -349,10 +349,10 @@ static void set_whack_end(char *lr,
 	if (address_is_specified(&l->sourceip))
 		w->host_srcip = l->sourceip;
 
-	if (subnet_is_specified(&l->vti_ip))
+	if (cidr_is_specified(&l->vti_ip))
 		w->host_vtiip = l->vti_ip;
 
-	if (!isanyaddr(&l->ifaceip.addr))
+	if (cidr_is_specified(&l->ifaceip))
 		w->ifaceip = l->ifaceip;
 
 	w->has_client = l->has_client;
@@ -486,7 +486,6 @@ static int starter_whack_basic_add_conn(struct starter_config *cfg,
 	msg.whack_delete = true;	/* always do replace for now */
 	msg.name = connection_name(conn);
 
-	msg.addr_family = conn->left.host_family->af;
 	msg.tunnel_addr_family = conn->left.host_family->af;
 
 	if (conn->right.addrtype == KH_IPHOSTNAME)
@@ -621,13 +620,11 @@ static int starter_whack_basic_add_conn(struct starter_config *cfg,
 
 #endif
 
-#ifdef HAVE_LABELED_IPSEC
-	if (conn->strings_set[KSCF_POLICY_LABEL]) {
-		msg.policy_label = conn->policy_label;
-		starter_log(LOG_LEVEL_DEBUG, "conn: \"%s\" policy_label=%s",
-			conn->name, msg.policy_label);
+	if (conn->strings_set[KSCF_SA_SEC_LABEL]) {
+		msg.sec_label = conn->sec_label;
+		starter_log(LOG_LEVEL_DEBUG, "conn: \"%s\" sec_label=%s",
+			conn->name, msg.sec_label);
 	}
-#endif
 
 	msg.modecfg_dns = conn->modecfg_dns;
 	conn_log_val(conn, "modecfgdns", msg.modecfg_dns);
@@ -700,7 +697,7 @@ static bool one_subnet_from_string(const struct starter_conn *conn,
 		return FALSE;
 
 	/* find first non-space item */
-	while (*subnets != '\0' && (isspace(*subnets) || *subnets == ','))
+	while (*subnets != '\0' && (char_isspace(*subnets) || *subnets == ','))
 		subnets++;
 
 	/* did we find something? */
@@ -710,10 +707,10 @@ static bool one_subnet_from_string(const struct starter_conn *conn,
 	eln = subnets;
 
 	/* find end of this item */
-	while (*subnets != '\0' && !(isspace(*subnets) || *subnets == ','))
+	while (*subnets != '\0' && !(char_isspace(*subnets) || *subnets == ','))
 		subnets++;
 
-	e = ttosubnet(eln, subnets - eln, afi->af, '6', sn, logger);
+	e = ttosubnet(shunk2(eln, subnets - eln), afi, '6', sn, logger);
 	if (e != NULL) {
 		starter_log(LOG_LEVEL_ERR,
 			"conn: \"%s\" warning '%s' is not a subnet declaration. (%ssubnets)",

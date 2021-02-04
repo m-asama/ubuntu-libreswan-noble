@@ -43,7 +43,6 @@
 #include "ike_alg_hash.h"
 #include "log.h"
 #include "demux.h"      /* needs packet.h */
-#include "pluto_crypt.h"  /* for pluto_crypto_req & pluto_crypto_req_cont */
 #include "ikev2.h"
 #include "server.h"
 #include "vendor.h"
@@ -72,16 +71,13 @@ bool ikev2_calculate_rsa_hash(struct ike_sa *ike,
 		get_connection_private_key(c, type,
 					   ike->sa.st_logger);
 	if (pks == NULL) {
-		libreswan_log("No %s private key found", type->name);
+		log_state(RC_LOG, &ike->sa, "No %s private key found", type->name);
 		return false; /* failure: no key to use */
 	}
 
-	/* XXX: merge ikev2_calculate_{rsa,ecdsa}_hash()? */
-	const struct RSA_private_key *k = &pks->u.RSA_private_key;
-	unsigned int sz = k->pub.k;
-
 	struct crypt_mac hash = v2_calculate_sighash(ike, idhash, hash_algo,
 						     LOCAL_PERSPECTIVE);
+	passert(hash.len <= sizeof(hash.ptr/*array*/));
 
 	/*
 	 * Allocate large enough space for any digest.  Bound could be
@@ -101,7 +97,6 @@ bool ikev2_calculate_rsa_hash(struct ike_sa *ike,
 	case IKEv2_HASH_ALGORITHM_SHA2_256:
 	case IKEv2_HASH_ALGORITHM_SHA2_384:
 	case IKEv2_HASH_ALGORITHM_SHA2_512:
-		passert(hash.len <= sizeof(signed_octets));
 		memcpy(signed_octets, hash.ptr, hash.len);
 		signed_len = hash.len;
 		break;
@@ -109,12 +104,16 @@ bool ikev2_calculate_rsa_hash(struct ike_sa *ike,
 		bad_case(hash_algo->common.ikev2_alg_id);
 	}
 
-	passert(RSA_MIN_OCTETS <= sz && 4 + signed_len < sz &&
-		sz <= RSA_MAX_OCTETS);
-
+	passert(signed_len <= sizeof(signed_octets));
 	if (DBGP(DBG_CRYPT)) {
 	    DBG_dump("v2rsa octets", signed_octets, signed_len);
 	}
+
+	/* XXX: merge ikev2_calculate_{rsa,ecdsa}_hash()? */
+	unsigned int sz = pks->size;
+	passert(RSA_MIN_OCTETS <= sz);
+	passert(4 + signed_len < sz);
+	passert(sz <= RSA_MAX_OCTETS);
 
 	{
 		/* now generate signature blob */
@@ -158,8 +157,8 @@ static err_t try_RSA_signature_v2(const struct crypt_mac *hash,
 		return "1" "no key available"; /* failure: no key to use */
 
 	/* decrypt the signature -- reversing RSA_sign_hash */
-	if (sig_len != k->k) {
-		loglog(RC_LOG_SERIOUS, "sig length %zu does not match pubkey length %d", sig_len, k->k);
+	if (sig_len != kr->size) {
+		log_state(RC_LOG_SERIOUS, st, "sig length %zu does not match pubkey length %zd", sig_len, kr->size);
 		return "1" "SIG length does not match public key length";
 	}
 
@@ -168,8 +167,8 @@ static err_t try_RSA_signature_v2(const struct crypt_mac *hash,
 	if (ugh != NULL)
 		return ugh;
 
-	unreference_key(&st->st_peer_pubkey);
-	st->st_peer_pubkey = reference_key(kr);
+	pubkey_delref(&st->st_peer_pubkey, HERE);
+	st->st_peer_pubkey = pubkey_addref(kr, HERE);
 
 	return NULL;
 }
@@ -184,12 +183,12 @@ stf_status ikev2_verify_rsa_hash(struct ike_sa *ike,
 
 	/* XXX: table lookup? */
 	if (hash_algo->common.ikev2_alg_id < 0) {
-		loglog(RC_LOG_SERIOUS, "unknown or unsupported hash algorithm");
+		log_state(RC_LOG_SERIOUS, &ike->sa, "unknown or unsupported hash algorithm");
 		return STF_INTERNAL_ERROR;
 	}
 
 	if (sig_len ==0) {
-		loglog(RC_LOG_SERIOUS, "rejecting received zero-length RSA signature");
+		log_state(RC_LOG_SERIOUS, &ike->sa, "rejecting received zero-length RSA signature");
 		return STF_FATAL;
 	}
 

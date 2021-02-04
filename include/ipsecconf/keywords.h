@@ -29,6 +29,8 @@
 #ifndef _KEYWORDS_H_
 #define _KEYWORDS_H_
 
+#include <sys/queue.h>		/* for TAILQ_ENTRY() et.al. */
+
 #include "lset.h"
 
 #ifndef _LIBRESWAN_H
@@ -36,7 +38,6 @@
 #include "constants.h"
 #endif
 
-#include <sys/queue.h>
 
 /*
  * These are global configuration strings.
@@ -110,7 +111,7 @@ enum keyword_numeric_config_field {
 
 	KBF_LISTEN_TCP,		/* listen on TCP port 4500 - default no */
 	KBF_LISTEN_UDP,		/* listen on UDP port 500/4500 - default yes */
-
+	KBF_GLOBAL_IKEv1,	/* global ikev1 policy - default accept */
 	KBF_ROOF
 };
 
@@ -134,6 +135,7 @@ enum keyword_string_conn_field {
 
 	KSCF_UPDOWN,	/* left/right */
 	KSCF_ID,	/* left/right */
+	KSCF_SEC_LABEL,	/* left/right */
 	KSCF_CERT,	/* left/right */
 	KSCF_CKAID,	/* left/right */
 	KSCF_CA,	/* left/right */
@@ -158,7 +160,7 @@ enum keyword_string_conn_field {
 	KSCF_REDIRECT_TO,
 	KSCF_ACCEPT_REDIRECT_TO,
 	KSCF_CONNALIAS,
-	KSCF_POLICY_LABEL,
+	KSCF_SA_SEC_LABEL,
 	KSCF_CONN_MARK_BOTH,
 	KSCF_CONN_MARK_IN,
 	KSCF_CONN_MARK_OUT,
@@ -271,6 +273,7 @@ enum keyword_numeric_conn_field {
 	KNCF_NIC_OFFLOAD,	/* xfrm offload to network device */
 	KNCF_TCP,		/* TCP (yes/no/fallback) */
 	KNCF_REMOTE_TCPPORT,	/* TCP remote port - default 4500  */
+	KNCF_IGNORE_PEER_DNS,	/* Accept DNS nameservers from peer */
 
 	KNCF_ROOF
 };
@@ -289,7 +292,7 @@ enum keyword_numeric_conn_field {
 enum keyword_valid {
 	kv_config = LELEM(0),           /* may be present in config section */
 	kv_conn   = LELEM(1),           /* may be present in conn section */
-	kv_leftright = LELEM(2),        /* comes in leftFOO and rightFOO varients */
+	kv_leftright = LELEM(2),        /* comes in leftFOO and rightFOO variants */
 	kv_alias  = LELEM(5),           /* is an alias for another keyword */
 	kv_policy = LELEM(6),           /* is a policy affecting verb, processed specially */
 	kv_processed = LELEM(7),        /* is processed, do not output literal string */
@@ -309,7 +312,8 @@ enum keyword_auto {
 	STARTUP_POLICY     = 1,
 	STARTUP_ADD        = 2,
 	STARTUP_ONDEMAND   = 3,
-	STARTUP_START      = 4
+	STARTUP_START      = 4,
+	STARTUP_KEEP       = 5,
 };
 
 /*

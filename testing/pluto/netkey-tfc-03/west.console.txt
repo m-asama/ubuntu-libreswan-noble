@@ -22,16 +22,16 @@ west #
  /testing/pluto/bin/wait-until-pluto-started
 west #
  ipsec auto --add tfc
-002 added IKEv2 connection "tfc"
+002 "tfc": added IKEv2 connection
 west #
  ipsec auto --status | grep tfc
 000 "tfc": 192.0.1.0/24===192.1.2.45<192.1.2.45>[@west]...192.1.2.23<192.1.2.23>[@east]===192.0.2.0/24; unrouted; eroute owner: #0
 000 "tfc":     oriented; my_ip=unset; their_ip=unset; my_updown=ipsec _updown;
 000 "tfc":   xauth us:none, xauth them:none,  my_username=[any]; their_username=[any]
 000 "tfc":   our auth:rsasig, their auth:rsasig
-000 "tfc":   modecfg info: us:none, them:none, modecfg policy:push, dns:unset, domains:unset, banner:unset, cat:unset;
-000 "tfc":   policy_label:unset;
-000 "tfc":   ike_life: 3600s; ipsec_life: 28800s; replay_window: 32; rekey_margin: 540s; rekey_fuzz: 100%; keyingtries: 0;
+000 "tfc":   modecfg info: us:none, them:none, modecfg policy:push, dns:unset, domains:unset, cat:unset;
+000 "tfc":   sec_label:unset;
+000 "tfc":   ike_life: 28800s; ipsec_life: 28800s; replay_window: 32; rekey_margin: 540s; rekey_fuzz: 100%; keyingtries: 0;
 000 "tfc":   retransmit-interval: 9999ms; retransmit-timeout: 99s; iketcp:no; iketcp-port:4500;
 000 "tfc":   initial-contact:no; cisco-unity:no; fake-strongswan:no; send-vendorid:no; send-no-esp-tfc:no;
 000 "tfc":   policy: RSASIG+ECDSA+ENCRYPT+TUNNEL+PFS+IKEV2_ALLOW+IKE_FRAG_ALLOW+ESN_NO+RSASIG_v1_5;
@@ -51,7 +51,7 @@ west #
 1v2 "tfc" #1: initiating IKEv2 connection
 1v2 "tfc" #1: sent IKE_SA_INIT request
 1v2 "tfc" #1: sent IKE_AUTH request {auth=IKEv2 cipher=AES_GCM_16_256 integ=n/a prf=HMAC_SHA2_512 group=MODP2048}
-002 "tfc" #2: IKEv2 mode peer ID is ID_FQDN: '@east'
+002 "tfc" #1: IKEv2 mode peer ID is ID_FQDN: '@east'
 003 "tfc" #1: authenticated using RSA with SHA2_512
 002 "tfc" #2: negotiated connection [192.0.1.0-192.0.1.255:0-65535 0] -> [192.0.2.0-192.0.2.255:0-65535 0]
 004 "tfc" #2: IPsec SA established tunnel mode {ESP/TFC=>0xESPESP <0xESPESP xfrm=AES_GCM_16_256-NONE NATOA=none NATD=none DPD=passive}

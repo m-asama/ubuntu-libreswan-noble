@@ -66,7 +66,6 @@
 #include "log.h"
 #include "keys.h"
 #include "whack.h"
-#include "spdb.h"
 #include "ike_alg.h"
 #include "kernel_alg.h"
 #include "plutoalg.h"
@@ -76,9 +75,8 @@
 #include "pluto_x509.h"
 #include "nss_cert_verify.h" /* for cert_VerifySubjectAltName() */
 #include "nss_cert_load.h"
-#include "pluto_crypt.h"  /* for pluto_crypto_req & pluto_crypto_req_cont */
 #include "ikev2.h"
-#include "virtual.h"	/* needs connections.h */
+#include "virtual_ip.h"	/* needs connections.h */
 #include "hostpair.h"
 #include "lswfips.h"
 #include "crypto.h"
@@ -102,7 +100,7 @@ static bool idr_wildmatch(const struct end *this, const struct id *b, struct log
 /*
  * Find a connection by name.
  *
- * strict: don't accept a CK_INSTANCE.
+ * no_inst: don't accept a CK_INSTANCE.
  *
  * If none is found, and strict&&!queit, a diagnostic is logged to
  * whack.
@@ -110,7 +108,7 @@ static bool idr_wildmatch(const struct end *this, const struct id *b, struct log
  * XXX: Fun fact: this function re-orders the list, moving the entry
  * to the front as a side effect (ulgh)!.
  */
-struct connection *conn_by_name(const char *nm, bool strict)
+struct connection *conn_by_name(const char *nm, bool no_inst)
 {
 	struct connection *p, *prev;
 
@@ -120,7 +118,7 @@ struct connection *conn_by_name(const char *nm, bool strict)
 			break;
 		}
 		if (streq(p->name, nm) &&
-		    (!strict || p->kind != CK_INSTANCE)) {
+		    (!no_inst || p->kind != CK_INSTANCE)) {
 			if (prev != NULL) {
 				/* remove p from list */
 				prev->ac_next = p->ac_next;
@@ -164,6 +162,7 @@ static void delete_end(struct end *e)
 	pfreeany(e->xauth_password);
 	pfreeany(e->xauth_username);
 	pfreeany(e->ckaid);
+	free_chunk_content(&e->sec_label);
 }
 
 static void delete_sr(struct spd_route *sr)
@@ -188,6 +187,9 @@ static void discard_connection(struct connection *c,
 void delete_connection(struct connection *c, bool relations)
 {
 	struct fd *whackfd = whack_log_fd;
+	/* XXX: something better? */
+	close_any(&c->logger->global_whackfd);
+	c->logger->global_whackfd = dup_any(whackfd); /* freed by discard_conection() */
 
 	/*
 	 * Must be careful to avoid circularity:
@@ -197,10 +199,10 @@ void delete_connection(struct connection *c, bool relations)
 	if (c->kind == CK_INSTANCE) {
 		if ((c->policy & POLICY_OPPORTUNISTIC) == LEMPTY) {
 			address_buf b;
-			log_connection(RC_LOG, whackfd, c,
-				       "deleting connection instance with peer %s {isakmp=#%lu/ipsec=#%lu}",
-				       str_address_sensitive(&c->spd.that.host_addr, &b),
-				       c->newest_isakmp_sa, c->newest_ipsec_sa);
+			llog(RC_LOG, c->logger,
+			     "deleting connection instance with peer %s {isakmp=#%lu/ipsec=#%lu}",
+			     str_address_sensitive(&c->spd.that.host_addr, &b),
+			     c->newest_isakmp_sa, c->newest_ipsec_sa);
 		}
 		c->kind = CK_GOING_AWAY;
 		if (c->pool != NULL) {
@@ -209,10 +211,9 @@ void delete_connection(struct connection *c, bool relations)
 	}
 	release_connection(c, relations, whackfd); /* won't delete c */
 	/* make a copy of the logger so it works even after the delete */
-	struct logger tmp = CONNECTION_LOGGER(c, whack_log_fd);
-	struct logger *connection_logger = clone_logger(&tmp); /* must-free */
-	discard_connection(c, true/*connection_valid*/, connection_logger);
-	free_logger(&connection_logger);
+	struct logger *logger = clone_logger(c->logger, HERE); /* must-free */
+	discard_connection(c, true/*connection_valid*/, logger);
+	free_logger(&logger, HERE);
 }
 
 static void discard_connection(struct connection *c,
@@ -251,24 +252,17 @@ static void discard_connection(struct connection *c,
 	pfreeany(c->modecfg_dns);
 	pfreeany(c->modecfg_domains);
 	pfreeany(c->modecfg_banner);
-	pfreeany(c->policy_label);
 	pfreeany(c->dnshostname);
 	pfreeany(c->redirect_to);
 	pfreeany(c->accept_redirect_to);
+	free_logger(&c->logger, HERE);
 
 	/* deal with top spd_route and then the rest */
 
 	passert(c->spd.this.virt == NULL);
 
-	if (c->kind != CK_GOING_AWAY) {
-#if 0
-		/* ??? this seens buggy since virts don't get unshared */
-		pfreeany(c->spd.that.virt);
-#else
-		/* ??? make do until virts get unshared */
-		c->spd.that.virt = NULL;
-#endif
-	}
+	virtual_ip_delref(&c->spd.this.virt, HERE);
+	virtual_ip_delref(&c->spd.that.virt, HERE);
 
 	struct spd_route *sr = c->spd.spd_next;
 
@@ -350,6 +344,36 @@ void delete_every_connection(void)
 		delete_connection(connections, TRUE);
 }
 
+ip_port end_host_port(const struct end *end, const struct end *other)
+{
+	unsigned port;
+	if (end->raw.host.ikeport != 0) {
+		/*
+		 * The END's IKEPORT was specified in the config file.
+		 * Use that.
+		 */
+		port = end->raw.host.ikeport;
+	} else if (other->raw.host.ikeport != 0) {
+		/*
+		 * The other end's IKEPORT was specified in the config
+		 * file.  Since specifying an IKEPORT implies ESP
+		 * encapsulation (i.e. IKE packets must include the
+		 * ESP=0 prefix), send packets from the encapsulating
+		 * NAT_IKE_UDP_PORT.
+		 */
+		port = NAT_IKE_UDP_PORT;
+	} else if (other->host_encap) {
+		/*
+		 * See above.  Presumably an instance which previously
+		 * had a natted port and is being revived.
+		 */
+		port = NAT_IKE_UDP_PORT;
+	} else {
+		port = IKE_UDP_PORT;
+	}
+	return ip_hport(port);
+}
+
 void update_ends_from_this_host_addr(struct end *this, struct end *that)
 {
 	const struct ip_info *afi = address_type(&this->host_addr);
@@ -359,7 +383,7 @@ void update_ends_from_this_host_addr(struct end *this, struct end *that)
 		return;
 	}
 
-	if (address_eq_any(&this->host_addr)) {
+	if (address_is_any(&this->host_addr)) {
 		dbg("%s.host_addr's is %%any; skipping default_end()",
 		    this->leftright);
 		return;
@@ -369,13 +393,14 @@ void update_ends_from_this_host_addr(struct end *this, struct end *that)
 
 	/* Default ID to IP (but only if not NO_IP -- WildCard) */
 	if (this->id.kind == ID_NONE && endpoint_is_specified(&this->host_addr)) {
-		this->id.kind = afi->id_addr;
+		this->id.kind = afi->id_ip_addr;
 		this->id.ip_addr = this->host_addr;
 		this->has_id_wildcards = FALSE;
 	}
 
-	/* propogate this HOST_ADDR to that. */
-	if (isanyaddr(&that->host_nexthop)) {
+	/* propagate this HOST_ADDR to that. */
+	if (address_is_unset(&that->host_nexthop) ||
+	    address_is_any(&that->host_nexthop)) {
 		that->host_nexthop = this->host_addr;
 		address_buf ab;
 		dbg("%s host_nexthop %s",
@@ -387,10 +412,10 @@ void update_ends_from_this_host_addr(struct end *this, struct end *that)
 	 * prefixed), then THIS must send from either IKEPORT or the
 	 * NAT port (and also ESP=0 prefix messages).
 	 */
-	this->host_port = (this->raw.host.ikeport != 0 ? this->raw.host.ikeport :
-			   that->raw.host.ikeport != 0 ? NAT_IKE_UDP_PORT :
-			   IKE_UDP_PORT);
-	dbg("%s host_port %d", this->leftright, this->host_port);
+	unsigned host_port = hport(end_host_port(this, that));
+	dbg("%s() %s.host_port: %u->%u", __func__, this->leftright,
+	    this->host_port, host_port);
+	this->host_port = host_port;
 
 	/* Default client to subnet containing only self */
 	if (!this->has_client) {
@@ -431,8 +456,8 @@ static void jam_end_host(struct jambuf *buf, const struct end *this, lset_t poli
 	/* HOST */
 	bool dohost_name;
 	bool dohost_port;
-	if (!address_is_set(&this->host_addr) ||
-	    address_eq_any(&this->host_addr)) {
+	if (address_is_unset(&this->host_addr) ||
+	    address_is_any(&this->host_addr)) {
 		dohost_port = false;
 		if (this->host_type == KH_IPHOSTNAME) {
 			dohost_name = true;
@@ -492,31 +517,34 @@ static void jam_end_client(struct jambuf *buf, const struct end *this,
 			   lset_t policy, bool is_left)
 {
 	/* [CLIENT===] or [===CLIENT] */
-	if (this->has_client && subnet_is_set(&this->client)) {
-		bool boring = (subnet_contains_all_addresses(&this->client) &&
-			       (policy & (POLICY_GROUP | POLICY_OPPORTUNISTIC)));
+	if (!this->has_client) {
+		return;
+	}
+	if (subnet_is_unset(&this->client)) {
+		return;
+	}
+	bool boring = (subnet_contains_all_addresses(&this->client) &&
+		       (policy & (POLICY_GROUP | POLICY_OPPORTUNISTIC)));
 
-		if (!boring && !is_left) {
-			jam_string(buf, "===");
-		}
+	if (!boring && !is_left) {
+		jam_string(buf, "===");
+	}
 
-		if (boring) {
-			/* boring case */
-		} else if (is_virtual_end(this)) {
-			if (is_virtual_vhost(this))
-				jam_string(buf, "vhost:?");
-			else
-				jam_string(buf,  "vnet:?");
-		} else if (subnet_contains_no_addresses(&this->client)) {
-			jam_string(buf, "?");
-		} else {
-			jam_subnet(buf, &this->client);
-		}
+	if (boring) {
+		/* boring case */
+	} else if (is_virtual_end(this)) {
+		if (is_virtual_vhost(this))
+			jam_string(buf, "vhost:?");
+		else
+			jam_string(buf,  "vnet:?");
+	} else if (subnet_contains_no_addresses(&this->client)) {
+		jam_string(buf, "?");
+	} else {
+		jam_subnet(buf, &this->client);
+	}
 
-		if (!boring && is_left) {
-			jam_string(buf, "===");
-		}
-
+	if (!boring && is_left) {
+		jam_string(buf, "===");
 	}
 }
 
@@ -681,6 +709,7 @@ void unshare_connection_end(struct end *e)
 	e->xauth_username = clone_str(e->xauth_username, "xauth username");
 	e->xauth_password = clone_str(e->xauth_password, "xauth password");
 	e->host_addr_name = clone_str(e->host_addr_name, "host ip");
+	e->virt = virtual_ip_addref(e->virt, HERE);
 	if (e->ckaid != NULL) {
 		e->ckaid = clone_thing(*e->ckaid, "ckaid");
 	}
@@ -709,8 +738,6 @@ static void unshare_connection(struct connection *c)
 				"connection modecfg_domains");
 	c->modecfg_banner = clone_str(c->modecfg_banner,
 				"connection modecfg_banner");
-	c->policy_label = clone_str(c->policy_label,
-				    "connection policy_label");
 	c->dnshostname = clone_str(c->dnshostname, "connection dnshostname");
 
 	/* duplicate any alias, adding spaces to the beginning and end */
@@ -758,11 +785,18 @@ static int extract_end(struct end *dst,
 	if (src->id == NULL) {
 		dst->id.kind = ID_NONE;
 	} else {
-		err_t ugh = atoid(src->id, &dst->id);
-		if (ugh != NULL) {
-			log_message(RC_BADID, logger,
-				    "bad %s --id: %s (ignored)", leftright, ugh);
-		}
+		/*
+		 * Cannot report errors due to low level nesting of functions,
+		 * since it will try literal IP string conversions first. But
+		 * atoid() will log real failures like illegal DNS chars already,
+		 * and for @string ID's all chars are valid without processing.
+		 */
+		atoid(src->id, &dst->id);
+	}
+
+	if (src->sec_label != NULL) {
+		dst->sec_label = clone_bytes_as_chunk(src->sec_label, strlen(src->sec_label), "struct end sec_label");
+		dbg("received sec_label '%s' from whack", src->sec_label);
 	}
 
 	/* decode CA distinguished name, if any */
@@ -776,7 +810,7 @@ static int extract_end(struct end *dst,
 			/* convert the CA into a DN blob */
 			ugh = atodn(src->ca, &dst->ca); /* static result! */
 			if (ugh != NULL) {
-				log_message(RC_LOG, logger,
+				llog(RC_LOG, logger,
 					    "bad %s CA string '%s': %s (ignored)",
 					    leftright, src->ca, ugh);
 				dst->ca = EMPTY_CHUNK;
@@ -785,7 +819,7 @@ static int extract_end(struct end *dst,
 				/* now try converting it back; isn't failing this a bug? */
 				ugh = parse_dn(dst->ca);
 				if (ugh != NULL) {
-					log_message(RC_LOG, logger,
+					llog(RC_LOG, logger,
 						    "error parsing %s CA converted to DN: %s",
 						    leftright, ugh);
 					DBG_dump_hunk(NULL, dst->ca);
@@ -805,25 +839,27 @@ static int extract_end(struct end *dst,
 	 */
 	if (src->cert != NULL) {
 		if (src->ckaid != NULL) {
-			log_message(RC_LOG, logger,
+			llog(RC_LOG, logger,
 				    "warning: ignoring %s ckaid '%s' and using %s certificate '%s'",
 				    dst->leftright, src->cert,
 				    dst->leftright, src->cert);
 		}
 		if (src->rsasigkey != NULL) {
-			log_message(RC_LOG, logger,
+			llog(RC_LOG, logger,
 				    "warning: ignoring %s rsasigkey '%s' and using %s certificate '%s'",
 				    dst->leftright, src->cert,
 				    dst->leftright, src->cert);
 		}
 		CERTCertificate *cert = get_cert_by_nickname_from_nss(src->cert, logger);
 		if (cert == NULL) {
-			log_message(RC_FATAL, logger,
+			llog(RC_FATAL, logger,
 				    "failed to add connection: %s certificate '%s' not found in the NSS database",
 				    dst->leftright, src->cert);
 			return -1; /* fatal */
 		}
-		diag_t diag = add_end_cert_and_preload_private_key(cert, dst, logger);
+		diag_t diag = add_end_cert_and_preload_private_key(cert, dst,
+								   same_ca/*preserve_ca*/,
+								   logger);
 		if (diag != NULL) {
 			log_diag(RC_FATAL, logger, &diag, "failed to add connection: ");
 			CERT_DestroyCertificate(cert);
@@ -831,7 +867,7 @@ static int extract_end(struct end *dst,
 		}
 	} else if (src->rsasigkey != NULL) {
 		if (src->ckaid != NULL) {
-			log_message(RC_LOG, logger,
+			llog(RC_LOG, logger,
 				    "warning: ignoring %s ckaid '%s' and using %s rsasigkey",
 				    dst->leftright, src->ckaid, dst->leftright);
 		}
@@ -850,30 +886,32 @@ static int extract_end(struct end *dst,
 				     keyspace, sizeof(keyspace), &keylen,
 				     err_buf, sizeof(err_buf), 0);
 		union pubkey_content pkc;
-		err = type->unpack_pubkey_content(&pkc, chunk2(keyspace, keylen));
+		keyid_t pubkey;
+		ckaid_t ckaid;
+		size_t size;
+		err = type->unpack_pubkey_content(&pkc, &pubkey, &ckaid, &size,
+						  chunk2(keyspace, keylen));
 		if (err != NULL) {
-			log_message(RC_FATAL, logger,
+			llog(RC_FATAL, logger,
 				    "failed to add connection: %s raw public key invalid: %s",
 				    dst->leftright, err);
 			return -1;
 		}
-		const ckaid_t *ckaid = type->ckaid_from_pubkey_content(&pkc);
 		ckaid_buf ckb;
 		dbg("saving %s CKAID %s extracted from raw %s public key",
-		    dst->leftright, str_ckaid(ckaid, &ckb), type->name);
-		dst->ckaid = clone_const_thing(*ckaid, "raw pubkey's ckaid");
+		    dst->leftright, str_ckaid(&ckaid, &ckb), type->name);
+		dst->ckaid = clone_const_thing(ckaid, "raw pubkey's ckaid");
 		type->free_pubkey_content(&pkc);
 		/* try to pre-load the private key */
 		bool load_needed;
-		err = preload_private_key_by_ckaid(type->ckaid_from_pubkey_content(&pkc),
-						   &load_needed, logger);
+		err = preload_private_key_by_ckaid(&ckaid, &load_needed, logger);
 		if (err != NULL) {
 			ckaid_buf ckb;
 			dbg("no private key matching %s CKAID %s: %s",
 			    dst->leftright, str_ckaid(dst->ckaid, &ckb), err);
 		} else if (load_needed) {
 			ckaid_buf ckb;
-			log_message(RC_LOG|LOG_STREAM/*not-whack-for-now*/, logger,
+			llog(RC_LOG|LOG_STREAM/*not-whack-for-now*/, logger,
 				    "loaded private key matching %s CKAID %s",
 				    dst->leftright, str_ckaid(dst->ckaid, &ckb));
 		}
@@ -883,7 +921,7 @@ static int extract_end(struct end *dst,
 		if (err != NULL) {
 			/* should have been rejected by whack? */
 			/* XXX: don't trust whack */
-			log_message(RC_FATAL, logger,
+			llog(RC_FATAL, logger,
 				    "failed to add connection: %s CKAID '%s' invalid: %s",
 				    dst->leftright, src->ckaid, err);
 			return -1; /* fatal */
@@ -899,7 +937,9 @@ static int extract_end(struct end *dst,
 		 */
 		CERTCertificate *cert = get_cert_by_ckaid_from_nss(&ckaid, logger);
 		if (cert != NULL) {
-			diag_t diag = add_end_cert_and_preload_private_key(cert, dst, logger);
+			diag_t diag = add_end_cert_and_preload_private_key(cert, dst,
+									   same_ca/*preserve_ca*/,
+									   logger);
 			if (diag != NULL) {
 				log_diag(RC_FATAL, logger, &diag, "failed to add connection: ");
 				CERT_DestroyCertificate(cert);
@@ -917,7 +957,7 @@ static int extract_end(struct end *dst,
 				    dst->leftright, str_ckaid(dst->ckaid, &ckb), err);
 			} else {
 				ckaid_buf ckb;
-				log_message(RC_LOG|LOG_STREAM/*not-whack-for-now*/, logger,
+				llog(RC_LOG|LOG_STREAM/*not-whack-for-now*/, logger,
 					    "loaded private key matching %s CKAID %s",
 					    dst->leftright, str_ckaid(dst->ckaid, &ckb));
 			}
@@ -958,7 +998,7 @@ static int extract_end(struct end *dst,
 	 */
 	dst->has_client = src->has_client;
 	if (src->has_client) {
-		pexpect(subnet_is_set(&src->client));
+		pexpect(!subnet_is_unset(&src->client));
 		dst->client = selector_from_subnet(&src->client,
 						   &src->protoport);
 	}
@@ -972,7 +1012,7 @@ static int extract_end(struct end *dst,
 
 	dst->raw.host.ikeport = src->host_ikeport;
 	if (src->host_ikeport > 65535) {
-		log_message(RC_BADID, logger,
+		llog(RC_BADID, logger,
 			    "%sikeport=%u must be between 1..65535, ignored",
 			    leftright, src->host_ikeport);
 		dst->raw.host.ikeport = 0;
@@ -990,7 +1030,7 @@ static int extract_end(struct end *dst,
 					     address_type(&dst->host_addr),
 					     &dst->host_addr);
 		if (er != NULL) {
-			log_message(RC_COMMENT, logger,
+			llog(RC_COMMENT, logger,
 				    "failed to convert '%s' at load time: %s",
 				    dst->host_addr_name, er);
 		}
@@ -1005,34 +1045,61 @@ static int extract_end(struct end *dst,
 }
 
 static bool check_connection_end(const struct whack_end *this,
-				const struct whack_end *that,
-				const struct whack_message *wm)
+				 const struct whack_end *that,
+				 const struct whack_message *wm,
+				 struct logger *logger)
 {
-	if ((this->host_type == KH_IPADDR || this->host_type == KH_IFACE) &&
-		(wm->addr_family != addrtypeof(&this->host_addr) ||
-			wm->addr_family != addrtypeof(&this->host_nexthop))) {
-		/*
-		 * This should have been diagnosed by whack, so we need not
-		 * be clear.
-		 * !!! overloaded use of RC_CLASH
-		 */
-		loglog(RC_CLASH,
-			"address family inconsistency in this connection=%d host=%d/nexthop=%d",
-			wm->addr_family,
-			addrtypeof(&this->host_addr),
-			addrtypeof(&this->host_nexthop));
-		return FALSE;
+	/*
+	 * This should have been diagnosed by whack,
+	 * so we need not be clear.
+	 *
+	 * XXX: don't trust whack.
+	 * XXX: don't assume values were set (defaulted).
+	 * XXX: don't assume unset's type is NULL.
+	 * XXX: because both directions are tested some checks are redundant.
+	 *
+	 * !!! overloaded use of RC_CLASH
+	 */
+
+	/*
+	 * Find a type for the host addresses.  Order search by what
+	 * was most liklely speicified.
+	 */
+	const struct ip_info *type = (!address_is_unset(&this->host_addr) ? address_type(&this->host_addr) :
+				      !address_is_unset(&this->host_nexthop) ? address_type(&this->host_nexthop) :
+				      NULL);
+
+	if (type != NULL) {
+		if (!address_is_unset(&this->host_nexthop) &&
+		    address_type(&this->host_nexthop) != type) {
+			llog(RC_CLASH, logger,
+			     "host address family inconsistent: expecting %s but %snexthop is %s",
+			     type->ip_name, this->leftright, address_type(&this->host_nexthop)->ip_name);
+			return false;
+		}
+		if (!address_is_unset(&that->host_addr) &&
+		    address_type(&that->host_addr) != type) {
+			llog(RC_CLASH, logger,
+			     "host address family inconsistent: expecting %s but %shost is %s",
+			     type->ip_name, that->leftright, address_type(&that->host_addr)->ip_name);
+			return false;
+		}
+		if (!address_is_unset(&that->host_nexthop) &&
+		    address_type(&that->host_nexthop) != type) {
+			llog(RC_CLASH, logger,
+			     "host address family inconsistent: expecting %s but %snexthop is %s",
+			     type->ip_name, that->leftright, address_type(&that->host_nexthop)->ip_name);
+			return false;
+		}
 	}
 
 	/* ??? seems like a nasty test (in-band, low-level) */
 	/* XXX: still nasty; just less low-level */
 	if (range_is_specified(&this->pool_range)) {
 		struct ip_pool *pool;
-		err_t er = find_addresspool(&this->pool_range, &pool);
-
-		if (er != NULL) {
-			loglog(RC_CLASH, "leftaddresspool clash");
-			return FALSE;
+		if (!find_addresspool(&this->pool_range, &pool, logger)) {
+			/* already logged */
+			return false;
 		}
 	}
 
@@ -1043,30 +1110,32 @@ static bool check_connection_end(const struct whack_end *this,
 			/*
 			 * !!! overloaded use of RC_CLASH
 			 */
-			loglog(RC_CLASH,
-				"address family inconsistency in this/that connection");
+			llog(RC_CLASH, logger,
+				    "address family inconsistency in this/that connection");
 			return FALSE;
 		}
 	}
 
 	/* MAKE this more sane in the face of unresolved IP addresses */
-	if (that->host_type != KH_IPHOSTNAME && isanyaddr(&that->host_addr)) {
+	if (that->host_type != KH_IPHOSTNAME &&
+	    (address_is_unset(&that->host_addr) || address_is_any(&that->host_addr))) {
 		/*
 		 * Other side is wildcard: we must check if other conditions
 		 * met.
 		 */
 		if (this->host_type != KH_IPHOSTNAME &&
-			isanyaddr(&this->host_addr)) {
-			loglog(RC_ORIENT,
-				"connection %s must specify host IP address for our side",
-				wm->name);
+		    (address_is_unset(&this->host_addr) || address_is_any(&this->host_addr))) {
+			llog(RC_ORIENT, logger,
+				    "connection %s must specify host IP address for our side",
+				    wm->name);
 			return FALSE;
 		}
 	}
 
 	if (this->protoport.protocol == 0 && this->protoport.port != 0) {
-		loglog(RC_ORIENT, "connection %s cannot specify non-zero port %d for prototcol 0",
-			wm->name, this->protoport.port);
+		llog(RC_ORIENT, logger,
+			    "connection %s cannot specify non-zero port %d for prototcol 0",
+			    wm->name, this->protoport.port);
 		return FALSE;
 	}
 
@@ -1075,7 +1144,8 @@ static bool check_connection_end(const struct whack_end *this,
 
 		if (this->authby == AUTHBY_PSK || this->authby == AUTHBY_NULL ||
 			auth_pol == POLICY_PSK || auth_pol == POLICY_AUTH_NULL) {
-			loglog(RC_FATAL, "ID cannot be specified as %%fromcert if PSK or AUTH-NULL is used");
+			llog(RC_FATAL, logger,
+				    "ID cannot be specified as %%fromcert if PSK or AUTH-NULL is used");
 			return false;
 		}
 	}
@@ -1085,6 +1155,7 @@ static bool check_connection_end(const struct whack_end *this,
 
 diag_t add_end_cert_and_preload_private_key(CERTCertificate *cert,
 					    struct end *dst_end,
+					    bool preserve_ca,
 					    struct logger *logger)
 {
 	passert(cert != NULL);
@@ -1134,8 +1205,14 @@ diag_t add_end_cert_and_preload_private_key(CERTCertificate *cert,
 	dst_end->cert.ty = CERT_X509_SIGNATURE;
 	dst_end->cert.u.nss_cert = cert;
 
-	/* if no CA is defined, use issuer as default */
-	if (dst_end->ca.ptr == NULL) {
+	/*
+	 * If no CA is defined, use issuer as default; but only when
+	 * update is ok.
+	 *
+	 */
+	if (preserve_ca || dst_end->ca.ptr != NULL) {
+		dbg("preserving existing %s ca", dst_end->leftright);
+	} else {
 		dst_end->ca = clone_secitem_as_chunk(cert->derIssuer, "issuer ca");
 	}
 
@@ -1157,7 +1234,7 @@ diag_t add_end_cert_and_preload_private_key(CERTCertificate *cert,
 		dbg("no private key matching %s certificate %s: %s",
 		    dst_end->leftright, nickname, ugh);
 	} else if (load_needed) {
-		log_message(RC_LOG|LOG_STREAM/*not-whack-for-now*/, logger,
+		llog(RC_LOG|LOG_STREAM/*not-whack-for-now*/, logger,
 			    "loaded private key matching %s certificate '%s'",
 			    dst_end->leftright, nickname);
 	}
@@ -1185,7 +1262,7 @@ static void mark_parse(/*const*/ char *wmmark,
 		{
 			/* ??? should be detected and reported by confread and whack */
 			/* XXX: don't trust whack */
-			log_message(RC_LOG_SERIOUS, logger,
+			llog(RC_LOG_SERIOUS, logger,
 				    "bad mark value \"%s\"", wmmark);
 		} else {
 			sa_mark->val = v;
@@ -1199,7 +1276,7 @@ static void mark_parse(/*const*/ char *wmmark,
 		if (errno != 0 || v > 0xffffffff || *mask_end != '\0') {
 			/* ??? should be detected and reported by confread and whack */
 			/* XXX: don't trust whack */
-			log_message(RC_LOG_SERIOUS, logger,
+			llog(RC_LOG_SERIOUS, logger,
 				   "bad mark mask \"%s\"", mask_end);
 		} else {
 			sa_mark->mask = v;
@@ -1208,7 +1285,7 @@ static void mark_parse(/*const*/ char *wmmark,
 	if ((sa_mark->val & ~sa_mark->mask) != 0) {
 		/* ??? should be detected and reported by confread and whack */
 		/* XXX: don't trust whack */
-		log_message(RC_LOG_SERIOUS, logger,
+		llog(RC_LOG_SERIOUS, logger,
 			    "mark value %#08" PRIx32 " has bits outside mask %#08" PRIx32,
 			    sa_mark->val, sa_mark->mask);
 	}
@@ -1234,53 +1311,51 @@ static void mark_parse(/*const*/ char *wmmark,
  * least shouldn't be) (look for strange free() vs delref() sequence).
  */
 static bool extract_connection(const struct whack_message *wm,
-			       struct connection *c,
-			       struct logger *logger/*connection "..": */)
+			       struct connection *c)
 {
 	passert(c->name != NULL); /* see alloc_connection() */
 	if (conn_by_name(wm->name, false/*!strict*/) != NULL) {
-		log_message(RC_DUPNAME, logger,
-			    "attempt to redefine connection \"%s\"",
-			    wm->name);
+		llog(RC_DUPNAME, c->logger,
+		     "attempt to redefine connection \"%s\"", wm->name);
 		return false;
 	}
 
 	if ((wm->policy & POLICY_COMPRESS) && !can_do_IPcomp) {
-		log_message(RC_FATAL, logger,
-			    "failed to add connection with compress because kernel is not configured to do IPCOMP");
+		llog(RC_FATAL, c->logger,
+		     "failed to add connection with compress because kernel is not configured to do IPCOMP");
 		return false;
 	}
 
 	if ((wm->policy & POLICY_TUNNEL) == LEMPTY) {
 		if (wm->sa_tfcpad != 0) {
-			log_message(RC_FATAL, logger,
-				    "failed to add connection: connection with type=transport cannot specify tfc=");
+			llog(RC_FATAL, c->logger,
+			     "failed to add connection: connection with type=transport cannot specify tfc=");
 			return false;
 		}
 		if (wm->vti_iface != NULL) {
-			log_message(RC_FATAL, logger,
-				    "failed to add connection: VTI requires tunnel mode but connection specifies type=transport");
+			llog(RC_FATAL, c->logger,
+			     "failed to add connection: VTI requires tunnel mode but connection specifies type=transport");
 			return false;
 		}
 	}
 	if (LIN(POLICY_AUTHENTICATE, wm->policy)) {
 		if (wm->sa_tfcpad != 0) {
-			log_message(RC_FATAL, logger,
-				    "failed to add connection: connection with phase2=ah cannot specify tfc=");
+			llog(RC_FATAL, c->logger,
+			     "failed to add connection: connection with phase2=ah cannot specify tfc=");
 			return false;
 		}
 	}
 
 	if (LIN(POLICY_AUTH_NEVER, wm->policy)) {
 		if ((wm->policy & POLICY_SHUNT_MASK) == POLICY_SHUNT_TRAP) {
-			log_message(RC_FATAL, logger,
+			llog(RC_FATAL, c->logger,
 				    "failed to add connection: connection with authby=never must specify shunt type via type=");
 			return false;
 		}
 	}
 	if ((wm->policy & POLICY_SHUNT_MASK) != POLICY_SHUNT_TRAP) {
 		if ((wm->policy & (POLICY_ID_AUTH_MASK & ~POLICY_AUTH_NEVER)) != LEMPTY) {
-			log_message(RC_FATAL, logger,
+			llog(RC_FATAL, c->logger,
 				    "failed to add connection: shunt connection cannot have authentication method other then authby=never");
 			return false;
 		}
@@ -1288,13 +1363,13 @@ static bool extract_connection(const struct whack_message *wm,
 		switch (wm->policy & (POLICY_AUTHENTICATE  | POLICY_ENCRYPT)) {
 		case LEMPTY:
 			if (!LIN(POLICY_AUTH_NEVER, wm->policy)) {
-				log_message(RC_FATAL, logger,
+				llog(RC_FATAL, c->logger,
 					    "failed to add connection: non-shunt connection must have AH or ESP");
 				return false;
 			}
 			break;
 		case POLICY_AUTHENTICATE | POLICY_ENCRYPT:
-			log_message(RC_FATAL, logger,
+			llog(RC_FATAL, c->logger,
 				    "failed to add connection: non-shunt connection must not specify both AH and ESP");
 			return false;
 		}
@@ -1302,59 +1377,65 @@ static bool extract_connection(const struct whack_message *wm,
 
 	switch (wm->policy & (POLICY_IKEV1_ALLOW | POLICY_IKEV2_ALLOW)) {
 	case POLICY_IKEV1_ALLOW:
+#ifdef USE_IKEv1
 		c->ike_version = IKEv1;
+		if (pluto_ikev1_pol != GLOBAL_IKEv1_ACCEPT) {
+			llog(RC_FATAL, c->logger,
+				    "failed to add IKEv1 connection: global ikev1-policy does not allow IKEv1 connections");
+			return false;
+		}
 		break;
+#else
+		llog(RC_FATAL, c->logger, "failed to add IKEv1 connection: IKEv1 support not compiled in");
+		return false;
+#endif
 	case POLICY_IKEV2_ALLOW:
 		c->ike_version = IKEv2;
 		break;
 	case 0:
 		c->ike_version = 0; /* i.e., none */
 		break;
-	default:
-		log_message(RC_FATAL, logger,
-			    "failed to add connection: connection can only be IKEv1 or IKEv2");
-		return false;
 	}
 
 	if (wm->policy & POLICY_OPPORTUNISTIC &&
 	    c->ike_version == IKEv1) {
-		log_message(RC_FATAL, logger,
+		llog(RC_FATAL, c->logger,
 			    "failed to add connection: opportunistic connection MUST have IKEv2");
 		return false;
 	}
 
 	if (wm->policy & POLICY_MOBIKE &&
 	    c->ike_version == IKEv1) {
-		log_message(RC_FATAL, logger,
+		llog(RC_FATAL, c->logger,
 			    "failed to add connection: MOBIKE requires IKEv2");
 		return false;
 	}
 
 	if (wm->policy & POLICY_IKEV2_ALLOW_NARROWING &&
 	    c->ike_version == IKEv1) {
-		log_message(RC_FATAL, logger,
+		llog(RC_FATAL, c->logger,
 			    "failed to add connection: narrowing=yes requires IKEv2");
 		return false;
 	}
 
 	if (wm->iketcp != IKE_TCP_NO &&
 	    c->ike_version != IKEv2) {
-		log_message(RC_FATAL, logger,
+		llog(RC_FATAL, c->logger,
 			    "failed to add connection: enable-tcp= requires IKEv2");
 		return false;
 	}
 
 	if (wm->policy & POLICY_MOBIKE) {
 		if (kernel_ops->migrate_sa_check == NULL) {
-			log_message(RC_FATAL, logger,
+			llog(RC_FATAL, c->logger,
 				    "failed to add connection: MOBIKE not supported by %s interface",
 				    kernel_ops->kern_name);
 			return false;
 		}
 		/* probe the interface */
-		err_t err = kernel_ops->migrate_sa_check();
+		err_t err = kernel_ops->migrate_sa_check(c->logger);
 		if (err != NULL) {
-			log_message(RC_FATAL, logger,
+			llog(RC_FATAL, c->logger,
 				    "failed to add connection: MOBIKE kernel support missing for %s interface: %s",
 				    kernel_ops->kern_name, err);
 			return false;
@@ -1362,7 +1443,7 @@ static bool extract_connection(const struct whack_message *wm,
 	}
 
 	if (wm->iketcp != IKE_TCP_NO && (wm->remote_tcpport == 0 || wm->remote_tcpport == 500)) {
-		log_message(RC_FATAL, logger,
+		llog(RC_FATAL, c->logger,
 			    "failed to add connection: tcp-remoteport cannot be 0 or 500");
 		return false;
 	}
@@ -1370,19 +1451,19 @@ static bool extract_connection(const struct whack_message *wm,
 	/* we could complain about a lot more whack strings */
 	if (NEVER_NEGOTIATE(wm->policy)) {
 		if (wm->ike != NULL) {
-			log_message(RC_INFORMATIONAL, logger,
+			llog(RC_INFORMATIONAL, c->logger,
 				    "ignored ike= option for type=passthrough connection");
 		}
 		if (wm->esp != NULL) {
-			log_message(RC_INFORMATIONAL, logger,
+			llog(RC_INFORMATIONAL, c->logger,
 				    "ignored esp= option for type=passthrough connection");
 		}
 		if (wm->iketcp != IKE_TCP_NO) {
-			log_message(RC_INFORMATIONAL, logger,
+			llog(RC_INFORMATIONAL, c->logger,
 				    "ignored enable-tcp= option for type=passthrough connection");
 		}
 		if (wm->left.authby != AUTHBY_UNSET || wm->right.authby != AUTHBY_UNSET) {
-			log_message(RC_FATAL, logger,
+			llog(RC_FATAL, c->logger,
 				    "failed to add connection: leftauth= / rightauth= options are invalid for type=passthrough connection");
 			return false;
 		}
@@ -1390,12 +1471,12 @@ static bool extract_connection(const struct whack_message *wm,
 		/* reject all bad combinations of authby with leftauth=/rightauth= */
 		if (wm->left.authby != AUTHBY_UNSET || wm->right.authby != AUTHBY_UNSET) {
 			if (c->ike_version == IKEv1) {
-				log_message(RC_FATAL, logger,
+				llog(RC_FATAL, c->logger,
 					    "failed to add connection: leftauth= and rightauth= require ikev2");
 				return false;
 			}
 			if (wm->left.authby == AUTHBY_UNSET || wm->right.authby == AUTHBY_UNSET) {
-				log_message(RC_FATAL, logger,
+				llog(RC_FATAL, c->logger,
 					    "failed to add connection: leftauth= and rightauth= must both be set or both be unset");
 				return false;
 			}
@@ -1428,7 +1509,7 @@ static bool extract_connection(const struct whack_message *wm,
 					bad_case(wm->left.authby);
 				}
 				if (conflict != NULL) {
-					log_message(RC_FATAL, logger,
+					llog(RC_FATAL, c->logger,
 						    "failed to add connection: leftauth=%s and rightauth=%s conflict with authby=%s, %s",
 						    enum_name(&keyword_authby_names, wm->left.authby),
 						    enum_name(&keyword_authby_names, wm->right.authby),
@@ -1439,7 +1520,7 @@ static bool extract_connection(const struct whack_message *wm,
 			} else {
 				if ((wm->left.authby == AUTHBY_PSK && wm->right.authby == AUTHBY_NULL) ||
 				    (wm->left.authby == AUTHBY_NULL && wm->right.authby == AUTHBY_PSK)) {
-					log_message(RC_FATAL, logger,
+					llog(RC_FATAL, c->logger,
 						    "failed to add connection: cannot mix PSK and NULL authentication (leftauth=%s and rightauth=%s)",
 						    enum_name(&keyword_authby_names, wm->left.authby),
 						    enum_name(&keyword_authby_names, wm->right.authby));
@@ -1451,21 +1532,21 @@ static bool extract_connection(const struct whack_message *wm,
 
 	if (protoport_has_any_port(&wm->right.protoport) &&
 	    protoport_has_any_port(&wm->left.protoport)) {
-		log_message(RC_FATAL, logger,
+		llog(RC_FATAL, c->logger,
 			    "failed to add connection: cannot have protoport with %%any on both sides");
 		return false;
 	}
 
-	if (!check_connection_end(&wm->right, &wm->left, wm) ||
-	    !check_connection_end(&wm->left, &wm->right, wm)) {
+	if (!check_connection_end(&wm->right, &wm->left, wm, c->logger) ||
+	    !check_connection_end(&wm->left, &wm->right, wm, c->logger)) {
 		/* XXX: shouldn't check_connection_end() log the error? */
-		log_message(RC_FATAL, logger,
+		llog(RC_FATAL, c->logger,
 			    "failed to add connection: attempt to load incomplete connection");
 		return false;
 	}
 
 	if (subnet_type(&wm->left.client) != subnet_type(&wm->right.client)) {
-		log_message(RC_FATAL, logger,
+		llog(RC_FATAL, c->logger,
 			    "failed to add connection: subnets must have the same address family");
 		return false;
 	}
@@ -1503,14 +1584,14 @@ static bool extract_connection(const struct whack_message *wm,
 	if (libreswan_fipsmode()) {
 		if (c->policy & POLICY_NEGO_PASS) {
 			c->policy &= ~POLICY_NEGO_PASS;
-			log_message(RC_LOG_SERIOUS, logger,
-				    "FIPS: ignored negotiationshunt=passthrough - packets MUST be blocked in FIPS mode");
+			llog(RC_LOG_SERIOUS, c->logger,
+			     "FIPS: ignored negotiationshunt=passthrough - packets MUST be blocked in FIPS mode");
 		}
 		if ((c->policy & POLICY_FAIL_MASK) == POLICY_FAIL_PASS) {
 			c->policy &= ~POLICY_FAIL_MASK;
 			c->policy |= POLICY_FAIL_NONE;
-			log_message(RC_LOG_SERIOUS, logger,
-				    "FIPS: ignored failureshunt=passthrough - packets MUST be blocked in FIPS mode");
+			llog(RC_LOG_SERIOUS, c->logger,
+			     "FIPS: ignored failureshunt=passthrough - packets MUST be blocked in FIPS mode");
 		}
 	}
 
@@ -1560,7 +1641,7 @@ static bool extract_connection(const struct whack_message *wm,
 				.pfs = LIN(POLICY_PFS, wm->policy),
 				.check_pfs_vs_dh = false,
 				.logger_rc_flags = ALL_STREAMS|RC_LOG,
-				.logger = logger,
+				.logger = c->logger, /* on-stack */
 				/* let defaults stumble on regardless */
 				.ignore_parser_errors = (wm->ike == NULL),
 			};
@@ -1570,7 +1651,7 @@ static bool extract_connection(const struct whack_message *wm,
 
 			if (c->ike_proposals.p == NULL) {
 				pexpect(parser->diag != NULL); /* something */
-				log_diag(RC_FATAL, logger, &parser->diag,
+				log_diag(RC_FATAL, c->logger, &parser->diag,
 					 "failed to add connection: ");
 				free_proposal_parser(&parser);
 				/* caller will free C */
@@ -1608,7 +1689,7 @@ static bool extract_connection(const struct whack_message *wm,
 				.pfs = LIN(POLICY_PFS, wm->policy),
 				.check_pfs_vs_dh = true,
 				.logger_rc_flags = ALL_STREAMS|RC_LOG,
-				.logger = logger,
+				.logger = c->logger, /* on-stack */
 				/* let defaults stumble on regardless */
 				.ignore_parser_errors = (wm->esp == NULL),
 			};
@@ -1629,7 +1710,7 @@ static bool extract_connection(const struct whack_message *wm,
 			c->child_proposals.p = proposals_from_str(parser, wm->esp);
 			if (c->child_proposals.p == NULL) {
 				pexpect(parser->diag != NULL);
-				log_diag(RC_FATAL, logger, &parser->diag,
+				log_diag(RC_FATAL, c->logger, &parser->diag,
 					 "failed to add connection: ");
 				free_proposal_parser(&parser);
 				/* caller will free C */
@@ -1658,11 +1739,11 @@ static bool extract_connection(const struct whack_message *wm,
 		if (deltatime_cmp(c->sa_rekey_margin, >=, c->sa_ipsec_life_seconds)) {
 			deltatime_t new_rkm = deltatimescale(1, 2, c->sa_ipsec_life_seconds);
 
-			log_message(RC_LOG, logger,
-				    "rekeymargin (%jds) >= salifetime (%jds); reducing rekeymargin to %jds seconds",
-				    deltasecs(c->sa_rekey_margin),
-				    deltasecs(c->sa_ipsec_life_seconds),
-				    deltasecs(new_rkm));
+			llog(RC_LOG, c->logger,
+			     "rekeymargin (%jds) >= salifetime (%jds); reducing rekeymargin to %jds seconds",
+			     deltasecs(c->sa_rekey_margin),
+			     deltasecs(c->sa_ipsec_life_seconds),
+			     deltasecs(new_rkm));
 
 			c->sa_rekey_margin = new_rkm;
 		}
@@ -1673,15 +1754,15 @@ static bool extract_connection(const struct whack_message *wm,
 			time_t max_ipsec = libreswan_fipsmode() ? FIPS_IPSEC_SA_LIFETIME_MAXIMUM : IPSEC_SA_LIFETIME_MAXIMUM;
 
 			if (deltasecs(c->sa_ike_life_seconds) > max_ike) {
-				log_message(RC_LOG_SERIOUS, logger,
-					    "IKE lifetime limited to the maximum allowed %jds",
-					    (intmax_t) max_ike);
+				llog(RC_LOG_SERIOUS, c->logger,
+				     "IKE lifetime limited to the maximum allowed %jds",
+				     (intmax_t) max_ike);
 				c->sa_ike_life_seconds = deltatime(max_ike);
 			}
 			if (deltasecs(c->sa_ipsec_life_seconds) > max_ipsec) {
-				log_message(RC_LOG_SERIOUS, logger,
-					    "IPsec lifetime limited to the maximum allowed %jds",
-					    (intmax_t) max_ipsec);
+				llog(RC_LOG_SERIOUS, c->logger,
+				     "IPsec lifetime limited to the maximum allowed %jds",
+				     (intmax_t) max_ipsec);
 				c->sa_ipsec_life_seconds = deltatime(max_ipsec);
 			}
 		}
@@ -1735,32 +1816,32 @@ static bool extract_connection(const struct whack_message *wm,
 
 		/* mark-in= and mark-out= overwrite mark= */
 		if (wm->conn_mark_both != NULL) {
-			mark_parse(wm->conn_mark_both, &c->sa_marks.in, logger);
-			mark_parse(wm->conn_mark_both, &c->sa_marks.out, logger);
+			mark_parse(wm->conn_mark_both, &c->sa_marks.in, c->logger);
+			mark_parse(wm->conn_mark_both, &c->sa_marks.out, c->logger);
 			if (wm->conn_mark_in != NULL || wm->conn_mark_out != NULL) {
-				log_message(RC_LOG_SERIOUS, logger,
-					    "conflicting mark specifications");
+				llog(RC_LOG_SERIOUS, c->logger,
+				     "conflicting mark specifications");
 			}
 		}
 		if (wm->conn_mark_in != NULL)
-			mark_parse(wm->conn_mark_in, &c->sa_marks.in, logger);
+			mark_parse(wm->conn_mark_in, &c->sa_marks.in, c->logger);
 		if (wm->conn_mark_out != NULL)
-			mark_parse(wm->conn_mark_out, &c->sa_marks.out, logger);
+			mark_parse(wm->conn_mark_out, &c->sa_marks.out, c->logger);
 
 		c->vti_iface = clone_str(wm->vti_iface, "connection vti_iface");
 		c->vti_routing = wm->vti_routing;
 		c->vti_shared = wm->vti_shared;
 #ifdef USE_XFRM_INTERFACE
 		if (wm->xfrm_if_id != UINT32_MAX) {
-			err_t err = xfrm_iface_supported(logger);
+			err_t err = xfrm_iface_supported(c->logger);
 			if (err == NULL) {
 				if (!setup_xfrm_interface(c, wm->xfrm_if_id == 0 ?
 					PLUTO_XFRMI_REMAP_IF_ID_ZERO : wm->xfrm_if_id ))
 					return false;
 			} else {
-				log_message(RC_FATAL, logger,
-					    "failed to add connection: ipsec-interface=%u not supported. %s",
-					    wm->xfrm_if_id, err);
+				llog(RC_FATAL, c->logger,
+				     "failed to add connection: ipsec-interface=%u not supported. %s",
+				     wm->xfrm_if_id, err);
 				return false;
 			}
 		}
@@ -1771,7 +1852,6 @@ static bool extract_connection(const struct whack_message *wm,
 	c->nmconfigured = wm->nmconfigured;
 #endif
 
-	c->policy_label = clone_str(wm->policy_label, "connection policy_label");
 	c->nflog_group = wm->nflog_group;
 	c->sa_priority = wm->sa_priority;
 	c->sa_tfcpad = wm->sa_tfcpad;
@@ -1789,11 +1869,11 @@ static bool extract_connection(const struct whack_message *wm,
 	 * orient() set up .local and .remote pointers or indexes
 	 * accordingly?
 	 */
-	int same_leftca = extract_end(&c->spd.this, &wm->left, "left", logger);
+	int same_leftca = extract_end(&c->spd.this, &wm->left, "left", c->logger);
 	if (same_leftca < 0) {
 		return false;
 	}
-	int same_rightca = extract_end(&c->spd.that, &wm->right, "right", logger);
+	int same_rightca = extract_end(&c->spd.that, &wm->right, "right", c->logger);
 	if (same_rightca < 0) {
 		return false;
 	}
@@ -1813,7 +1893,7 @@ static bool extract_connection(const struct whack_message *wm,
 		range_type(&wm->left.pool_range) == &ipv6_info)	&&
 		range_is_specified(&wm->left.pool_range)) {
 		/* there is address pool range add to the global list */
-		c->pool = install_addresspool(&wm->left.pool_range);
+		c->pool = install_addresspool(&wm->left.pool_range, c->logger);
 		c->spd.that.modecfg_server = TRUE;
 		c->spd.this.modecfg_client = TRUE;
 	}
@@ -1821,7 +1901,7 @@ static bool extract_connection(const struct whack_message *wm,
 		range_type(&wm->right.pool_range) == &ipv6_info) &&
 		range_is_specified(&wm->right.pool_range)) {
 		/* there is address pool range add to the global list */
-		c->pool = install_addresspool(&wm->right.pool_range);
+		c->pool = install_addresspool(&wm->right.pool_range, c->logger);
 		c->spd.that.modecfg_client = TRUE;
 		c->spd.this.modecfg_server = TRUE;
 	}
@@ -1870,7 +1950,8 @@ static bool extract_connection(const struct whack_message *wm,
 	 * force any wildcard host IP address, any wildcard subnet
 	 * or any wildcard ID to _that_ end
 	 */
-	if (isanyaddr(&c->spd.this.host_addr) ||
+	if (address_is_unset(&c->spd.this.host_addr) ||
+	    address_is_any(&c->spd.this.host_addr) ||
 	    c->spd.this.has_port_wildcard ||
 	    c->spd.this.has_id_wildcards) {
 		struct end t = c->spd.this;
@@ -1916,16 +1997,16 @@ static bool extract_connection(const struct whack_message *wm,
 		 */
 		if (c->sa_keying_tries == 0) {
 			c->sa_keying_tries = 1;
-			log_message(RC_LOG, logger,
-				    "the connection is Opportunistic, but used keyingtries=0. The specified value was changed to 1");
+			llog(RC_LOG, c->logger,
+			     "the connection is Opportunistic, but used keyingtries=0. The specified value was changed to 1");
 		}
 	}
 
 	if (c->policy & POLICY_GROUP) {
 		c->kind = CK_GROUP;
 		add_group(c);
-	} else if ((isanyaddr(&c->spd.that.host_addr) &&
-			!NEVER_NEGOTIATE(c->policy)) ||
+	} else if (((address_is_unset(&c->spd.that.host_addr) || address_is_any(&c->spd.that.host_addr)) &&
+		    !NEVER_NEGOTIATE(c->policy)) ||
 		c->spd.that.has_port_wildcard ||
 		((c->policy & POLICY_SHUNT_MASK) == POLICY_SHUNT_TRAP &&
 			c->spd.that.has_id_wildcards )) {
@@ -1963,13 +2044,13 @@ static bool extract_connection(const struct whack_message *wm,
 		 * This now happens with wildcards on
 		 * non-instantiations, such as rightsubnet=vnet:%priv
 		 * or rightprotoport=17/%any
-		 * passert(isanyaddr(&c->spd.that.host_addr));
+		 * passert(address_is_unset(&c->spd.that.host_addr) || address_is_any(&c->spd.that.host_addr));
 		 */
-		c->spd.that.virt = create_virtual(c,
-						  wm->left.virt != NULL ?
+		passert(c->spd.that.virt == NULL);
+		c->spd.that.virt = create_virtual(wm->left.virt != NULL ?
 						  wm->left.virt :
 						  wm->right.virt,
-						  logger);
+						  c->logger);
 		if (c->spd.that.virt != NULL)
 			c->spd.that.has_client = TRUE;
 	}
@@ -1995,35 +2076,37 @@ static const char *const policy_shunt_names[4] = {
 
 void add_connection(struct fd *whackfd, const struct whack_message *wm)
 {
-	struct logger *logger = string_logger(whackfd, HERE,
-					      "connection \"%s\": ", wm->name); /*must-free*/
 	struct connection *c = alloc_connection(wm->name, HERE);
-	if (extract_connection(wm, c, logger)) {
-		/* log all about this connection */
-		libreswan_log("added %s connection \"%s\"",
-		NEVER_NEGOTIATE(c->policy) ?
-			policy_shunt_names[(c->policy & POLICY_SHUNT_MASK) >> POLICY_SHUNT_SHIFT] :
-			LIN(POLICY_IKEV2_ALLOW, c->policy) ? "IKEv2" : "IKEv1",	 c->name);
-		dbg("ike_life: %jd; ipsec_life: %jds; rekey_margin: %jds; rekey_fuzz: %lu%%; keyingtries: %lu; replay_window: %u; policy: %s%s",
-		    deltasecs(c->sa_ike_life_seconds),
-		    deltasecs(c->sa_ipsec_life_seconds),
-		    deltasecs(c->sa_rekey_margin),
-		    c->sa_rekey_fuzz,
-		    c->sa_keying_tries,
-		    c->sa_replay_window,
-		    prettypolicy(c->policy),
-		    NEVER_NEGOTIATE(c->policy) ? "+NEVER_NEGOTIATE" : "");
-		char topo[CONN_BUF_LEN];
-		dbg("%s", format_connection(topo, sizeof(topo), c, &c->spd));
-	} else {
-		/*
-		 * Don't log here - it's assumed that
-		 * extract_connection() has already displayed an
-		 * RC_FATAL log message.
-		 */
+	/* XXX: something better? */
+	close_any(&c->logger->global_whackfd);
+	c->logger->global_whackfd = dup_any(whackfd);
+
+	if (!extract_connection(wm, c)) {
+		/* already logged */
+		struct logger *logger = clone_logger(c->logger, HERE);
 		discard_connection(c, false/*not-valid*/, logger);
+		free_logger(&logger, HERE);
+		return;
 	}
-	free_logger(&logger);
+
+	/* log all about this connection */
+	const char *what = (NEVER_NEGOTIATE(c->policy) ? policy_shunt_names[(c->policy & POLICY_SHUNT_MASK) >> POLICY_SHUNT_SHIFT] :
+			    LIN(POLICY_IKEV2_ALLOW, c->policy) ? "IKEv2" : "IKEv1");
+	/* connection is good-to-go: log against it */
+	llog(RC_LOG, c->logger, "added %s connection", what);
+	dbg("ike_life: %jd; ipsec_life: %jds; rekey_margin: %jds; rekey_fuzz: %lu%%; keyingtries: %lu; replay_window: %u; policy: %s%s",
+	    deltasecs(c->sa_ike_life_seconds),
+	    deltasecs(c->sa_ipsec_life_seconds),
+	    deltasecs(c->sa_rekey_margin),
+	    c->sa_rekey_fuzz,
+	    c->sa_keying_tries,
+	    c->sa_replay_window,
+	    prettypolicy(c->policy),
+	    NEVER_NEGOTIATE(c->policy) ? "+NEVER_NEGOTIATE" : "");
+	char topo[CONN_BUF_LEN];
+	dbg("%s", format_connection(topo, sizeof(topo), c, &c->spd));
+	/* XXX: something better? */
+	close_any(&c->logger->global_whackfd);
 }
 
 /*
@@ -2032,8 +2115,7 @@ void add_connection(struct fd *whackfd, const struct whack_message *wm)
  * Returns name of new connection.  NULL on failure (duplicated name).
  * Caller is responsible for pfreeing name.
  */
-struct connection *add_group_instance(struct fd *whackfd,
-				      struct connection *group, const ip_subnet *target,
+struct connection *add_group_instance(struct connection *group, const ip_subnet *target,
 				      uint8_t proto , uint16_t sport , uint16_t dport)
 {
 	passert(group->kind == CK_GROUP);
@@ -2055,9 +2137,8 @@ struct connection *add_group_instance(struct fd *whackfd,
 	}
 
 	if (conn_by_name(namebuf, false/*!strict*/) != NULL) {
-		log_connection(RC_DUPNAME, whackfd, group,
-			       "group name + target yields duplicate name \"%s\"",
-			       namebuf);
+		llog(RC_DUPNAME, group->logger,
+		     "group name + target yields duplicate name \"%s\"", namebuf);
 		pfreeany(namebuf);
 		return NULL;
 	}
@@ -2074,7 +2155,7 @@ struct connection *add_group_instance(struct fd *whackfd,
 
 	if (t->spd.that.virt != NULL) {
 		DBG_log("virtual_ip not supported in group instance; ignored");
-		t->spd.that.virt = NULL;
+		virtual_ip_delref(&t->spd.that.virt, HERE);
 	}
 
 	unshare_connection(t);
@@ -2090,7 +2171,7 @@ struct connection *add_group_instance(struct fd *whackfd,
 	}
 	t->policy &= ~(POLICY_GROUP | POLICY_GROUTED);
 	t->policy |= POLICY_GROUPINSTANCE; /* mark as group instance for later */
-	t->kind = isanyaddr(&t->spd.that.host_addr) &&
+	t->kind = (address_is_unset(&t->spd.that.host_addr) || address_is_any(&t->spd.that.host_addr)) &&
 		!NEVER_NEGOTIATE(t->policy) ?
 		CK_TEMPLATE : CK_INSTANCE;
 
@@ -2112,9 +2193,15 @@ struct connection *add_group_instance(struct fd *whackfd,
 
 	/* route if group is routed */
 	if (group->policy & POLICY_GROUTED) {
-		if (!trap_connection(t, whackfd))
-			whack_log(RC_ROUTE, whackfd,
-				  "could not route");
+		/* XXX: something better? */
+		close_any(&t->logger->global_whackfd);
+		t->logger->global_whackfd = dup_any(group->logger->global_whackfd);
+		if (!trap_connection(t)) {
+			llog(WHACK_STREAM|RC_ROUTE, group->logger,
+			     "could not route");
+		}
+		/* XXX: something better? */
+		close_any(&t->logger->global_whackfd);
 	}
 	return t;
 }
@@ -2371,10 +2458,10 @@ char *fmt_conn_instance(const struct connection *c, char buf[CONN_INST_BUF])
 struct connection *find_connection_for_clients(struct spd_route **srp,
 					const ip_address *our_client,
 					const ip_address *peer_client,
-					int transport_proto)
+					int transport_proto, chunk_t sec_label)
 {
-	int our_port = ntohs(portof(our_client));
-	int peer_port = ntohs(portof(peer_client));
+	int our_port = endpoint_hport(our_client);
+	int peer_port = endpoint_hport(peer_client);
 
 	struct connection *best = NULL;
 	policy_prio_t best_prio = BOTTOM_PRIO;
@@ -2385,10 +2472,8 @@ struct connection *find_connection_for_clients(struct spd_route **srp,
 
 	address_buf a, b;
 	dbg("find_connection: looking for policy for connection: %s:%d/%d -> %s:%d/%d",
-	    str_address(our_client, &a),
-	    transport_proto, our_port,
-	    str_address(peer_client, &b),
-	    transport_proto, peer_port);
+	    str_address(our_client, &a), transport_proto, our_port,
+	    str_address(peer_client, &b), transport_proto, peer_port);
 
 	struct connection *c;
 
@@ -2409,7 +2494,8 @@ struct connection *find_connection_for_clients(struct spd_route **srp,
 				(sr->this.port == 0 ||
 					our_port == sr->this.port) &&
 				(sr->that.port == 0 ||
-					peer_port == sr->that.port))
+					peer_port == sr->that.port) &&
+				hunk_eq(sec_label, sr->this.sec_label))
 			{
 				policy_prio_t prio =
 					8 * (c->policy_prio +
@@ -2536,7 +2622,7 @@ struct connection *oppo_instantiate(struct connection *c,
 	happy(endtosubnet(peer_client, &d->spd.that.client, HERE));
 
 	/* opportunistic connections do not use port selectors */
-	setportof(0, &d->spd.that.client.addr);
+	update_selector_hport(&d->spd.that.client, 0);
 
 	if (sameaddr(peer_client, &d->spd.that.host_addr))
 		d->spd.that.has_client = FALSE;
@@ -2604,7 +2690,7 @@ struct connection *build_outgoing_opportunistic_connection(const ip_address *our
 	our_port = endpoint_hport(our_client);
 	peer_port = endpoint_hport(peer_client);
 
-	struct iface_port *p;
+	struct iface_endpoint *p;
 
 	struct connection *c = NULL;
 
@@ -2694,7 +2780,8 @@ struct connection *route_owner(struct connection *c,
 			struct spd_route **esrp)
 {
 	if (!oriented(*c)) {
-		libreswan_log("route_owner: connection no longer oriented - system interface change?");
+		llog(RC_LOG, c->logger,
+		     "route_owner: connection no longer oriented - system interface change?");
 		return NULL;
 	}
 
@@ -2985,7 +3072,7 @@ struct connection *refine_host_connection(const struct state *st,
 			 * Paul: only true for IKEv1
 			 */
 			if (psk == NULL) {
-				loglog(RC_LOG_SERIOUS, "cannot find PSK");
+				log_state(RC_LOG_SERIOUS, st, "cannot find PSK");
 				return c; /* cannot determine PSK, so not switching */
 			}
 			break;
@@ -3002,7 +3089,7 @@ struct connection *refine_host_connection(const struct state *st,
 			 */
 			const struct pubkey_type *type = &pubkey_type_rsa;
 			if (get_connection_private_key(c, type, st->st_logger) == NULL) {
-				loglog(RC_LOG_SERIOUS, "cannot find %s key", type->name);
+				log_state(RC_LOG_SERIOUS, st, "cannot find %s key", type->name);
 				 /* cannot determine my private key, so not switching */
 				return c;
 			}
@@ -3018,7 +3105,7 @@ struct connection *refine_host_connection(const struct state *st,
 			 */
 			const struct pubkey_type *type = &pubkey_type_ecdsa;
 			if (get_connection_private_key(c, type) == NULL) {
-				loglog(RC_LOG_SERIOUS, "cannot find %s key", type->name);
+				log_state(RC_LOG_SERIOUS, st, "cannot find %s key", type->name);
 				 /* cannot determine my private key, so not switching */
 				return c;
 			}
@@ -3029,8 +3116,9 @@ struct connection *refine_host_connection(const struct state *st,
 			/* don't die on bad_case(auth); */
 
 			/* ??? why not dies?  How could this happen? */
-			loglog(RC_LOG_SERIOUS, "refine_host_connection: unexpected auth policy (%s): only handling PSK, NULL or RSA",
-				enum_name(&keyword_authby_names, this_authby));
+			log_state(RC_LOG_SERIOUS, st,
+				  "refine_host_connection: unexpected auth policy (%s): only handling PSK, NULL or RSA",
+				  enum_name(&keyword_authby_names, this_authby));
 			return c;
 		}
 	}
@@ -3321,23 +3409,23 @@ static bool is_virtual_net_used(struct connection *c,
 				id_buf idb;
 				connection_buf cbuf;
 				subnet_buf client;
-				libreswan_log("Virtual IP %s overlaps with connection "PRI_CONNECTION" (kind=%s) '%s'",
-					      str_subnet(peer_net, &client),
-					      pri_connection(d, &cbuf),
-					      enum_name(&connection_kind_names,
-							d->kind),
-					      str_id(&d->spd.that.id, &idb));
+				llog(RC_LOG, c->logger,
+				     "Virtual IP %s overlaps with connection "PRI_CONNECTION" (kind=%s) '%s'",
+				     str_subnet(peer_net, &client),
+				     pri_connection(d, &cbuf),
+				     enum_name(&connection_kind_names, d->kind),
+				     str_id(&d->spd.that.id, &idb));
 
 				if (!kernel_ops->overlap_supported) {
-					libreswan_log(
-						"Kernel method '%s' does not support overlapping IP ranges",
-						kernel_ops->kern_name);
+					llog(RC_LOG, c->logger,
+					     "Kernel method '%s' does not support overlapping IP ranges",
+					     kernel_ops->kern_name);
 					return TRUE;
 				}
 
 				if (LIN(POLICY_OVERLAPIP, c->policy & d->policy)) {
-					libreswan_log(
-						"overlap is okay by mutual consent");
+					llog(RC_LOG, c->logger,
+					     "overlap is okay by mutual consent");
 
 					/*
 					 * Look for another overlap to report
@@ -3354,15 +3442,17 @@ static bool is_virtual_net_used(struct connection *c,
 					NULL;
 
 				if (x == NULL) {
-					libreswan_log(
-						"overlap is forbidden (neither agrees to overlap)");
+					llog(RC_LOG, c->logger,
+					     "overlap is forbidden (neither agrees to overlap)");
 				} else {
-					libreswan_log("overlap is forbidden ("PRI_CONNECTION" does not agree to overlap)",
-						      pri_connection(x, &cbuf));
+					llog(RC_LOG, c->logger,
+					     "overlap is forbidden ("PRI_CONNECTION" does not agree to overlap)",
+					     pri_connection(x, &cbuf));
 				}
 
 				/* ??? why is this a separate log line? */
-				libreswan_log("Your ID is '%s'", str_id(peer_id, &idb));
+				llog(RC_LOG, c->logger,
+				     "Your ID is '%s'", str_id(peer_id, &idb));
 
 				return TRUE; /* already used by another one */
 			}
@@ -3554,9 +3644,9 @@ static struct connection *fc_try(const struct connection *c,
 	    (best ? best->name : "none"), best_prio);
 
 	if (best == NULL && virtualwhy != NULL) {
-		libreswan_log(
-			"peer proposal was rejected in a virtual connection policy: %s",
-			virtualwhy);
+		llog(RC_LOG, c->logger,
+		     "peer proposal was rejected in a virtual connection policy: %s",
+		     virtualwhy);
 	}
 
 	return best;
@@ -3888,7 +3978,7 @@ static void show_one_sr(struct show *s,
 		enum_show_shortb(&keyword_authby_names, sr->that.authby, &auth2));
 
 	show_comment(s,
-		"\"%s\"%s:   modecfg info: us:%s, them:%s, modecfg policy:%s, dns:%s, domains:%s%s, cat:%s;",
+		"\"%s\"%s:   modecfg info: us:%s, them:%s, modecfg policy:%s, dns:%s, domains:%s, cat:%s;",
 		c->name, instance,
 		COMBO(sr->this, modecfg_server, modecfg_client),
 		COMBO(sr->that, modecfg_server, modecfg_client),
@@ -3896,7 +3986,6 @@ static void show_one_sr(struct show *s,
 		(c->policy & POLICY_MODECFG_PULL) ? "pull" : "push",
 		(c->modecfg_dns == NULL) ? "unset" : c->modecfg_dns,
 		(c->modecfg_domains == NULL) ? "unset" : c->modecfg_domains,
-		(c->modecfg_banner == NULL) ? ", banner:unset" : "",
 		sr->this.cat ? "set" : "unset");
 
 #undef COMBO
@@ -3906,10 +3995,13 @@ static void show_one_sr(struct show *s,
 		c->name, instance, c->modecfg_banner);
 	}
 
-	const char *policy_label;
-	policy_label = (c->policy_label == NULL) ? "unset" : c->policy_label;
-	show_comment(s, "\"%s\"%s:   policy_label:%s;",
-		  c->name, instance, policy_label);
+	/* we only support symmetric labels, but store it in struct end - pick one */
+	if (sr->this.sec_label.len == 0)
+		show_comment(s, "\"%s\"%s:   sec_label:unset;", c->name, instance);
+	else
+		show_comment(s, "\"%s\"%s:   sec_label:%.*s;",
+			c->name, instance,
+			(int)sr->this.sec_label.len, sr->this.sec_label.ptr);
 }
 
 void show_one_connection(struct show *s,
@@ -4005,8 +4097,8 @@ void show_one_connection(struct show *s,
 		  c->name, instance,
 		  prettypolicy(c->policy),
 		  NEVER_NEGOTIATE(c->policy) ? "+NEVER_NEGOTIATE" : "",
-		  c->spd.this.key_from_DNS_on_demand |
-			c->spd.that.key_from_DNS_on_demand ? "; " : "",
+		  (c->spd.this.key_from_DNS_on_demand ||
+			c->spd.that.key_from_DNS_on_demand) ? "; " : "",
 		  c->spd.this.key_from_DNS_on_demand ? "+lKOD" : "",
 		  c->spd.that.key_from_DNS_on_demand ? "+rKOD" : "");
 
@@ -4183,43 +4275,63 @@ void show_connections_status(struct show *s)
  * We must be careful to avoid circularity:
  * we don't touch it if it is CK_GOING_AWAY.
  */
-void connection_discard(struct connection *c)
+void connection_delete_unused_instance(struct connection **cp,
+				       struct state *old_state,
+				       struct fd *whackfd)
 {
-	dbg("in connection_discard for connection %s", c->name);
-
-	if (c->kind == CK_INSTANCE) {
-		dbg("connection is instance");
-		if (in_pending_use(c)) {
-			dbg("in pending use");
-			return;
-		}
-		dbg("not in pending use");
-
-		/* find the first */
-		struct state *st = state_by_connection(c, NULL, NULL, __func__);
-		if (DBGP(DBG_BASE)) {
-			/*
-			 * Cross check that the state DB has been kept
-			 * up-to-date.
-			 */
-			struct state *dst = NULL;
-			FOR_EACH_STATE_NEW2OLD(dst) {
-				if (dst->st_connection == c) {
-					break;
-				}
-			}
-			/* found a state, may not be the same */
-			pexpect((dst == NULL) == (st == NULL));
-			st = dst; /* let the truth be free */
-		}
-
-		if (st == NULL) {
-			dbg("no states use this connection instance, deleting");
-			delete_connection(c, FALSE);
-		} else {
-			dbg("states still using this connection instance, retaining");
-		}
+	struct connection *c = (*cp);
+	if (c->kind != CK_INSTANCE) {
+		dbg("connection %s is not an instance, skipping delete-unused", c->name);
+		return;
 	}
+
+	if (connection_is_pending(c)) {
+		dbg("connection instance %s is pending, skipping delete-unused",
+		    c->name);
+		return;
+	}
+
+	if (LIN(POLICY_UP, c->policy) &&
+	    old_state != NULL && IS_IKE_SA_ESTABLISHED(old_state)) {
+		/*
+		 * If this connection instance was previously for an
+		 * established sa planning to revive, don't delete.
+		 */
+		dbg("connection instance %s with serial "PRI_CO" is being revived, skipping delete-unused",
+		    c->name, pri_co(c->serialno));
+		return;
+	}
+
+	/* find the first */
+	struct state *st = state_by_connection(c, NULL, NULL, __func__);
+	if (DBGP(DBG_BASE)) {
+		/*
+		 * Cross check that the state DB has been kept
+		 * up-to-date.
+		 */
+		struct state *dst = NULL;
+		FOR_EACH_STATE_NEW2OLD(dst) {
+			if (dst->st_connection == c) {
+				break;
+			}
+		}
+		/* found a state, may not be the same */
+		pexpect((dst == NULL) == (st == NULL));
+		st = dst; /* let the truth be free */
+	}
+
+	if (st != NULL) {
+		dbg("connection instance %s in use by #%lu, skipping delete-unused",
+		    c->name, st->st_serialno);
+		return;
+	}
+
+	dbg("connection instance %s is not being used, deleting", c->name);
+	/* XXX: something better? */
+	close_any(&c->logger->global_whackfd);
+	c->logger->global_whackfd = dup_any(whackfd);
+	delete_connection(c, false);
+	*cp = c = NULL;
 }
 
 /*
@@ -4229,16 +4341,17 @@ void connection_discard(struct connection *c)
  *
  * - discard the old connection when not in use
  */
-void update_state_connection(struct state *st, struct connection *c)
+void update_state_connection(struct state *st, struct connection *new)
 {
 	struct connection *old = st->st_connection;
 
-	if (old != c) {
-		st->st_connection = c;
+	if (old != new) {
+		st->st_connection = new;
 		st->st_peer_alt_id = FALSE; /* must be rechecked against new 'that' */
 		rehash_state_connection(st);
 		if (old != NULL) {
-			connection_discard(old);
+			connection_delete_unused_instance(&old, st,
+							  st->st_logger->global_whackfd);
 		}
 	}
 }
@@ -4305,29 +4418,30 @@ void liveness_clear_connection(struct connection *c, const char *v)
 	}
 }
 
-void liveness_action(struct connection *c, enum ike_version ike_version)
+void liveness_action(struct state *st)
 {
-	char cib[CONN_INST_BUF];
-	const char *ikev = enum_name(&ike_version_liveness_names, ike_version);
+	struct connection *c = st->st_connection;
+	const char *ikev = enum_name(&ike_version_liveness_names, st->st_ike_version);
 	passert(ikev != NULL);
-
-	fmt_conn_instance(c, cib);
 
 	switch (c->dpd_action) {
 	case DPD_ACTION_CLEAR:
-		libreswan_log("%s action - clearing connection kind %s", ikev,
-				enum_name(&connection_kind_names, c->kind));
+		log_state(RC_LOG, st,
+			  "%s action - clearing connection kind %s", ikev,
+			  enum_name(&connection_kind_names, c->kind));
 		liveness_clear_connection(c, ikev);
 		break;
 
 	case DPD_ACTION_RESTART:
-		libreswan_log("%s action - restarting all connections that share this peer",
-				ikev);
+		log_state(RC_LOG, st,
+			  "%s action - restarting all connections that share this peer",
+			  ikev);
 		restart_connections_by_peer(c);
 		break;
 
 	case DPD_ACTION_HOLD:
-		libreswan_log("%s action - putting connection into hold", ikev);
+		log_state(RC_LOG, st,
+			  "%s action - putting connection into hold", ikev);
 		if (c->kind == CK_INSTANCE) {
 			dbg("%s warning dpdaction=hold on instance futile - will be deleted", ikev);
 		}

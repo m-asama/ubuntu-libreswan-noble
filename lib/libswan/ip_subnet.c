@@ -25,12 +25,15 @@
 
 const ip_subnet unset_subnet; /* all zeros */
 
-static ip_subnet subnet2(const ip_address *address, int maskbits)
+ip_subnet subnet_from_address_maskbits(const ip_address *address, unsigned maskbits)
 {
 	ip_subnet s = {
-		.addr = strip_endpoint(address, HERE),
-		.maskbits = maskbits,
 		.is_subnet = true,
+		.addr = {
+			.version = address->version,
+			.bytes = address->bytes,
+		},
+		.maskbits = maskbits,
 	};
 	psubnet(&s);
 	return s;
@@ -42,7 +45,7 @@ ip_subnet subnet_from_address(const ip_address *address)
 	if (!pexpect(afi != NULL)) {
 		return unset_subnet;
 	}
-	return subnet2(address, afi->mask_cnt);
+	return subnet_from_address_maskbits(address, afi->mask_cnt);
 }
 
 err_t address_mask_to_subnet(const ip_address *address,
@@ -61,95 +64,57 @@ err_t address_mask_to_subnet(const ip_address *address,
 	if (maskbits < 0) {
 		return "invalid mask";
 	}
-	ip_address prefix = address_blit(*address, &keep_bits, &clear_bits, maskbits);
-	*subnet = subnet2(&prefix, maskbits);
+	ip_address prefix = address_from_blit(afi, address->bytes,
+					      /*routing-prefix*/&keep_bits,
+					      /*host-identifier*/&clear_bits,
+					      maskbits);
+	*subnet = subnet_from_address_maskbits(&prefix, maskbits);
 	return NULL;
 }
 
-err_t text_cidr_to_subnet(shunk_t cidr, const struct ip_info *afi, ip_subnet *subnet)
+ip_address subnet_prefix(const ip_subnet *subnet)
 {
-	err_t err;
-
-	/* split CIDR into ADDRESS/MASK */
-	shunk_t mask = cidr;
-	shunk_t address = shunk_token(&mask, NULL, "/");
-	/* mask could be empty/null */
-
-	/* parse ADDRESS */
-	ip_address subnet_address;
-	err = numeric_to_address(address, afi/*possibly NULL */,
-				 &subnet_address);
-	if (err != NULL) {
-		return err;
+	const struct ip_info *afi = subnet_type(subnet);
+	if (afi == NULL) {
+		return unset_address;
 	}
-	/* Fix AFI, now that it is known */
-	afi = address_type(&subnet_address);
-	passert(afi != NULL);
+	return address_from_blit(afi, subnet->addr.bytes,
+				 /*routing-prefix*/&keep_bits,
+				 /*host-identifier*/&clear_bits,
+				 subnet->maskbits);
+}
 
-	/* parse mask; required */
-	if (mask.ptr == NULL) {
-		return "missing '/MASK'";
+ip_address subnet_address(const ip_subnet *subnet)
+{
+	const struct ip_info *afi = subnet_type(subnet);
+	if (afi == NULL) {
+		return unset_address;
 	}
-	if (mask.len == 0) {
-		return "empty '/MASK'";
+	return address_from_raw(afi, &subnet->addr.bytes);
+}
+
+const struct ip_info *subnet_type(const ip_subnet *subnet)
+{
+	if (subnet == NULL) {
+		return NULL;
 	}
-	uintmax_t maskbits = afi->mask_cnt;
-	/* don't use bound - error is confusing */
-	err = shunk_to_uint(mask, NULL, 0, &maskbits, 0);
-	if (err != NULL) {
-		/* not a number */
-		return err;
+	return ip_version_info(subnet->addr.version);
+}
+
+bool subnet_is_unset(const ip_subnet *subnet)
+{
+	if (subnet == NULL) {
+		return true;
 	}
-	if (maskbits > (uintmax_t)afi->mask_cnt) {
-		return "'/MASK' too big";
+	return thingeq(*subnet, unset_subnet);
+}
+
+bool subnet_is_specified(const ip_subnet *subnet)
+{
+	if (subnet == NULL) {
+		return false;
 	}
-
-	/* combine */
-	*subnet = subnet2(&subnet_address, maskbits);
-	return NULL;
-}
-
-ip_address subnet_prefix(const ip_subnet *src)
-{
-	return address_blit(strip_endpoint(&src->addr, HERE),
-			    /*routing-prefix*/&keep_bits,
-			    /*host-id*/&clear_bits,
-			    src->maskbits);
-}
-
-ip_address subnet_host(const ip_subnet *src)
-{
-	return address_blit(strip_endpoint(&src->addr, HERE),
-			    /*routing-prefix*/&clear_bits,
-			    /*host-id*/&keep_bits,
-			    src->maskbits);
-}
-
-ip_address subnet_address(const ip_subnet *src)
-{
-	return strip_endpoint(&src->addr, HERE);
-}
-
-const struct ip_info *subnet_type(const ip_subnet *src)
-{
-	return endpoint_type(&src->addr);
-}
-
-#ifndef SUBNET_TYPE
-int subnet_hport(const ip_subnet *s)
-{
-	return endpoint_hport(&s->addr);
-}
-#endif
-
-bool subnet_is_unset(const ip_subnet *s)
-{
-	return subnet_type(s) == NULL;
-}
-
-bool subnet_is_specified(const ip_subnet *s)
-{
-	return endpoint_is_specified(&s->addr);
+	return endpoint_is_specified(&subnet->addr);
 }
 
 bool subnet_contains_all_addresses(const ip_subnet *s)
@@ -165,7 +130,7 @@ bool subnet_contains_all_addresses(const ip_subnet *s)
 		return false;
 	}
 	ip_address network = subnet_prefix(s);
-	return address_eq_any(&network);
+	return address_is_any(&network);
 }
 
 bool subnet_contains_no_addresses(const ip_subnet *s)
@@ -181,7 +146,7 @@ bool subnet_contains_no_addresses(const ip_subnet *s)
 		return false; /* weird one */
 	}
 	ip_address network = subnet_prefix(s);
-	return address_eq_any(&network);
+	return address_is_any(&network);
 }
 
 bool subnet_contains_one_address(const ip_subnet *s)
@@ -200,7 +165,7 @@ bool subnet_contains_one_address(const ip_subnet *s)
 	/* ignore port */
 	ip_address network = subnet_prefix(s);
 	/* address_is_set(&network) implied as afi non-NULL */
-	return !address_eq_any(&network); /* i.e., non-zero */
+	return !address_is_any(&network); /* i.e., non-zero */
 }
 
 /*
@@ -209,18 +174,26 @@ bool subnet_contains_one_address(const ip_subnet *s)
  * For instance 1.2.3.4/24 -> 255.255.255.0.
  */
 
-ip_address subnet_mask(const ip_subnet *src)
+ip_address subnet_mask(const ip_subnet *subnet)
 {
-	return address_blit(endpoint_address(&src->addr),
-			    /*network-prefix*/ &set_bits,
-			    /*host-id*/ &clear_bits,
-			    src->maskbits);
+	const struct ip_info *afi = subnet_type(subnet);
+	if (afi == NULL) {
+		return unset_address;
+	}
+	return address_from_blit(afi, subnet->addr.bytes,
+				 /*routing-prefix*/ &set_bits,
+				 /*host-identifier*/ &clear_bits,
+				 subnet->maskbits);
 }
 
 size_t jam_subnet(struct jambuf *buf, const ip_subnet *subnet)
 {
+	if (subnet == NULL) {
+		return jam(buf, "<none>/0");
+	}
 	size_t s = 0;
-	s += jam_address(buf, &subnet->addr); /* sensitive? */
+	ip_address sa = subnet_address(subnet);
+	s += jam_address(buf, &sa); /* sensitive? */
 	s += jam(buf, "/%u", subnet->maskbits);
 	return s;
 }
@@ -237,10 +210,25 @@ void pexpect_subnet(const ip_subnet *s, const char *t, where_t where)
 	if (s != NULL && s->addr.version != 0) {
 		if (s->is_subnet == false ||
 		    s->is_selector == true) {
-			address_buf b;
+			subnet_buf b;
 			dbg("EXPECTATION FAILED: %s is not a subnet; "PRI_SUBNET" "PRI_WHERE,
 			    t, pri_subnet(s, &b),
 			    pri_where(where));
 		}
 	}
+}
+
+bool subnet_eq(const ip_subnet *l, const ip_subnet *r)
+{
+	psubnet(l);
+	psubnet(r);
+	const struct ip_info *lt = subnet_type(l);
+	const struct ip_info *rt = subnet_type(r);
+	if (lt == NULL || rt == NULL) {
+		/* NULL/unset subnets are equal */
+		return (lt == NULL && rt == NULL);
+	}
+	return (l->maskbits == r->maskbits &&
+		l->addr.version == r->addr.version &&
+		thingeq(l->addr.bytes, r->addr.bytes));
 }

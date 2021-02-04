@@ -174,7 +174,7 @@ kvmplutotest	ikev2-48-nat-cp-two-servers		good
 kvmplutotest	ikev2-49-hub-spoke			good
 kvmplutotest	ikev2-50-propnum			good
 kvmplutotest	ikev2-53-clean-pending			good
-kvmplutotest	ikev2-59-multiple-acquires-alias	good
+kvmplutotest	ikev2-59-multiple-acquires-alias	wip
 kvmplutotest	ikev2-59-alias-ondemand			wip
 kvmplutotest	ikev2-59-alias-retransmit		wip
 kvmplutotest	ikev2-59-multiple-acquires 		wip
@@ -199,6 +199,7 @@ kvmplutotest	ikev2-24-cryptoload			wip
 kvmplutotest	ikev2-25-rw-nat				good
 kvmplutotest	ikev2-26-keyingtries			good
 kvmplutotest	ikev2-27-uniqueid			good
+kvmplutotest	ikev2-28-rw-server-rekey 		good
 kvmplutotest	ikev2-29-no-rekey			good
 kvmplutotest	ikev2-ddns-01				good
 kvmplutotest	ikev2-ddns-02				good
@@ -677,6 +678,7 @@ kvmplutotest	ikev2-56-restart		skiptest
 kvmplutotest	ikev2-child-restart-mismatch 	good
 kvmplutotest	ikev2-cp-01-resolvconf	good
 kvmplutotest	ikev2-child-rekey		good
+kvmplutotest	ikev2-child-rekey-00		good
 kvmplutotest	ikev2-child-rekey-01		good
 kvmplutotest	ikev2-child-rekey-02		good
 kvmplutotest	ikev2-child-rekey-03		wip
@@ -791,6 +793,7 @@ kvmplutotest	xauth-pluto-25-lsw299	good
 kvmplutotest	xauth-pluto-26		good
 kvmplutotest	xauth-pluto-27		good
 kvmplutotest	xauth-pluto-28-twobehindnat	good
+kvmplutotest	ikev1-xauth-30-retransmit-xchg-mode-cfg-request		good
 
 #
 # Aggressive Mode Pluto Tests
@@ -893,8 +896,11 @@ kvmplutotest	interop-ikev2-strongswan-31-asymmetric-responder	good
 kvmplutotest	interop-ikev2-strongswan-32-ip-lease			good
 kvmplutotest	interop-ikev2-xfrmi-strongswan-01			good
 
-# Selinux / secure labeling tests (require netkey and selinux)
-kvmplutotest    labeled-ipsec-01		wip
+# Selinux / secure labeling tests
+kvmplutotest	ikev1-labeled-ipsec-01					wip
+kvmplutotest	ikev1-labeled-ipsec-02-mismatch				good
+kvmplutotest	ikev2-labeled-ipsec-01					wip
+kvmplutotest	ikev2-labeled-ipsec-02-mismatch				good
 
 # compress tests
 kvmplutotest    compress-pluto-01		good
@@ -1065,6 +1071,13 @@ kvmplutotest	ikev1-isakmp-reserved-flags-01		good
 kvmplutotest	ikev1-isakmp-reserved-flags-02		good
 
 #################################################################
+# KDF NSS tests
+#################################################################
+# this one might be triggered in 3.32 - 4.x but seems to depend on environment?
+kvmplutotest	ikev1-algo-sha2-variant-bug		good
+kvmplutotest	interop-ikev1-strongswan-06-kdf		good
+
+#################################################################
 # X.509 NSS tests
 #################################################################
 kvmplutotest	nss-cert-01			good
@@ -1198,3 +1211,12 @@ kvmplutotest	interop-ikev2-openbsd-02		skiptest
 # Intermediary Exchange
 kvmplutotest	ikev2-intermediate-01-rsa-sha1		good
 kvmplutotest	ikev2-intermediate-02-psk		good
+
+# VPN System Roles - skip automated testing for now
+kvmplutotest	ikev2-systemrole-01			skiptest
+
+kvmplutotest	ikev1-policy-01-drop			good
+kvmplutotest	ikev1-policy-02-reject			good
+
+kvmplutotest	ikev2-revive-through-nat		good
+kvmplutotest	ikev2-revive-through-nat-02-cleanfail	good

@@ -33,6 +33,7 @@ extern void ip_selector_check(struct logger *logger);
 extern void ip_sockaddr_check(void);
 extern void ip_port_check(void);
 extern void ip_port_range_check(void);
+extern void ip_cidr_check(void);
 
 /*
  * See: https://gcc.gnu.org/onlinedocs/cpp/Variadic-Macros.html
@@ -103,23 +104,22 @@ extern bool use_dns;
 #define CHECK_ADDRESS(PRINT, ADDRESS)					\
 	{								\
 		CHECK_TYPE(PRINT, address_type(ADDRESS));		\
-		/* aka address_type(ADDRESS) == NULL; */		\
-		bool set = address_is_set(ADDRESS);			\
-		if (set != t->set) {					\
-			FAIL(PRINT, " address_is_set() returned %s; expected %s", \
-			     bool_str(set), bool_str(t->set));		\
+		bool unset = address_is_unset(ADDRESS);			\
+		if (unset != t->unset) {					\
+			FAIL(PRINT, " address_is_unset() returned %s; expected %s", \
+			     bool_str(unset), bool_str(t->unset));		\
 		}							\
 		bool specified = address_is_specified(ADDRESS);		\
 		if (specified != t->specified) {			\
 			FAIL(PRINT, " address_is_specified() returned %s; expected %s", \
 			     bool_str(specified), bool_str(t->specified)); \
 		}							\
-		bool any = address_eq_any(ADDRESS);			\
+		bool any = address_is_any(ADDRESS);			\
 		if (any != t->any) {					\
-			FAIL(PRINT, " address_eq_any() returned %s; expected %s", \
+			FAIL(PRINT, " address_is_any() returned %s; expected %s", \
 			     bool_str(any), bool_str(t->any));		\
 		}							\
-		bool loopback = address_eq_loopback(ADDRESS);		\
+		bool loopback = address_is_loopback(ADDRESS);		\
 		if (loopback != t->loopback) {				\
 			FAIL(PRINT, " address_eq_loopback() returned %s; expected %s", \
 			     bool_str(loopback), bool_str(t->loopback)); \

@@ -55,7 +55,6 @@
 #include "log.h"
 #include "keys.h"
 #include "whack.h"
-#include "spdb.h"
 #include "ike_alg.h"
 #include "kernel_alg.h"
 #include "plutoalg.h"
@@ -66,7 +65,6 @@
 #include "hash_table.h"
 #include "iface.h"
 
-#include "virtual.h"	/* needs connections.h */
 
 #include "hostpair.h"
 
@@ -80,20 +78,16 @@ static void jam_host_pair(struct jambuf *buf, const void *data)
 {
 	const struct host_pair *hp = data;
 	passert(hp->magic == host_pair_magic);
-	jam_endpoint(buf, &hp->local);
+	jam_address(buf, &hp->local);
 	jam(buf, "->");
-	jam_endpoint(buf, &hp->remote);
+	jam_address(buf, &hp->remote);
 }
 
-static hash_t hp_hasher(const ip_endpoint *local, const ip_endpoint *remote)
+static hash_t hp_hasher(const ip_address *local, const ip_address *remote)
 {
-	/* strip port */
-	ip_address laddr = endpoint_address(local);
-	/* NULL -> any_address aka zero; must hash it */
-	ip_address raddr = (remote != NULL ? endpoint_address(remote) : endpoint_type(local)->any_address);
 	hash_t hash = zero_hash;
-	hash = hash_table_hasher(address_as_shunk(&laddr), hash);
-	hash = hash_table_hasher(address_as_shunk(&raddr), hash);
+	hash = hash_table_hasher(address_as_shunk(local), hash);
+	hash = hash_table_hasher(address_as_shunk(remote), hash);
 	return hash;
 }
 
@@ -156,10 +150,9 @@ void init_host_pair(void)
 static struct connection *unoriented_connections = NULL;
 
 void host_pair_enqueue_pending(const struct connection *c,
-			       struct pending *p,
-			       struct pending **pnext)
+			       struct pending *p)
 {
-	*pnext = c->host_pair->pending;
+	p->next = c->host_pair->pending;
 	c->host_pair->pending = p;
 }
 
@@ -179,13 +172,17 @@ struct pending **host_pair_first_pending(const struct connection *c)
  * found faster next time.
  */
 
-struct host_pair *find_host_pair(const ip_endpoint *local,
-				 const ip_endpoint *remote)
+struct host_pair *find_host_pair(const ip_address *local,
+				 const ip_address *remote)
 {
-	/* NULL -> any_address aka zero; must hash it */
-	if (remote == NULL) {
-		remote = &endpoint_type(local)->any_address;
+	/*
+	 * Force unset/NULL to 'any' a.k.a. zero; so hash is
+	 * consistent and comparisons work.
+	 */
+	if (remote == NULL || address_is_unset(remote)) {
+		remote = &address_type(local)->any_address;
 	}
+
 	/*
 	 * look for a host-pair that has the right set of ports/address.
 	 *
@@ -206,24 +203,48 @@ struct host_pair *find_host_pair(const ip_endpoint *local,
 			continue;
 		}
 
-		endpoint_buf b1;
-		endpoint_buf b2;
-		dbg("find_host_pair: comparing %s to %s but ignoring ports",
-		    str_endpoint(&hp->local, &b1),
-		    str_endpoint(&hp->remote, &b2));
+		address_buf b1;
+		address_buf b2;
+		dbg("host_pair: comparing to %s->%s",
+		    str_address(&hp->local, &b1),
+		    str_address(&hp->remote, &b2));
 
 		/* XXX: same addr does not compare ports.  */
 		if (sameaddr(&hp->local, local) &&
 		    sameaddr(&hp->remote, remote)) {
+			connection_buf cb;
+			dbg("host_pair: match connection="PRI_CONNECTION,
+			    pri_connection(hp->connections, &cb));
 			return hp;
 		}
 	}
 	return NULL;
 }
 
-static void remove_host_pair(struct host_pair *hp)
+static struct host_pair *alloc_host_pair(ip_address local, ip_address remote, where_t where)
 {
-	del_hash_table_entry(&host_pairs, hp);
+	struct host_pair *hp = alloc_thing(struct host_pair, "host pair");
+	hp->magic = host_pair_magic;
+	hp->local = local;
+	/*
+	 * Force unset/NULL to 'any' a.k.a. zero; so hash is
+	 * consistent and comparisons work.
+	 */
+	hp->remote = (address_is_unset(&remote) ? address_type(&local)->any_address : remote);
+	add_hash_table_entry(&host_pairs, hp);
+	dbg_alloc("hp", hp, where);
+	return hp;
+}
+
+static void free_host_pair(struct host_pair **hp, where_t where)
+{
+	/* ??? must deal with this! */
+	passert((*hp)->pending == NULL);
+	pexpect((*hp)->connections == NULL);
+	del_hash_table_entry(&host_pairs, *hp);
+	dbg_free("hp", *hp, where);
+	pfree(*hp);
+	*hp = NULL;
 }
 
 /* find head of list of connections with this pair of hosts */
@@ -248,36 +269,46 @@ struct connection *find_host_pair_connections(const ip_address *myaddr,
 	return hp == NULL ? NULL : hp->connections;
 }
 
+struct connection *next_host_pair_connection(const ip_address *local,
+					     const ip_address *remote,
+					     struct connection **next,
+					     where_t where)
+{
+	/* for moment just wrap above; should merge */
+	struct connection *c;
+	if (*next == NULL) {
+		address_buf lb, rb;
+		dbg("FOR_EACH_HOST_PAIR_CONNECTION(%s->%s) in "PRI_WHERE,
+		    str_address(local, &lb), str_address(remote, &rb),
+		    pri_where(where));
+		struct host_pair *hp = find_host_pair(local, remote);
+		c = (hp != NULL) ? hp->connections : NULL;
+	} else {
+		c = *next;
+	}
+	*next = (c != NULL) ? c->hp_next : NULL;
+	return c;
+}
+
 void connect_to_host_pair(struct connection *c)
 {
 	if (oriented(*c)) {
 		struct host_pair *hp = find_host_pair(&c->spd.this.host_addr,
+						      /* remote could be unset OR any */
 						      &c->spd.that.host_addr);
 
 		address_buf b1, b2;
-		dbg("connect_to_host_pair: %s:%d %s:%d -> hp@%p: %s",
+		dbg("connect_to_host_pair: %s->%s -> hp@%p: %s",
 		    str_address(&c->spd.this.host_addr, &b1),
-		    c->spd.this.host_port,
 		    str_address(&c->spd.that.host_addr, &b2),
-		    c->spd.that.host_port,
 		    hp, (hp != NULL && hp->connections != NULL) ? hp->connections->name : "none");
 
 		if (hp == NULL) {
 			/* no suitable host_pair -- build one */
-			hp = alloc_thing(struct host_pair, "host_pair");
-			dbg("new hp@%p", hp);
-			hp->magic = host_pair_magic;
-			hp->local = endpoint3(c->interface->protocol,
-					      &c->spd.this.host_addr,
-					      ip_hport(nat_traversal_enabled ? IKE_UDP_PORT
-						       : c->spd.this.host_port));
-			hp->remote = endpoint3(c->interface->protocol,
-					       &c->spd.that.host_addr,
-					       ip_hport(nat_traversal_enabled ? IKE_UDP_PORT
-							: c->spd.that.host_port));
-			hp->connections = NULL;
-			hp->pending = NULL;
-			add_hash_table_entry(&host_pairs, hp);
+			ip_address local = c->spd.this.host_addr;
+			/* remote could be unset OR any */
+			ip_address remote = c->spd.that.host_addr;
+			hp = alloc_host_pair(local, remote, HERE);
 		}
 		c->host_pair = hp;
 		c->hp_next = hp->connections;
@@ -286,51 +317,76 @@ void connect_to_host_pair(struct connection *c)
 		/* since this connection isn't oriented, we place it
 		 * in the unoriented_connections list instead.
 		 */
+		pexpect(c->host_pair == NULL);
+		pexpect(c->interface == NULL);
 		c->host_pair = NULL;
 		c->hp_next = unoriented_connections;
 		unoriented_connections = c;
 	}
 }
 
-void release_dead_interfaces(struct fd *whackfd)
+void release_dead_interfaces(struct logger *logger)
 {
-	for (unsigned i = 0; i < host_pairs.nr_slots; i++) {
-		struct list_head *bucket = &host_pairs.slots[i];
-		struct host_pair *hp = NULL;
-		FOR_EACH_LIST_ENTRY_NEW2OLD(bucket, hp) {
-			struct connection **pp, *p;
+	/*
+	 * Delete any connections with a dead interface.  Deleting the
+	 * connection could (?) trigger deleting other connections,
+	 * but presumably they are further down in the list?
+	 */
+	dbg("FOR_EACH_CONNECTION_... in %s", __func__);
+	for (struct connection **cp = &connections, *c = connections;
+	     c != NULL; c = *cp) {
 
-			for (pp = &hp->connections; (p = *pp) != NULL; ) {
-				if (p->interface->ip_dev->ifd_change == IFD_DELETE) {
-					/* this connection's interface is going away */
-					enum connection_kind k = p->kind;
-
-					release_connection(p, true, whackfd);
-
-					if (k <= CK_PERMANENT) {
-						/* The connection should have survived release:
-						 * move it to the unoriented_connections list.
-						 */
-						passert(p == *pp);
-
-						terminate_connection(p->name, false, whackfd);
-						p->interface = NULL; /* withdraw orientation */
-
-						*pp = p->hp_next; /* advance *pp */
-						p->host_pair = NULL;
-						p->hp_next = unoriented_connections;
-						unoriented_connections = p;
-					} else {
-						/* The connection should have vanished,
-						 * but the previous connection remains.
-						 */
-						passert(p != *pp);
-					}
-				} else {
-					pp = &p->hp_next; /* advance pp */
-				}
-			}
+		if (!oriented(*c)) {
+			connection_buf cb;
+			dbg("connection interface un-oriented: "PRI_CONNECTION,
+			    pri_connection(c, &cb));
+			cp = &c->ac_next;
+			continue;
 		}
+
+		passert(c->interface != NULL); /* aka oriented() */
+		if (c->interface->ip_dev->ifd_change != IFD_DELETE) {
+			connection_buf cb;
+			dbg("connection interface safe: "PRI_CONNECTION,
+			    pri_connection(c, &cb));
+			cp = &c->ac_next;
+			continue;
+		}
+
+		connection_buf cb;
+		dbg("connection interface deleted: "PRI_CONNECTION,
+		    pri_connection(c, &cb));
+
+		/* this connection's interface is going away */
+		enum connection_kind kind = c->kind;
+		passert(c == *cp);
+		release_connection(c, true/*relations*/, logger->global_whackfd);
+		if (kind == CK_INSTANCE) {
+			/* C invalid; was deleted */
+			pexpect(c != *cp);
+			continue;
+		}
+
+		/*
+		 * The connection should have survived release: move
+		 * it to the unoriented_connections list.
+		 */
+		passert(c == *cp);
+		terminate_connection(c->name,
+				     false/*quiet?*/,
+				     logger->global_whackfd);
+		/*
+		 * disorient connection and then put on the unoriented
+		 * list.
+		 */
+		pexpect(c->host_pair != NULL);
+		delete_oriented_hp(c);
+		c->interface = NULL;
+		c->hp_next = unoriented_connections;
+		unoriented_connections = c;
+		pexpect(c->host_pair == NULL);
+		/* advance */
+		cp = &c->ac_next;
 	}
 }
 
@@ -338,26 +394,31 @@ void delete_oriented_hp(struct connection *c)
 {
 	struct host_pair *hp = c->host_pair;
 
+	pexpect(c->host_pair != NULL);
+	pexpect(c->interface != NULL);
+
 	LIST_RM(hp_next, c, hp->connections, true/*expected*/);
-	c->host_pair = NULL; /* redundant, but safe */
+
+	pexpect(c->host_pair != NULL);
+	c->host_pair = NULL;
 
 	/*
-	 * if there are no more connections with this host_pair
-	 * and we haven't even made an initial contact, let's delete
-	 * this guy in case we were created by an attempted DOS attack.
+	 * If there are no more connections with this host_pair and we
+	 * haven't even made an initial contact, let's delete this guy
+	 * in case we were created by an attempted DOS attack.
 	 */
 	if (hp->connections == NULL) {
-		/* ??? must deal with this! */
-		passert(hp->pending == NULL);
-		remove_host_pair(hp);
-		dbg("free hp@%p", hp);
-		pfree(hp);
+		free_host_pair(&hp, HERE);
 	}
 }
 
 void host_pair_remove_connection(struct connection *c, bool connection_valid)
 {
 	if (c->host_pair == NULL) {
+		/*
+		 * When CONNECTION_VALID expect to find/remove C from
+		 * the unoriented list.
+		 */
 		LIST_RM(hp_next, c, unoriented_connections,
 			connection_valid);
 	} else {
@@ -368,7 +429,7 @@ void host_pair_remove_connection(struct connection *c, bool connection_valid)
 /* update the host pairs with the latest DNS ip address */
 void update_host_pairs(struct connection *c)
 {
-	struct host_pair *const hp = c->host_pair;
+	struct host_pair *hp = c->host_pair;
 	const char *dnshostname = c->dnshostname;
 
 	/* ??? perhaps we should return early if dnshostname == NULL */
@@ -442,30 +503,33 @@ void update_host_pairs(struct connection *c)
 	}
 
 	if (hp->connections == NULL) {
-		passert(hp->pending == NULL); /* ??? must deal with this! */
-		del_hash_table_entry(&host_pairs, hp);
-		dbg("free hp@%p", hp);
-		pfree(hp);
+		free_host_pair(&hp, HERE);
 	}
 }
 
 /* Adjust orientations of connections to reflect newly added interfaces. */
 void check_orientations(void)
 {
-	/* Try to orient all the unoriented connections. */
-	{
-		dbg("FOR_EACH_UNORIENTED_CONNECTION_... in %s", __func__);
-		struct connection *c = unoriented_connections;
-
-		unoriented_connections = NULL;
-
-		while (c != NULL) {
-			struct connection *nxt = c->hp_next;
-
-			(void)orient(c);
-			connect_to_host_pair(c);
-			c = nxt;
-		}
+	/*
+	 * Try to orient unoriented connections by re-building the
+	 * unoriented connections list.
+	 *
+	 * The list is emptied, then as each connection fails to
+	 * orient it goes back on the list.
+	 */
+	dbg("FOR_EACH_UNORIENTED_CONNECTION_... in %s", __func__);
+	struct connection *c = unoriented_connections;
+	unoriented_connections = NULL;
+	while (c != NULL) {
+		/* step off */
+		struct connection *nxt = c->hp_next;
+		orient(c);
+		/*
+		 * Either put C back on unoriented, or add to a host
+		 * pair.
+		 */
+		connect_to_host_pair(c);
+		c = nxt;
 	}
 
 	/*
@@ -473,50 +537,48 @@ void check_orientations(void)
 	 * In other words, the far side must not match one of our new
 	 * interfaces.
 	 */
-	{
-		struct iface_port *i;
-
-		for (i = interfaces; i != NULL; i = i->next) {
-			if (i->ip_dev->ifd_change != IFD_ADD) {
-				continue;
-			}
-			for (unsigned u = 0; u < host_pairs.nr_slots; u++) {
-				struct list_head *bucket = &host_pairs.slots[u];
-				struct host_pair *hp = NULL;
-				FOR_EACH_LIST_ENTRY_NEW2OLD(bucket, hp) {
+	for (struct iface_endpoint *i = interfaces; i != NULL; i = i->next) {
+		if (i->ip_dev->ifd_change != IFD_ADD) {
+			continue;
+		}
+		for (unsigned u = 0; u < host_pairs.nr_slots; u++) {
+			struct list_head *bucket = &host_pairs.slots[u];
+			struct host_pair *hp = NULL;
+			FOR_EACH_LIST_ENTRY_NEW2OLD(bucket, hp) {
+				/*
+				 * XXX: what's with the maybe compare
+				 * the port logic?
+				 */
+				if (sameaddr(&hp->remote,
+					     &i->local_endpoint)) {
 					/*
-					 * XXX: what's with the maybe
-					 * compare the port logic?
+					 * bad news: the whole chain
+					 * of connections hanging off
+					 * this host pair has both
+					 * sides matching an
+					 * interface.  We'll get rid
+					 * of them, using orient and
+					 * connect_to_host_pair.
 					 */
-					if (sameaddr(&hp->remote,
-						     &i->local_endpoint)) {
-						/*
-						 * bad news: the whole chain of
-						 * connections hanging off this
-						 * host pair has both sides
-						 * matching an interface.
-						 * We'll get rid of them, using
-						 * orient and
-						 * connect_to_host_pair.
-						 * But we'll be lazy and not
-						 * ditch the host_pair itself
-						 * (the cost of leaving it is
-						 * slight and cannot be
-						 * induced by a foe).
-						 */
-						struct connection *c =
-							hp->connections;
-
-						hp->connections = NULL;
-						while (c != NULL) {
-							struct connection *nxt =
-								c->hp_next;
-
-							c->interface = NULL;
-							(void)orient(c);
-							connect_to_host_pair(c);
-							c = nxt;
-						}
+					struct connection *c =
+						hp->connections;
+					hp->connections = NULL;
+					while (c != NULL) {
+						struct connection *nxt =
+							c->hp_next;
+						c->interface = NULL;
+						c->host_pair = NULL;
+						c->hp_next = NULL;
+						orient(c);
+						connect_to_host_pair(c);
+						c = nxt;
+					}
+					/*
+					 * XXX: is this ever not the
+					 * case?
+					 */
+					if (hp->connections == NULL) {
+						free_host_pair(&hp, HERE);
 					}
 				}
 			}
@@ -698,10 +760,11 @@ static struct connection *ikev2_find_host_connection(struct msg_digest *md,
 		}
 		if (c == NULL) {
 			endpoint_buf b;
-			dbg_md(md, "%s message received on %s but no connection has been authorized with policy %s",
-			       enum_name(&ikev2_exchange_names, md->hdr.isa_xchg),
-			       str_endpoint(local, &b),
-			       bitnamesof(sa_policy_bit_names, policy));
+			dbgl(md->md_logger,
+			     "%s message received on %s but no connection has been authorized with policy %s",
+			     enum_name(&ikev2_exchange_names, md->hdr.isa_xchg),
+			     str_endpoint(local, &b),
+			     bitnamesof(sa_policy_bit_names, policy));
 			*send_reject_response = true;
 			return NULL;
 		}
@@ -709,11 +772,12 @@ static struct connection *ikev2_find_host_connection(struct msg_digest *md,
 		if (c->kind != CK_TEMPLATE) {
 			endpoint_buf b;
 			connection_buf cib;
-			dbg_md(md, "%s message received on %s for "PRI_CONNECTION" with kind=%s dropped",
-			       enum_name(&ikev2_exchange_names, md->hdr.isa_xchg),
-			       str_endpoint(local, &b),
-			       pri_connection(c, &cib),
-			       enum_name(&connection_kind_names, c->kind));
+			dbgl(md->md_logger,
+			     "%s message received on %s for "PRI_CONNECTION" with kind=%s dropped",
+			     enum_name(&ikev2_exchange_names, md->hdr.isa_xchg),
+			     str_endpoint(local, &b),
+			     pri_connection(c, &cib),
+			     enum_name(&connection_kind_names, c->kind));
 			/*
 			 * This is used when in IKE_INIT request is
 			 * received but hits an OE clear
@@ -736,12 +800,12 @@ static struct connection *ikev2_find_host_connection(struct msg_digest *md,
 		/* only allow opportunistic for IKEv2 connections */
 		if (LIN(POLICY_OPPORTUNISTIC, c->policy) &&
 		    c->ike_version == IKEv2) {
-			dbg_md(md, "oppo_instantiate");
+			dbgl(md->md_logger, "oppo_instantiate");
 			ip_address remote_addr = endpoint_address(remote);
 			c = oppo_instantiate(c, &remote_addr, &c->spd.that.id, &c->spd.this.host_addr, remote);
 		} else {
 			/* regular roadwarrior */
-			dbg_md(md, "rw_instantiate");
+			dbgl(md->md_logger, "rw_instantiate");
 			ip_address remote_addr = endpoint_address(remote);
 			c = rw_instantiate(c, &remote_addr, NULL, NULL);
 		}
@@ -754,12 +818,14 @@ static struct connection *ikev2_find_host_connection(struct msg_digest *md,
 		passert(c->spd.this.virt == NULL);
 
 		if (c->kind == CK_TEMPLATE && c->spd.that.virt != NULL) {
-			dbg_md(md, "local endpoint has virt (vnet/vhost) set without wildcards - needs instantiation");
+			dbgl(md->md_logger,
+			     "local endpoint has virt (vnet/vhost) set without wildcards - needs instantiation");
 			ip_address remote_addr = endpoint_address(remote);
 			c = rw_instantiate(c, &remote_addr, NULL, NULL);
 		} else if ((c->kind == CK_TEMPLATE) &&
 				(c->policy & POLICY_IKEV2_ALLOW_NARROWING)) {
-			dbg_md(md, "local endpoint has narrowing=yes - needs instantiation");
+			dbgl(md->md_logger,
+			     "local endpoint has narrowing=yes - needs instantiation");
 			ip_address remote_addr = endpoint_address(remote);
 			c = rw_instantiate(c, &remote_addr, NULL, NULL);
 		}
@@ -800,19 +866,20 @@ struct connection *find_v2_host_pair_connection(struct msg_digest *md, lset_t *p
 	if (c == NULL) {
 		/* we might want to change this to a debug log message only */
 		endpoint_buf b;
-		log_md(RC_LOG_SERIOUS, md,
-		       "%s message received on %s but no suitable connection found with IKEv2 policy",
-		       enum_name(&ikev2_exchange_names, md->hdr.isa_xchg),
-		       str_endpoint(&md->iface->local_endpoint, &b));
+		llog(RC_LOG_SERIOUS, md->md_logger,
+		     "%s message received on %s but no suitable connection found with IKEv2 policy",
+		     enum_name(&ikev2_exchange_names, md->hdr.isa_xchg),
+		     str_endpoint(&md->iface->local_endpoint, &b));
 		return NULL;
 	}
 
 	passert(c != NULL);	/* (e != STF_OK) == (c == NULL) */
 
 	connection_buf ci;
-	dbg_md(md, "found connection: "PRI_CONNECTION" with policy %s",
-	       pri_connection(c, &ci),
-	       bitnamesof(sa_policy_bit_names, *policy));
+	dbgl(md->md_logger,
+	     "found connection: "PRI_CONNECTION" with policy %s",
+	     pri_connection(c, &ci),
+	     bitnamesof(sa_policy_bit_names, *policy));
 
 	/*
 	 * Did we overlook a type=passthrough foodgroup?
@@ -825,12 +892,14 @@ struct connection *find_v2_host_pair_connection(struct msg_digest *md, lset_t *p
 			    tmp->kind == CK_INSTANCE &&
 			    addrinsubnet(&md->sender, &tmp->spd.that.client))
 			{
-				dbg_md(md, "passthrough conn %s also matches - check which has longer prefix match", tmp->name);
+				dbgl(md->md_logger,
+				     "passthrough conn %s also matches - check which has longer prefix match", tmp->name);
 
 				if (c->spd.that.client.maskbits  < tmp->spd.that.client.maskbits) {
-					dbg_md(md, "passthrough conn was a better match (%d bits versus conn %d bits) - suppressing NO_PROPSAL_CHOSEN reply",
-					       tmp->spd.that.client.maskbits,
-					       c->spd.that.client.maskbits);
+					dbgl(md->md_logger,
+					     "passthrough conn was a better match (%d bits versus conn %d bits) - suppressing NO_PROPSAL_CHOSEN reply",
+					     tmp->spd.that.client.maskbits,
+					     c->spd.that.client.maskbits);
 					return NULL;
 				}
 			}

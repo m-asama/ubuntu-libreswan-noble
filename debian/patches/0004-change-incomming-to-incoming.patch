@@ -1,0 +1,199 @@
+From: Daniel Kahn Gillmor <dkg@fifthhorseman.net>
+Date: Wed, 3 Feb 2021 20:01:39 -0500
+Subject: change "incomming" to "incoming"
+
+---
+ programs/pluto/ikev2.c         |  4 ++--
+ programs/pluto/ikev2_message.c | 20 ++++++++++----------
+ programs/pluto/ikev2_send.c    |  6 +++---
+ programs/pluto/ikev2_send.h    |  8 ++++----
+ programs/pluto/state.h         |  2 +-
+ 5 files changed, 20 insertions(+), 20 deletions(-)
+
+diff --git a/programs/pluto/ikev2.c b/programs/pluto/ikev2.c
+index 4940568..6c2bb0d 100644
+--- a/programs/pluto/ikev2.c
++++ b/programs/pluto/ikev2.c
+@@ -1214,7 +1214,7 @@ static bool is_duplicate_request(struct ike_sa *ike,
+ 		return true;
+ 	}
+ 
+-	struct v2_incomming_fragments *frags = ike->sa.st_v2_incomming[MESSAGE_REQUEST];
++	struct v2_incoming_fragments *frags = ike->sa.st_v2_incomming[MESSAGE_REQUEST];
+ 	if (frags != NULL) {
+ 		pexpect(frags->count < frags->total);
+ 		dbg_v2_msgid(ike, &ike->sa,
+@@ -2186,7 +2186,7 @@ void ikev2_process_state_packet(struct ike_sa *ike, struct state *st,
+ 			 * with all fragments present (so "the"
+ 			 * function should not be called).
+ 			 */
+-			struct v2_incomming_fragments *frags =
++			struct v2_incoming_fragments *frags =
+ 				ike->sa.st_v2_incomming[v2_msg_role(md)];
+ 			bool have_all_fragments =
+ 				(frags != NULL && frags->count == frags->total);
+diff --git a/programs/pluto/ikev2_message.c b/programs/pluto/ikev2_message.c
+index 196e4dc..0ec8399 100644
+--- a/programs/pluto/ikev2_message.c
++++ b/programs/pluto/ikev2_message.c
+@@ -840,7 +840,7 @@ static bool ikev2_verify_and_decrypt_sk_payload(struct ike_sa *ike,
+ 
+ static bool ikev2_check_fragment(struct msg_digest *md, struct ike_sa *ike)
+ {
+-	struct v2_incomming_fragments **frags = &ike->sa.st_v2_incomming[v2_msg_role(md)];
++	struct v2_incoming_fragments **frags = &ike->sa.st_v2_incomming[v2_msg_role(md)];
+ 	struct ikev2_skf *skf = &md->chain[ISAKMP_NEXT_v2SKF]->payload.v2skf;
+ 
+ 	/* ??? CLANG 3.5 thinks st might be NULL */
+@@ -892,7 +892,7 @@ static bool ikev2_check_fragment(struct msg_digest *md, struct ike_sa *ike)
+ 		 */
+ 		if (skf->isaskf_total > (*frags)->total) {
+ 			dbg("discarding saved fragments because this fragment has larger total");
+-			free_v2_incomming_fragments(frags);
++			free_v2_incoming_fragments(frags);
+ 			return true;
+ 		} else {
+ 			dbg("ignoring odd IKE encrypted fragment (total shrank)");
+@@ -909,7 +909,7 @@ static bool ikev2_check_fragment(struct msg_digest *md, struct ike_sa *ike)
+ 
+ bool ikev2_collect_fragment(struct msg_digest *md, struct ike_sa *ike)
+ {
+-	struct v2_incomming_fragments **frags = &ike->sa.st_v2_incomming[v2_msg_role(md)];
++	struct v2_incoming_fragments **frags = &ike->sa.st_v2_incomming[v2_msg_role(md)];
+ 	struct ikev2_skf *skf = &md->chain[ISAKMP_NEXT_v2SKF]->payload.v2skf;
+ 	pb_stream *e_pbs = &md->chain[ISAKMP_NEXT_v2SKF]->pbs;
+ 
+@@ -927,12 +927,12 @@ bool ikev2_collect_fragment(struct msg_digest *md, struct ike_sa *ike)
+ 	 * so-far being discarded; always check/fix frags.
+ 	 */
+ 	if ((*frags) == NULL) {
+-		*frags = alloc_thing(struct v2_incomming_fragments, "incoming v2_ike_rfrags");
++		*frags = alloc_thing(struct v2_incoming_fragments, "incoming v2_ike_rfrags");
+ 		(*frags)->total = skf->isaskf_total;
+ 	}
+ 
+ 	passert(skf->isaskf_number < elemsof((*frags)->frags));
+-	struct v2_incomming_fragment *frag = &(*frags)->frags[skf->isaskf_number];
++	struct v2_incoming_fragment *frag = &(*frags)->frags[skf->isaskf_number];
+ 	passert(frag->text.ptr == NULL);
+ 	frag->iv_offset = e_pbs->cur - md->packet_pbs.start;
+ 	frag->text = clone_bytes_as_chunk(md->packet_pbs.start,
+@@ -964,12 +964,12 @@ static bool ikev2_reassemble_fragments(struct ike_sa *ike,
+ 		return false;
+ 	}
+ 
+-	struct v2_incomming_fragments **frags = &ike->sa.st_v2_incomming[v2_msg_role(md)];
++	struct v2_incoming_fragments **frags = &ike->sa.st_v2_incomming[v2_msg_role(md)];
+ 	passert(*frags != NULL);
+ 
+ 	unsigned int size = 0;
+ 	for (unsigned i = 1; i <= (*frags)->total; i++) {
+-		struct v2_incomming_fragment *frag = &(*frags)->frags[i];
++		struct v2_incoming_fragment *frag = &(*frags)->frags[i];
+ 		/*
+ 		 * Point PLAIN at the encrypted fragment and then
+ 		 * decrypt in-place.  After the decryption, PLAIN will
+@@ -979,7 +979,7 @@ static bool ikev2_reassemble_fragments(struct ike_sa *ike,
+ 							 &frag->plain, frag->iv_offset)) {
+ 			log_state(RC_LOG_SERIOUS, &ike->sa,
+ 				  "fragment %u of %u invalid", i, (*frags)->total);
+-			free_v2_incomming_fragments(frags);
++			free_v2_incoming_fragments(frags);
+ 			return false;
+ 		}
+ 		size += frag->plain.len;
+@@ -993,7 +993,7 @@ static bool ikev2_reassemble_fragments(struct ike_sa *ike,
+ 	md->raw_packet = alloc_chunk(size, "IKEv2 fragments buffer");
+ 	unsigned int offset = 0;
+ 	for (unsigned i = 1; i <= (*frags)->total; i++) {
+-		struct v2_incomming_fragment *frag = &(*frags)->frags[i];
++		struct v2_incoming_fragment *frag = &(*frags)->frags[i];
+ 		passert(offset + frag->plain.len <= size);
+ 		memcpy(md->raw_packet.ptr + offset,
+ 		       frag->plain.ptr, frag->plain.len);
+@@ -1016,7 +1016,7 @@ static bool ikev2_reassemble_fragments(struct ike_sa *ike,
+ 	md->chain[ISAKMP_NEXT_v2SK] = skf;
+ 	*skf = sk; /* scribble */
+ 
+-	free_v2_incomming_fragments(frags);
++	free_v2_incoming_fragments(frags);
+ 
+ 	return true;
+ }
+diff --git a/programs/pluto/ikev2_send.c b/programs/pluto/ikev2_send.c
+index 6ce941b..932f509 100644
+--- a/programs/pluto/ikev2_send.c
++++ b/programs/pluto/ikev2_send.c
+@@ -645,11 +645,11 @@ void free_v2_outgoing_fragments(struct v2_outgoing_fragment **frags)
+ 	}
+ }
+ 
+-void free_v2_incomming_fragments(struct v2_incomming_fragments **frags)
++void free_v2_incoming_fragments(struct v2_incoming_fragments **frags)
+ {
+ 	if (*frags != NULL) {
+ 		for (unsigned i = 0; i < elemsof((*frags)->frags); i++) {
+-			struct v2_incomming_fragment *frag = &(*frags)->frags[i];
++			struct v2_incoming_fragment *frag = &(*frags)->frags[i];
+ 			free_chunk_content(&frag->text);
+ 		}
+ 		pfree(*frags);
+@@ -662,6 +662,6 @@ void free_v2_message_queues(struct state *st)
+ 	for (enum message_role message = MESSAGE_ROLE_FLOOR;
+ 	     message < MESSAGE_ROLE_ROOF; message++) {
+ 		free_v2_outgoing_fragments(&st->st_v2_outgoing[message]);
+-		free_v2_incomming_fragments(&st->st_v2_incomming[message]);
++		free_v2_incoming_fragments(&st->st_v2_incomming[message]);
+ 	}
+ }
+diff --git a/programs/pluto/ikev2_send.h b/programs/pluto/ikev2_send.h
+index aa9b10a..fbcbf88 100644
+--- a/programs/pluto/ikev2_send.h
++++ b/programs/pluto/ikev2_send.h
+@@ -25,13 +25,13 @@ struct msg_digest;
+ struct dh_desc;
+ struct ike_sa;
+ 
+-struct v2_incomming_fragment {
++struct v2_incoming_fragment {
+ 	chunk_t text;		/* cipher or plain - decrypt in place */
+ 	chunk_t plain;		/* read-only; points into cipher text */
+ 	size_t iv_offset;	/* into text */
+ };
+ 
+-struct v2_incomming_fragments {
++struct v2_incoming_fragments {
+ 	unsigned total;
+ 	unsigned count;
+ 	/*
+@@ -42,7 +42,7 @@ struct v2_incomming_fragments {
+ 	 * For simplicity, index by fragment number which is 1-based;
+ 	 * leaving element 0 empty.
+ 	 */
+-	struct v2_incomming_fragment frags[MAX_IKE_FRAGMENTS + 1];
++	struct v2_incoming_fragment frags[MAX_IKE_FRAGMENTS + 1];
+ };
+ 
+ /* hunk like */
+@@ -101,7 +101,7 @@ void record_v2_message(struct ike_sa *ike,
+ 		       enum message_role message);
+ 
+ void free_v2_message_queues(struct state *st);
+-void free_v2_incomming_fragments(struct v2_incomming_fragments **frags);
++void free_v2_incoming_fragments(struct v2_incoming_fragments **frags);
+ void free_v2_outgoing_fragments(struct v2_outgoing_fragment **frags);
+ 
+ /*
+diff --git a/programs/pluto/state.h b/programs/pluto/state.h
+index 142d462..1ef7cfb 100644
+--- a/programs/pluto/state.h
++++ b/programs/pluto/state.h
+@@ -414,7 +414,7 @@ struct state {
+ 	/* collected received fragments */
+ 	struct v2_ike_rfrags *st_v2_rfrags;
+ 	struct v2_outgoing_fragment *st_v2_outgoing[MESSAGE_ROLE_ROOF];
+-	struct v2_incomming_fragments *st_v2_incomming[MESSAGE_ROLE_ROOF];
++	struct v2_incoming_fragments *st_v2_incomming[MESSAGE_ROLE_ROOF];
+ 
+ 	bool st_viable_parent;	/* can initiate new CERAET_CHILD_SA */
+ 	struct ikev2_proposal *st_accepted_ike_proposal;

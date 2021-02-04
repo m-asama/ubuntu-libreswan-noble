@@ -164,20 +164,24 @@ struct packet_byte_stream {
 	struct fixup last_substructure;
 
 	/*
-	 * XXX: IKEv2 and output only logger.
+	 * Output packet byte Stream logger.
+	 *
+	 * Valid while the struct pbs_out is "open".
+	 *
+	 * NOT FOR INPUT.
 	 *
 	 * IKEv2 uses on-stack pbs_out which should ensure the
 	 * lifetime of the logger pointer is LE the lifetime of the
 	 * logger.
 	 *
 	 * IKEv1 uses the global reply_stream which is a sure way to
-	 * break any lifetime guarentees
+	 * break any lifetime guarantees
 	 *
 	 * The input stream logger starts out with MD but then
 	 * switches to a state so more complicated; and its lifetime
 	 * is that of MD.
 	 */
-	struct logger *out_logger;
+	struct logger *outs_logger;
 };
 
 typedef struct packet_byte_stream pb_stream;
@@ -208,7 +212,7 @@ extern const pb_stream empty_pbs;
  * Input PBS
  */
 
-#define pbs_in packet_byte_stream
+#define pbs_in packet_byte_stream /* ins */
 
 /*
  * Initializers; point PBS at a pre-allocated (or static) buffer.
@@ -227,13 +231,13 @@ extern pb_stream same_chunk_as_in_pbs(chunk_t chunk, const char *name);
  * Map/Clone the entire contents [start..pbs_room()) of an input PBS
  * as a chunk.
  */
-extern shunk_t pbs_in_as_shunk(pb_stream *pbs);
+extern shunk_t pbs_in_as_shunk(const struct pbs_in *pbs);
 
 /*
  * Map/Clone the remaining contents [cur..pbs_left()) of an input PBS
  * as a chunk.
  */
-extern shunk_t pbs_in_left_as_shunk(const pb_stream *pbs);
+extern shunk_t pbs_in_left_as_shunk(const struct pbs_in *pbs);
 
 diag_t pbs_in_struct(struct pbs_in *ins, struct_desc *sd,
 		     void *struct_ptr, size_t struct_size,
@@ -241,18 +245,11 @@ diag_t pbs_in_struct(struct pbs_in *ins, struct_desc *sd,
 diag_t pbs_in_raw(struct pbs_in *pbs, void *bytes, size_t len,
 		  const char *name) MUST_USE_RESULT;
 
-extern bool in_struct(void *struct_ptr, struct_desc *sd,
-		      pb_stream *ins, pb_stream *obj_pbs) MUST_USE_RESULT;
-extern bool in_raw(void *bytes, size_t len, pb_stream *ins,
-		   const char *name) MUST_USE_RESULT; /* XXX: use pbs_in_raw() */
-
 /*
  * Output PBS
  */
 
-#define pbs_out packet_byte_stream
-
-void log_pbs_out(lset_t rc_flags, struct pbs_out *outs, const char *message, ...) PRINTF_LIKE(3);
+#define pbs_out packet_byte_stream /* outs */
 
 /*
  * Initializers; point PBS at a pre-allocated (or static) buffer.
@@ -301,7 +298,7 @@ diag_t pbs_out_raw(struct pbs_out *outs, const void *bytes, size_t len,
 		struct pbs_out *outs_ = OUTS;				\
 		diag_t d_ = pbs_out_raw(outs_, hunk_.ptr, hunk_.len, (NAME)); \
 		if (d_ != NULL) {					\
-			log_diag(RC_LOG_SERIOUS, outs_->out_logger, &d_, "%s", ""); \
+			log_diag(RC_LOG_SERIOUS, outs_->outs_logger, &d_, "%s", ""); \
 		}							\
 		d_ == NULL;						\
 	})
@@ -1075,23 +1072,29 @@ extern struct_desc ikev2_delete_desc;
 
 /* rfc4306, section 3.13 */
 struct ikev2_ts {
-	uint8_t isat_lt;	/* Last Transform */
+	uint8_t isat_np;	/* Next Payload */
 	uint8_t isat_critical;
 	uint16_t isat_length;	/* Payload length */
 	uint8_t isat_num;	/* number of TSs */
 	uint8_t isat_res1;
 	uint16_t isat_res2;
 };
-struct ikev2_ts1 {
-	uint8_t isat1_type;
-	uint8_t isat1_ipprotoid;
-	uint16_t isat1_sellen;
-	uint16_t isat1_startport;
-	uint16_t isat1_endport;
+
+struct ikev2_ts_header {
+	uint8_t isath_type;
+	uint8_t isath_ipprotoid;
+	uint16_t isath_length;
 };
+
+struct ikev2_ts_portrange {
+	uint16_t isatpr_startport;
+	uint16_t isatpr_endport;
+};
+
 extern struct_desc ikev2_ts_i_desc;
 extern struct_desc ikev2_ts_r_desc;
-extern struct_desc ikev2_ts1_desc;
+extern struct_desc ikev2_ts_header_desc;
+extern struct_desc ikev2_ts_portrange_desc;
 
 /* rfc4306, section 3.14, encrypted payload, uses generic header */
 extern struct_desc ikev2_sk_desc;
@@ -1216,9 +1219,12 @@ extern uint8_t reply_buffer[MAX_OUTPUT_UDP_SIZE];
  * build on the primitives?
  */
 
-bool pbs_in_address(ip_address *address, const struct ip_info *af,
-		    struct pbs_in *input_pbs,
-		    const char *WHAT) MUST_USE_RESULT;
-diag_t pbs_out_address(struct pbs_out *output_pbs, const ip_address *address, const char *what);
+diag_t pbs_in_address(struct pbs_in *input_pbs,
+		      ip_address *address, const struct ip_info *af,
+		      const char *WHAT) MUST_USE_RESULT;
+diag_t pbs_out_address(struct pbs_out *output_pbs,
+		       const ip_address *address, const char *what) MUST_USE_RESULT;
+
+int pbs_peek_byte(const struct pbs_in *ins);
 
 #endif /* _PACKET_H */

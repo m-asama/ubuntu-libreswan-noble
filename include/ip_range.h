@@ -44,7 +44,7 @@ typedef struct {
 	char buf[sizeof(address_buf) + 1/*"-"*/ + sizeof(address_buf)];
 } range_buf;
 
-void jam_range(struct jambuf *buf, const ip_range *range);
+size_t jam_range(struct jambuf *buf, const ip_range *range);
 const char *str_range(const ip_range *range, range_buf *buf);
 
 /*
@@ -56,15 +56,17 @@ const char *str_range(const ip_range *range, range_buf *buf);
  * term "unspecified" underspecified.
  *
  * Consequently an AF_UNSPEC address (i.e., uninitialized or unset),
- * is identified by *_type() returning NULL.
+ * is identified by *_unset().
  */
 
 extern const ip_range unset_range;
+bool range_is_unset(const ip_range *r);
 
 const struct ip_info *range_type(const ip_range *r);
 
-bool range_is_set(const ip_range *r);
 bool range_is_specified(const ip_range *r);
+
+bool range_eq(const ip_range *l, const ip_range *r);
 
 /*
  * Calculate the number of significant bits in the size of the range.

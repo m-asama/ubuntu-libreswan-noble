@@ -43,7 +43,6 @@
 #include "ike_alg_hash.h"
 #include "log.h"
 #include "demux.h"      /* needs packet.h */
-#include "pluto_crypt.h"  /* for pluto_crypto_req & pluto_crypto_req_cont */
 #include "ikev2.h"
 #include "server.h"
 #include "vendor.h"
@@ -159,8 +158,8 @@ static err_t try_ECDSA_signature_v2(const struct crypt_mac *hash,
 	dbg("NSS: verified signature");
 
 	SECITEM_FreeItem(raw_signature, PR_TRUE);
-	unreference_key(&st->st_peer_pubkey);
-	st->st_peer_pubkey = reference_key(kr);
+	pubkey_delref(&st->st_peer_pubkey, HERE);
+	st->st_peer_pubkey = pubkey_addref(kr, HERE);
 
 	return NULL;
 }

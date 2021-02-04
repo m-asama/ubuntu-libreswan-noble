@@ -80,7 +80,6 @@ OBJS += kernel_sadb.o
 OBJS += role.o
 
 OBJS += addrtypeof.o
-OBJS += anyaddr.o
 OBJS += datatot.o
 OBJS += ultot.o
 
@@ -98,6 +97,7 @@ OBJS += shunk.o
 OBJS += hunk.o
 
 OBJS += ip_address.o
+OBJS += ip_cidr.o
 OBJS += ip_encap.o
 OBJS += ip_endpoint.o
 OBJS += ip_info.o
@@ -146,6 +146,7 @@ OBJS += lswlog_enum_lset_short.o
 
 # Crypto code:
 
+OBJS += test_buffer.o
 OBJS += ike_alg.o
 OBJS += ike_alg_test.o
 OBJS += ike_alg_dh_nss_ecp_ops.o
@@ -192,10 +193,20 @@ ifeq ($(USE_SHA2),true)
 OBJS += ike_alg_sha2.o
 endif
 
+OBJS += ike_alg_encrypt_cbc_test_vectors.o
+OBJS += ike_alg_encrypt_ctr_test_vectors.o
+OBJS += ike_alg_encrypt_gcm_test_vectors.o
+OBJS += ike_alg_prf_test_vectors.o
+
 OBJS += crypt_mac.o
 OBJS += crypt_hash.o
 OBJS += crypt_prf.o
 OBJS += crypt_symkey.o
+
+ifeq ($(USE_IKEv1),true)
+OBJS += ikev1_prf.o
+endif
+OBJS += ikev2_prf.o
 
 ifeq ($(USE_NSS_AVA_COPY),true)
 OBJS += nss_copies.o

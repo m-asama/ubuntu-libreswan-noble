@@ -22,12 +22,16 @@
  *
  */
 
+#ifndef HOST_PAIR_H
+#define HOST_PAIR_H /* XXX: file needs a rename */
+
 #include "list_entry.h"
 
 struct host_pair {
 	const char *magic;
-	ip_endpoint local;
-	ip_endpoint remote;
+	/* host-pair doesn't look at ports */
+	ip_address local;
+	ip_address remote;
 	struct connection *connections;         /* connections with this pair */
 	struct pending *pending;                /* awaiting Keying Channel */
 	struct list_entry host_pair_entry;
@@ -35,8 +39,7 @@ struct host_pair {
 
 /* export to pending.c */
 extern void host_pair_enqueue_pending(const struct connection *c,
-				      struct pending *p,
-				      struct pending **pnext);
+				      struct pending *p);
 struct pending **host_pair_first_pending(const struct connection *c);
 
 extern void connect_to_host_pair(struct connection *c);
@@ -44,8 +47,8 @@ extern void connect_to_host_pair(struct connection *c);
 extern struct connection *find_host_pair_connections(const ip_endpoint *local,
 						     const ip_endpoint *remote);
 
-extern struct host_pair *find_host_pair(const ip_endpoint *local,
-					const ip_endpoint *remote);
+extern struct host_pair *find_host_pair(const ip_address *local,
+					const ip_address *remote);
 
 void delete_oriented_hp(struct connection *c);
 void host_pair_remove_connection(struct connection *c, bool connection_valid);
@@ -54,7 +57,7 @@ extern struct connection *connections;
 
 extern void update_host_pairs(struct connection *c);
 
-extern void release_dead_interfaces(struct fd *whackfd);
+extern void release_dead_interfaces(struct logger *logger);
 extern void check_orientations(void);
 
 void init_host_pair(void);
@@ -69,3 +72,15 @@ struct connection *find_host_connection(const ip_endpoint *local,
 					const ip_endpoint *remote,
 					lset_t req_policy,
 					lset_t policy_exact_mask);
+
+struct connection *next_host_pair_connection(const ip_address *local,
+					     const ip_address *remote,
+					     struct connection **next,
+					     where_t where);
+#define FOR_EACH_HOST_PAIR_CONNECTION(LOCAL, REMOTE, CONNECTION)	\
+	for (struct connection *next_ = NULL,				\
+		     *CONNECTION = next_host_pair_connection(LOCAL, REMOTE, &next_, HERE); \
+	     CONNECTION != NULL;					\
+	     CONNECTION = next_host_pair_connection(LOCAL, REMOTE, &next_, HERE))
+
+#endif

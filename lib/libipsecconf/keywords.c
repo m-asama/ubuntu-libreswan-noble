@@ -23,7 +23,6 @@
  *
  */
 
-#include <sys/queue.h>
 #include <string.h>
 #include <assert.h>
 #include <stdlib.h>
@@ -193,7 +192,7 @@ static const struct keyword_enum_value kw_sendca_values[] = {
 static const struct keyword_enum_values kw_sendca_list = VALUES_INITIALIZER(kw_sendca_values);
 
 /*
- * Values for auto={add,start,route,ignore}
+ * Values for auto={add,start,ondemand,ignore,keep}
  */
 static const struct keyword_enum_value kw_auto_values[] = {
 	{ "ignore", STARTUP_IGNORE },
@@ -203,6 +202,7 @@ static const struct keyword_enum_value kw_auto_values[] = {
 	{ "route",  STARTUP_ONDEMAND }, /* backwards compatibility alias */
 	{ "start",  STARTUP_START },
 	{ "up",     STARTUP_START }, /* alias */
+	{ "keep",   STARTUP_KEEP }, /* add plus once up, keep up */
 };
 
 static const struct keyword_enum_values kw_auto_list = VALUES_INITIALIZER(kw_auto_values);
@@ -275,7 +275,7 @@ static const struct keyword_enum_values kw_remote_peer_type = VALUES_INITIALIZER
 
 static const struct keyword_enum_value kw_xauthby_list[] = {
 	{ "file",	XAUTHBY_FILE },
-#ifdef XAUTH_HAVE_PAM
+#ifdef AUTH_HAVE_PAM
 	{ "pam",	XAUTHBY_PAM },
 #endif
 	{ "alwaysok",	XAUTHBY_ALWAYSOK },
@@ -358,11 +358,19 @@ static const struct keyword_enum_value kw_ocsp_method_values[] = {
 };
 static const struct keyword_enum_values kw_ocsp_method_list = VALUES_INITIALIZER(kw_ocsp_method_values);
 
+static const struct keyword_enum_value kw_global_ikev1_values[] = {
+	{ "accept",      GLOBAL_IKEv1_ACCEPT },
+	{ "reject",     GLOBAL_IKEv1_REJECT },
+	{ "drop",     GLOBAL_IKEv1_DROP },
+};
+static const struct keyword_enum_values kw_global_ikev1_list = VALUES_INITIALIZER(kw_global_ikev1_values);
+
 /* MASTER KEYWORD LIST
  * Note: this table is terminated by an entry with keyname == NULL.
  */
 
 const struct keyword_def ipsec_conf_keywords[] = {
+  { "ikev1-policy",  kv_config,  kt_enum,  KBF_GLOBAL_IKEv1,  &kw_global_ikev1_list, NULL, },
   { "interfaces",  kv_config,  kt_string,  KSF_INTERFACES, NULL, NULL, },
   { "curl-iface",  kv_config,  kt_string,  KSF_CURLIFACE, NULL, NULL, },
   { "curl-timeout",  kv_config,  kt_time,  KBF_CURLTIMEOUT, NULL, NULL, },
@@ -457,6 +465,8 @@ const struct keyword_def ipsec_conf_keywords[] = {
   { "modecfgserver",  kv_conn | kv_leftright,  kt_bool,  KNCF_MODECONFIGSERVER, NULL, NULL, },
   { "modecfgclient",  kv_conn | kv_leftright,  kt_bool,  KNCF_MODECONFIGCLIENT, NULL, NULL, },
   { "username",  kv_conn | kv_leftright,  kt_string,  KSCF_USERNAME, NULL, NULL, },
+  /* xauthusername is still used in NetworkManager-libreswan :/ */
+  { "xauthusername",  kv_conn | kv_leftright,  kt_string,  KSCF_USERNAME, NULL, NULL, }, /* old alias */
   { "addresspool",  kv_conn | kv_leftright,  kt_range,  KSCF_ADDRESSPOOL, NULL, NULL, },
   { "auth",  kv_conn | kv_leftright, kt_enum,  KNCF_AUTH,  &kw_authby_lr_list, NULL, },
   { "cat",  kv_conn | kv_leftright,  kt_bool,  KNCF_CAT, NULL, NULL, },
@@ -509,13 +519,14 @@ const struct keyword_def ipsec_conf_keywords[] = {
 
   {"ikepad",  kv_conn,  kt_bool,  KNCF_IKEPAD, NULL, NULL, },
   { "nat-ikev1-method",  kv_conn | kv_processed,  kt_enum,  KNCF_IKEV1_NATT,  &kw_ikev1natt_list, NULL, },
-#ifdef HAVE_LABELED_IPSEC
-  /* only policy label is used, non-zero means wanting labeled IPsec */
-  { "policy-label",  kv_conn,  kt_string,  KSCF_POLICY_LABEL, NULL, NULL, },
-#endif
+
+  { "policy-label",  kv_conn,  kt_string,  KSCF_SA_SEC_LABEL, NULL, NULL, }, /* obsolete variant */
+  { "sec-label",  kv_conn,  kt_string,  KSCF_SA_SEC_LABEL, NULL, NULL, }, /* really stored into struct end */
 
   /* Cisco interop: remote peer type */
   { "remote-peer-type",  kv_conn,  kt_enum,  KNCF_REMOTEPEERTYPE,  &kw_remote_peer_type, NULL, },
+  /* another alias used by NetworkManager-libreswan :/ */
+  { "remote_peer_type",  kv_conn,  kt_enum,  KNCF_REMOTEPEERTYPE,  &kw_remote_peer_type, NULL, },
 
   /* Network Manager support */
 #ifdef HAVE_NM
@@ -528,6 +539,7 @@ const struct keyword_def ipsec_conf_keywords[] = {
   { "modecfgdns",  kv_conn,  kt_string,  KSCF_MODECFGDNS, NULL, NULL, },
   { "modecfgdomains",  kv_conn,  kt_string,  KSCF_MODECFGDOMAINS, NULL, NULL, },
   { "modecfgbanner",  kv_conn,  kt_string,  KSCF_MODECFGBANNER, NULL, NULL, },
+  { "ignore-peer-dns",  kv_conn,  kt_bool,  KNCF_IGNORE_PEER_DNS, NULL, NULL, },
   { "mark",  kv_conn,  kt_string,  KSCF_CONN_MARK_BOTH, NULL, NULL, },
   { "mark-in",  kv_conn,  kt_string,  KSCF_CONN_MARK_IN, NULL, NULL, },
   { "mark-out",  kv_conn,  kt_string,  KSCF_CONN_MARK_OUT, NULL, NULL, },
