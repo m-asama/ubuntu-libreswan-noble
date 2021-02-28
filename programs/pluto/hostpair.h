@@ -44,9 +44,6 @@ struct pending **host_pair_first_pending(const struct connection *c);
 
 extern void connect_to_host_pair(struct connection *c);
 
-extern struct connection *find_host_pair_connections(const ip_endpoint *local,
-						     const ip_endpoint *remote);
-
 extern struct host_pair *find_host_pair(const ip_address *local,
 					const ip_address *remote);
 
@@ -65,22 +62,25 @@ void init_host_pair(void);
 struct connection *find_v2_host_pair_connection(struct msg_digest *md,
 						lset_t *policy, bool *send_reject_response);
 
-struct connection *find_next_host_connection(struct connection *c,
+struct connection *find_next_host_connection(enum ike_version ike_version,
+					     struct connection *c,
 					     lset_t req_policy, lset_t policy_exact_mask);
 
-struct connection *find_host_connection(const ip_endpoint *local,
-					const ip_endpoint *remote,
+struct connection *find_host_connection(enum ike_version ike_version,
+					const ip_endpoint *local_endpoint/*port-ignored*/,
+					const ip_endpoint *remote_endpoint/*port-ignored*/,
 					lset_t req_policy,
 					lset_t policy_exact_mask);
 
 struct connection *next_host_pair_connection(const ip_address *local,
 					     const ip_address *remote,
 					     struct connection **next,
+					     bool first,
 					     where_t where);
 #define FOR_EACH_HOST_PAIR_CONNECTION(LOCAL, REMOTE, CONNECTION)	\
 	for (struct connection *next_ = NULL,				\
-		     *CONNECTION = next_host_pair_connection(LOCAL, REMOTE, &next_, HERE); \
+		     *CONNECTION = next_host_pair_connection(LOCAL, REMOTE, &next_, true, HERE); \
 	     CONNECTION != NULL;					\
-	     CONNECTION = next_host_pair_connection(LOCAL, REMOTE, &next_, HERE))
+	     CONNECTION = next_host_pair_connection(LOCAL, REMOTE, &next_, false, HERE))
 
 #endif

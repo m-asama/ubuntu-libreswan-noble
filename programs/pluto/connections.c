@@ -89,6 +89,7 @@
 #include "iface.h"
 #include "ip_selector.h"
 #include "nss_cert_reread.h"
+#include "security_selinux.h"
 
 struct connection *connections = NULL;
 
@@ -392,7 +393,7 @@ void update_ends_from_this_host_addr(struct end *this, struct end *that)
 	dbg("updating connection from %s.host_addr", this->leftright);
 
 	/* Default ID to IP (but only if not NO_IP -- WildCard) */
-	if (this->id.kind == ID_NONE && endpoint_is_specified(&this->host_addr)) {
+	if (this->id.kind == ID_NONE && address_is_specified(&this->host_addr)) {
 		this->id.kind = afi->id_ip_addr;
 		this->id.ip_addr = this->host_addr;
 		this->has_id_wildcards = FALSE;
@@ -425,7 +426,8 @@ void update_ends_from_this_host_addr(struct end *this, struct end *that)
 		 * For instance, the config file omitted subnet, but
 		 * specified protoport; merge that.
 		 */
-		this->client = selector_from_address(&this->host_addr, &this->raw.client.protoport);
+		this->client = selector_from_address_protoport(&this->host_addr,
+							       &this->raw.client.protoport);
 	}
 
 	if (this->sendcert == 0) {
@@ -795,7 +797,7 @@ static int extract_end(struct end *dst,
 	}
 
 	if (src->sec_label != NULL) {
-		dst->sec_label = clone_bytes_as_chunk(src->sec_label, strlen(src->sec_label), "struct end sec_label");
+		dst->sec_label = clone_bytes_as_chunk(src->sec_label, strlen(src->sec_label)+1, "struct end sec_label");
 		dbg("received sec_label '%s' from whack", src->sec_label);
 	}
 
@@ -999,12 +1001,12 @@ static int extract_end(struct end *dst,
 	dst->has_client = src->has_client;
 	if (src->has_client) {
 		pexpect(!subnet_is_unset(&src->client));
-		dst->client = selector_from_subnet(&src->client,
-						   &src->protoport);
+		dst->client = selector_from_subnet_protoport(&src->client,
+							     &src->protoport);
 	}
 
-	dst->protocol = src->protoport.protocol;
-	dst->port = src->protoport.port;
+	dst->protocol = src->protoport.ipproto;
+	dst->port = src->protoport.hport;
 	dst->has_port_wildcard = protoport_has_any_port(&src->protoport);
 	dst->key_from_DNS_on_demand = src->key_from_DNS_on_demand;
 	dst->updown = clone_str(src->updown, "updown");
@@ -1063,7 +1065,7 @@ static bool check_connection_end(const struct whack_end *this,
 
 	/*
 	 * Find a type for the host addresses.  Order search by what
-	 * was most liklely speicified.
+	 * was most liklely specified.
 	 */
 	const struct ip_info *type = (!address_is_unset(&this->host_addr) ? address_type(&this->host_addr) :
 				      !address_is_unset(&this->host_nexthop) ? address_type(&this->host_nexthop) :
@@ -1132,10 +1134,10 @@ static bool check_connection_end(const struct whack_end *this,
 		}
 	}
 
-	if (this->protoport.protocol == 0 && this->protoport.port != 0) {
+	if (this->protoport.ipproto == 0 && this->protoport.hport != 0) {
 		llog(RC_ORIENT, logger,
 			    "connection %s cannot specify non-zero port %d for prototcol 0",
-			    wm->name, this->protoport.port);
+			    wm->name, this->protoport.hport);
 		return FALSE;
 	}
 
@@ -1375,27 +1377,19 @@ static bool extract_connection(const struct whack_message *wm,
 		}
 	}
 
-	switch (wm->policy & (POLICY_IKEV1_ALLOW | POLICY_IKEV2_ALLOW)) {
-	case POLICY_IKEV1_ALLOW:
+	if (wm->ike_version == IKEv1) {
 #ifdef USE_IKEv1
-		c->ike_version = IKEv1;
 		if (pluto_ikev1_pol != GLOBAL_IKEv1_ACCEPT) {
 			llog(RC_FATAL, c->logger,
 				    "failed to add IKEv1 connection: global ikev1-policy does not allow IKEv1 connections");
 			return false;
 		}
-		break;
 #else
 		llog(RC_FATAL, c->logger, "failed to add IKEv1 connection: IKEv1 support not compiled in");
 		return false;
 #endif
-	case POLICY_IKEV2_ALLOW:
-		c->ike_version = IKEv2;
-		break;
-	case 0:
-		c->ike_version = 0; /* i.e., none */
-		break;
 	}
+	c->ike_version = wm->ike_version;
 
 	if (wm->policy & POLICY_OPPORTUNISTIC &&
 	    c->ike_version == IKEv1) {
@@ -1509,12 +1503,13 @@ static bool extract_connection(const struct whack_message *wm,
 					bad_case(wm->left.authby);
 				}
 				if (conflict != NULL) {
+					policy_buf pb;
 					llog(RC_FATAL, c->logger,
-						    "failed to add connection: leftauth=%s and rightauth=%s conflict with authby=%s, %s",
-						    enum_name(&keyword_authby_names, wm->left.authby),
-						    enum_name(&keyword_authby_names, wm->right.authby),
-						    prettypolicy(wm->policy & POLICY_ID_AUTH_MASK),
-						    conflict);
+					     "failed to add connection: leftauth=%s and rightauth=%s conflict with authby=%s, %s",
+					     enum_name(&keyword_authby_names, wm->left.authby),
+					     enum_name(&keyword_authby_names, wm->right.authby),
+					     str_policy(wm->policy & POLICY_ID_AUTH_MASK, &pb),
+					     conflict);
 					return false;
 				}
 			} else {
@@ -1575,7 +1570,6 @@ static bool extract_connection(const struct whack_message *wm,
 
 	if (NEVER_NEGOTIATE(c->policy)) {
 		/* cleanup inherited default */
-		c->policy &= ~(POLICY_IKEV1_ALLOW|POLICY_IKEV2_ALLOW);
 		c->ike_version = 0;
 		c->iketcp = IKE_TCP_NO;
 		c->remote_tcpport = 0;
@@ -1595,8 +1589,10 @@ static bool extract_connection(const struct whack_message *wm,
 		}
 	}
 
-	dbg("added new connection %s with policy %s%s",
-	    c->name, prettypolicy(c->policy),
+	policy_buf pb;
+	dbg("added new %s connection %s with policy %s%s",
+	    enum_name(&ike_version_names, c->ike_version),
+	    c->name, str_policy(c->policy, &pb),
 	    NEVER_NEGOTIATE(c->policy) ? "+NEVER_NEGOTIATE" : "");
 
 	if (NEVER_NEGOTIATE(wm->policy)) {
@@ -1605,8 +1601,9 @@ static bool extract_connection(const struct whack_message *wm,
 			if ((c->policy & POLICY_ID_AUTH_MASK) == LEMPTY) {
 				/* authby= was also not specified - fill in default */
 				c->policy |= POLICY_AUTH_NEVER;
+				policy_buf pb;
 				dbg("no AUTH policy was set for type=passthrough - defaulting to %s",
-				    prettypolicy(c->policy & POLICY_ID_AUTH_MASK));
+				    str_policy(c->policy & POLICY_ID_AUTH_MASK, &pb));
 			}
 		}
 	} else {
@@ -1615,8 +1612,9 @@ static bool extract_connection(const struct whack_message *wm,
 			 if ((c->policy & POLICY_ID_AUTH_MASK) == LEMPTY) {
 				/* authby= was also not specified - fill in default */
 				c->policy |= POLICY_DEFAULT;
+				policy_buf pb;
 				dbg("no AUTH policy was set - defaulting to %s",
-				    prettypolicy(c->policy & POLICY_ID_AUTH_MASK));
+				    str_policy(c->policy & POLICY_ID_AUTH_MASK, &pb));
 			}
 		}
 
@@ -2091,9 +2089,12 @@ void add_connection(struct fd *whackfd, const struct whack_message *wm)
 
 	/* log all about this connection */
 	const char *what = (NEVER_NEGOTIATE(c->policy) ? policy_shunt_names[(c->policy & POLICY_SHUNT_MASK) >> POLICY_SHUNT_SHIFT] :
-			    LIN(POLICY_IKEV2_ALLOW, c->policy) ? "IKEv2" : "IKEv1");
+			    c->ike_version == IKEv1 ? "IKEv1" :
+			    c->ike_version == IKEv2 ? "IKEv2" :
+			    "IKEv?");
 	/* connection is good-to-go: log against it */
 	llog(RC_LOG, c->logger, "added %s connection", what);
+	policy_buf pb;
 	dbg("ike_life: %jd; ipsec_life: %jds; rekey_margin: %jds; rekey_fuzz: %lu%%; keyingtries: %lu; replay_window: %u; policy: %s%s",
 	    deltasecs(c->sa_ike_life_seconds),
 	    deltasecs(c->sa_ipsec_life_seconds),
@@ -2101,7 +2102,7 @@ void add_connection(struct fd *whackfd, const struct whack_message *wm)
 	    c->sa_rekey_fuzz,
 	    c->sa_keying_tries,
 	    c->sa_replay_window,
-	    prettypolicy(c->policy),
+	    str_policy(c->policy, &pb),
 	    NEVER_NEGOTIATE(c->policy) ? "+NEVER_NEGOTIATE" : "");
 	char topo[CONN_BUF_LEN];
 	dbg("%s", format_connection(topo, sizeof(topo), c, &c->spd));
@@ -2423,24 +2424,8 @@ const char *str_connection_instance(const struct connection *c, connection_buf *
 }
 
 /*
- * This function is called using the convention:
- *
- *    printf("\"%s\"%s", c->name, fmt_conn_instance(c, &buf));
- *
- * The CK_INSTANCE check is so it returns "" when false.
- */
-char *fmt_conn_instance(const struct connection *c, char buf[CONN_INST_BUF])
-{
-	/* not sizeof(buf), as BUF is an address */
-	struct jambuf p = array_as_jambuf(buf, CONN_INST_BUF);
-	if (c->kind == CK_INSTANCE) {
-		jam_connection_instance(&p, c);
-	}
-	return buf;
-}
-
-/*
  * Find an existing connection for a trapped outbound packet.
+ *
  * This is attempted before we bother with gateway discovery.
  *   + this connection is routed or instance_of_routed_template
  *     (i.e. approved for on-demand)
@@ -2456,24 +2441,25 @@ char *fmt_conn_instance(const struct connection *c, char buf[CONN_INST_BUF])
  * See also build_outgoing_opportunistic_connection.
  */
 struct connection *find_connection_for_clients(struct spd_route **srp,
-					const ip_address *our_client,
-					const ip_address *peer_client,
-					int transport_proto, chunk_t sec_label)
+					       const ip_endpoint *local_client,
+					       const ip_endpoint *remote_client,
+					       chunk_t sec_label,
+					       struct logger *logger UNUSED)
 {
-	int our_port = endpoint_hport(our_client);
-	int peer_port = endpoint_hport(peer_client);
+	passert(endpoint_is_specified(local_client));
+	passert(endpoint_is_specified(remote_client));
+	passert(endpoint_protocol(local_client) == endpoint_protocol(remote_client));
+
+	int local_port = endpoint_hport(local_client);
+	int remote_port = endpoint_hport(remote_client);
 
 	struct connection *best = NULL;
 	policy_prio_t best_prio = BOTTOM_PRIO;
 	struct spd_route *best_sr = NULL;
 
-	passert(endpoint_is_specified(our_client));
-	passert(endpoint_is_specified(peer_client));
-
-	address_buf a, b;
-	dbg("find_connection: looking for policy for connection: %s:%d/%d -> %s:%d/%d",
-	    str_address(our_client, &a), transport_proto, our_port,
-	    str_address(peer_client, &b), transport_proto, peer_port);
+	endpoints_buf eb;
+	dbg("find_connection: looking for policy for connection: %s",
+	    str_endpoints(local_client, remote_client, &eb));
 
 	struct connection *c;
 
@@ -2485,33 +2471,30 @@ struct connection *find_connection_for_clients(struct spd_route **srp,
 		struct spd_route *sr;
 
 		for (sr = &c->spd; best != c && sr; sr = sr->spd_next) {
-			if ((routed(sr->routing) ||
-					c->instance_initiation_ok) &&
-				addrinsubnet(our_client, &sr->this.client) &&
-				addrinsubnet(peer_client, &sr->that.client) &&
-				(sr->this.protocol == 0 ||
-					transport_proto == sr->this.protocol) &&
-				(sr->this.port == 0 ||
-					our_port == sr->this.port) &&
-				(sr->that.port == 0 ||
-					peer_port == sr->that.port) &&
-				hunk_eq(sec_label, sr->this.sec_label))
-			{
+			if ( ((routed(sr->routing) || c->instance_initiation_ok) || sec_label.ptr != NULL) &&
+			    endpoint_in_selector(local_client, &sr->this.client) &&
+			    endpoint_in_selector(remote_client, &sr->that.client)
+#ifdef HAVE_LABELED_IPSEC
+			    && ((sec_label.ptr == NULL &&
+			      sr->this.sec_label.ptr == NULL) ||
+			     /* don't call with NULL, it confuses it */
+			     within_range((const char *)sec_label.ptr,
+					  (const char *)sr->this.sec_label.ptr, logger))
+#endif
+			     ) {
+				unsigned ipproto = endpoint_protocol(local_client)->ipproto;
 				policy_prio_t prio =
-					8 * (c->policy_prio +
-					     (c->kind == CK_INSTANCE)) +
-					2 * (sr->this.port == our_port) +
-					2 * (sr->that.port == peer_port) +
-					1 * (sr->this.protocol == transport_proto);
+					(8 * (c->policy_prio + (c->kind == CK_INSTANCE)) +
+					 2 * (sr->this.port == local_port) +
+					 2 * (sr->that.port == remote_port) +
+					 1 * (sr->this.protocol == ipproto));
 
 				if (DBGP(DBG_BASE)) {
 					connection_buf cib;
-					selector_buf c_ocb;
-					selector_buf c_pcb;
-					DBG_log("find_connection: conn "PRI_CONNECTION" has compatible peers: %s -> %s [pri: %" PRIu32 "]",
+					selectors_buf sb;
+					DBG_log("find_connection: conn "PRI_CONNECTION" has compatible peers: %s [pri: %" PRIu32 "]",
 						pri_connection(c, &cib),
-						str_selector(&c->spd.this.client, &c_ocb),
-						str_selector(&c->spd.that.client, &c_pcb),
+						str_selectors(&c->spd.this.client, &c->spd.that.client, &sb),
 						prio);
 
 					if (best == NULL) {
@@ -2571,46 +2554,50 @@ struct connection *find_connection_for_clients(struct spd_route **srp,
 }
 
 struct connection *oppo_instantiate(struct connection *c,
-				    const ip_address *peer_addr,
-				    const struct id *peer_id,
-				    const ip_address *our_client,
-				    const ip_address *peer_client)
+				    const struct id *remote_id,
+				    /* both host and client */
+				    const ip_address *local_address,
+				    const ip_address *remote_address)
 {
-	struct connection *d = instantiate(c, peer_addr, peer_id);
+	address_buf lb, rb;
+	dbg("oppo instantiating c=\"%s\" with c->routing %s between %s -> %s",
+	    c->name, enum_name(&routing_story, c->spd.routing),
+	    str_address(local_address, &lb), str_address(remote_address, &rb));
 
-	dbg("oppo instantiate d=\"%s\" from c=\"%s\" with c->routing %s, d->routing %s",
-	    d->name, c->name,
-	    enum_name(&routing_story, c->spd.routing),
-	    enum_name(&routing_story, d->spd.routing));
-	if (DBGP(DBG_BASE)) {
-		char instbuf[512];
-		DBG_log("new oppo instance: %s",
-			format_connection(instbuf, sizeof(instbuf), d, &d->spd));
-	}
+	struct connection *d = instantiate(c, remote_address, remote_id);
 
 	passert(d->spd.spd_next == NULL);
 
 	/* fill in our client side */
 	if (d->spd.this.has_client) {
 		/*
-		 * There was a client in the abstract connection so we demand
-		 * that the required client is within that subnet, * or that
-		 * it is our private ip in case we are behind a port forward
+		 * There was a client in the abstract connection so we
+		 * demand that either ...
 		 */
-		passert(addrinsubnet(our_client, &d->spd.this.client) || sameaddr(our_client, &d->spd.this.host_addr));
 
 		/* opportunistic connections do not use port selectors */
-		if (addrinsubnet(our_client, &d->spd.this.client)) {
-			d->spd.this.client = selector_from_address(our_client, &unset_protoport/*all*/);
-		} else {
+		if (address_in_selector(local_address, &d->spd.this.client)) {
+			/*
+			 * the required client is within that subnet
+			 * narrow it(?), ...
+			*/
+			d->spd.this.client = selector_from_address(local_address);
+		} else if (address_eq(local_address, &d->spd.this.host_addr)) {
+			/*
+			 * or that it is our private ip in case we are
+			 * behind a port forward.
+			 */
 			update_selector_hport(&d->spd.this.client, 0);
+		} else {
+			passert_fail(c->logger, HERE,
+				     "local address does not match the host or client");
 		}
 	} else {
 		/*
-		 * There was no client in the abstract connection
-		 * so we demand that the required client be the host.
+		 * There was no client in the abstract connection so
+		 * we demand that the required client be the host.
 		 */
-		passert(sameaddr(our_client, &d->spd.this.host_addr));
+		passert(address_eq(local_address, &d->spd.this.host_addr));
 	}
 
 	/*
@@ -2618,14 +2605,11 @@ struct connection *oppo_instantiate(struct connection *c,
 	 * If the client is the peer, excise the client from the connection.
 	 */
 	passert(d->policy & POLICY_OPPORTUNISTIC);
-	passert(addrinsubnet(peer_client, &d->spd.that.client));
-	happy(endtosubnet(peer_client, &d->spd.that.client, HERE));
+	passert(address_in_selector(remote_address, &d->spd.that.client));
+	d->spd.that.client = selector_from_address(remote_address);
 
-	/* opportunistic connections do not use port selectors */
-	update_selector_hport(&d->spd.that.client, 0);
-
-	if (sameaddr(peer_client, &d->spd.that.host_addr))
-		d->spd.that.has_client = FALSE;
+	if (address_eq(remote_address, &d->spd.that.host_addr))
+		d->spd.that.has_client = false;
 
 	/*
 	 * Adjust routing if something is eclipsing c.
@@ -2641,19 +2625,22 @@ struct connection *oppo_instantiate(struct connection *c,
 	 * even if it is created for responding.
 	 */
 	if (routed(c->spd.routing))
-		d->instance_initiation_ok = TRUE;
+		d->instance_initiation_ok = true;
 
 	if (DBGP(DBG_BASE)) {
 		char topo[CONN_BUF_LEN];
 		connection_buf inst;
-		DBG_log("oppo_instantiate() instantiated "PRI_CONNECTION": %s",
+		DBG_log("oppo_instantiate() instantiated "PRI_CONNECTION" with routing %s: %s",
 			pri_connection(d, &inst),
+			enum_name(&routing_story, d->spd.routing),
 			format_connection(topo, sizeof(topo), d, &d->spd));
 	}
 	return d;
 }
 
 /*
+ * Outgoing opportunistic connection.
+ *
  * Find and instantiate a connection for an outgoing Opportunistic connection.
  * We've already discovered its gateway.
  * We look for a connection such that:
@@ -2676,89 +2663,143 @@ struct connection *oppo_instantiate(struct connection *c,
  * find_connection_for_clients. In this case, we know the gateways
  * that we need to instantiate an opportunistic connection.
  */
-struct connection *build_outgoing_opportunistic_connection(const ip_address *our_client,
-							   const ip_address *peer_client,
-							   const int transport_proto)
+struct connection *build_outgoing_opportunistic_connection(const ip_endpoint *local_client,
+							   const ip_endpoint *remote_client)
 {
+	/*
+	 * Did the caller do their job?
+	 *
+	 * Where the protocol includes a port, the endpoint ports
+	 * don't need to match but they do need to be defined.
+	 *
+	 * Unfortunately rcv_whack.c calls this function with a very
+	 * flimsy looking local/remote endpoints - both the protocol
+	 * and the port are missing.  Hence some of the fuzzy checks
+	 * below.
+	 */
+	pendpoint(local_client);
+	pendpoint(remote_client);
+	pexpect(endpoint_protocol(local_client) == endpoint_protocol(remote_client));
+
+	/*
+	 * Go through all the "half" oriented connections (remote
+	 * address is unset) looking for client that matches the
+	 * local/remote endpoint.
+	 *
+	 * Unfortunately there's no good data structure for doing
+	 * this, so ...
+	 *
+	 * Big hack: get the list of local addresses by iterating over
+	 * the interface endpoints, and then feed the endpoint's
+	 * address into FOR_EACH_HOST_PAIR_CONNECTION(LOCAL,UNSET).
+	 */
 	struct connection *best = NULL;
-	struct spd_route *bestsr = NULL;	/* initialization not necessary */
-	int our_port, peer_port;
-
-	passert(endpoint_is_specified(our_client));
-	passert(endpoint_is_specified(peer_client));
-
-	our_port = endpoint_hport(our_client);
-	peer_port = endpoint_hport(peer_client);
-
-	struct iface_endpoint *p;
-
-	struct connection *c = NULL;
-
-	for (p = interfaces; p != NULL; p = p->next) {
+	struct spd_route *best_spd_route = NULL;
+	struct iface_dev *last_iface_device = NULL;
+	for (struct iface_endpoint *p = interfaces; p != NULL; p = p->next) {
 		/*
-		 * Go through those connections with our address and NO_IP as
-		 * hosts.
-		 * We cannot know what port the peer would use, so we assume
-		 * that it is pluto_port (makes debugging easier).
+		 * Bigger hack: assume the interface endpoints
+		 * (ADDRESS:500 ADDRESS:4500) for a device are grouped
+		 * (mostly true, TCP, custom port?) and only search
+		 * when a new interface device is found.
 		 */
-		c = find_host_pair_connections(&p->local_endpoint, NULL);
+		if (p->ip_dev == last_iface_device) {
+			continue;
+		}
+		last_iface_device = p->ip_dev;
+		/*
+		 * Go through those connections with our address and
+		 * NO_IP as hosts.
+		 *
+		 * We cannot know what port the peer would use, so we
+		 * assume that it is pluto_port (makes debugging
+		 * easier).
+		 *
+		 * XXX: the port doesn't matter!
+		 */
+		FOR_EACH_HOST_PAIR_CONNECTION(&p->ip_dev->id_address, &unset_address, c) {
 
-		for (; c != NULL; c = c->hp_next) {
 			dbg("checking %s", c->name);
 			if (c->kind == CK_GROUP)
 				continue;
 
-			struct spd_route *sr;
-
-			/* for each sr of c, see if we have a new best */
-			/* Paul: while this code can reject unmatched conns, it does not find the most narrow match! */
-			for (sr = &c->spd; sr != NULL; sr = sr->spd_next) {
-				if (!routed(sr->routing) ||
-				    !addrinsubnet(our_client, &sr->this.client) ||
-				    !addrinsubnet(peer_client, &sr->that.client) ||
-				    ((sr->this.protocol != 0) && transport_proto != 0 && sr->this.protocol != transport_proto) ||
-				    ((sr->this.protocol != 0) && sr->that.port != 0 && peer_port != sr->that.port) ||
-				    ((sr->this.protocol != 0) && sr->this.port != 0 && our_port != sr->this.port)
-				   )
-				{
-					/*  sr does not work for these clients */
-				} else if (best == NULL ||
-					   !subnetinsubnet(&bestsr->this.client, &sr->this.client) ||
-					   (samesubnet(&bestsr->this.client, &sr->this.client) &&
-					    !subnetinsubnet(&bestsr->that.client, &sr->that.client)))
-				{
-					/*
-					 * First or better solution.
-					 *
-					 * The test for better (see above) is:
-					 *   sr's this is narrower, or
-					 *   sr's this is same and sr's that is narrower.
-					 * ??? not elegant, not symmetric.
-					 * Possible replacement test:
-					 *   bestsr->this.client.maskbits + bestsr->that.client.maskbits >
-					 *   sr->this.client.maskbits + sr->that.client.maskbits
-					 * but this knows too much about the representation of ip_subnet.
-					 * What is the correct semantics?
-					 */
-					best = c;
-					bestsr = sr;
+			/*
+			 * for each sr of c, see if we have a new best
+			 *
+			 * Paul: while this code can reject unmatched
+			 * conns, it does not find the most narrow
+			 * match!
+			 */
+			for (struct spd_route *sr = &c->spd; sr != NULL; sr = sr->spd_next) {
+				if (!routed(sr->routing)) {
+					continue;
 				}
+				if (!endpoint_in_selector(local_client, &sr->this.client)) {
+					continue;
+				}
+				if (!endpoint_in_selector(remote_client, &sr->that.client)) {
+					continue;
+				}
+
+				/*
+				 * First or better solution.
+				 *
+				 * The test for better is:
+				 *   sr's .this is narrower, or
+				 *   sr's .this is same and sr's .that is narrower.
+				 * ??? not elegant, not symmetric.
+				 * Possible replacement test:
+				 *   best_spd_route->this.client.maskbits + best_spd_route->that.client.maskbits >
+				 *   sr->this.client.maskbits + sr->that.client.maskbits
+				 * but this knows too much about the representation of ip_subnet.
+				 * What is the correct semantics?
+				 *
+				 * XXX: selector_in_selector() is
+				 * exclusive - it excludes
+				 * selector_eq().
+				 */
+
+				if (best_spd_route != NULL &&
+				    selector_in_selector(&best_spd_route->this.client, &sr->this.client)) {
+					/*
+					 * BEST_SPD_ROUTE is better.
+					 *
+					 * BEST_SPD_ROUTE's .this is
+					 * narrower than .SR's.
+					 */
+					continue;
+				}
+				if (best_spd_route != NULL &&
+				    selector_eq(&best_spd_route->this.client, &sr->this.client) &&
+				    selector_in_selector(&best_spd_route->that.client, &sr->that.client)) {
+					/*
+					 * BEST_SPD_ROUTE is better.
+					 *
+					 * Since BEST_SPD_ROUTE's
+					 * .this matches SR's,
+					 * tie-break with
+					 * BEST_SPD_ROUTE's .that
+					 * being narrower than .SR's.
+					 */
+					continue;
+				}
+				best = c;
+				best_spd_route = sr;
 			}
 		}
 	}
 
 	if (best == NULL ||
-		NEVER_NEGOTIATE(best->policy) ||
-		(best->policy & POLICY_OPPORTUNISTIC) == LEMPTY ||
-		best->kind != CK_TEMPLATE)
-	{
+	    NEVER_NEGOTIATE(best->policy) ||
+	    (best->policy & POLICY_OPPORTUNISTIC) == LEMPTY ||
+	    best->kind != CK_TEMPLATE) {
 		return NULL;
-	} else {
-		/* XXX we might not yet know the ID! */
-		ip_address peer_addr = endpoint_address(peer_client);
-		return oppo_instantiate(best, &peer_addr, NULL,
-					our_client, peer_client);
 	}
+
+	/* XXX we might not yet know the ID! */
+	ip_address local_address = endpoint_address(local_client);
+	ip_address remote_address = endpoint_address(remote_client);
+	return oppo_instantiate(best, NULL, &local_address, &remote_address);
 }
 
 /*
@@ -3138,16 +3179,23 @@ struct connection *refine_host_connection(const struct state *st,
 	 */
 	passert(c != NULL);
 
-	struct connection *d = c->host_pair->connections;
-
 	int best_our_pathlen = 0;
 	int best_peer_pathlen = 0;
 	struct connection *best_found = NULL;
 	int best_wildcards = 0;
 
-	/* wcip stands for: wildcard Peer IP? */
-	for (bool wcpip = FALSE;; wcpip = TRUE) {
-		for (; d != NULL; d = d->hp_next) {
+	/* wcpip stands for: wildcard Peer IP? */
+	for (unsigned wcpip = 1; wcpip <= 2; wcpip++) {
+		/*
+		 * When starting second time around we're willing to
+		 * settle for a connection that needs Peer IP
+		 * instantiated: Road Warrior or Opportunistic.  Look
+		 * on list of connections for host pair with wildcard
+		 * Peer IP.
+		 */
+		ip_address remote = wcpip == 2 ? unset_address : endpoint_address(&st->st_remote_endpoint);
+		FOR_EACH_HOST_PAIR_CONNECTION(&c->interface->ip_dev->id_address, &remote, d) {
+
 			int wildcards;
 			bool matching_peer_id = match_id(peer_id,
 							&d->spd.that.id,
@@ -3355,12 +3403,11 @@ struct connection *refine_host_connection(const struct state *st,
 				  peer_pathlen < best_peer_pathlen) ||
 				 (peer_pathlen == best_peer_pathlen &&
 				  our_pathlen < best_our_pathlen))) {
-				char cib[CONN_INST_BUF];
-				dbg("refine_host_connection: picking new best \"%s\"%s (wild=%d, peer_pathlen=%d/our=%d)",
-					d->name,
-					fmt_conn_instance(d, cib),
-					wildcards, peer_pathlen,
-					our_pathlen);
+				connection_buf cib;
+				dbg("refine_host_connection: picking new best "PRI_CONNECTION" (wild=%d, peer_pathlen=%d/our=%d)",
+				    pri_connection(d, &cib),
+				    wildcards, peer_pathlen,
+				    our_pathlen);
 				*fromcert = d_fromcert;
 				best_found = d;
 				best_wildcards = wildcards;
@@ -3368,23 +3415,8 @@ struct connection *refine_host_connection(const struct state *st,
 				best_our_pathlen = our_pathlen;
 			}
 		}
-
-		if (wcpip) {
-			/* been around twice already */
-			dbg("returning since no better match than original best_found");
-			return best_found;
-		}
-
-		/*
-		 * Starting second time around.
-		 * We're willing to settle for a connection that needs Peer IP
-		 * instantiated: Road Warrior or Opportunistic.
-		 * Look on list of connections for host pair with wildcard
-		 * Peer IP.
-		 */
-		dbg("refine going into 2nd loop allowing instantiated conns as well");
-		d = find_host_pair_connections(&c->spd.this.host_addr, NULL);
 	}
+	return best_found;
 }
 
 /*
@@ -4093,21 +4125,24 @@ void show_one_connection(struct show *s,
 			c->name, instance, c->policy_next->name);
 	}
 
-	show_comment(s, "\"%s\"%s:   policy: %s%s%s%s%s;",
-		  c->name, instance,
-		  prettypolicy(c->policy),
-		  NEVER_NEGOTIATE(c->policy) ? "+NEVER_NEGOTIATE" : "",
-		  (c->spd.this.key_from_DNS_on_demand ||
-			c->spd.that.key_from_DNS_on_demand) ? "; " : "",
-		  c->spd.this.key_from_DNS_on_demand ? "+lKOD" : "",
-		  c->spd.that.key_from_DNS_on_demand ? "+rKOD" : "");
+	lset_t policy = c->policy;
+	policy_buf pb;
+	show_comment(s, "\"%s\"%s:   policy: %s%s%s%s%s%s%s;",
+		     c->name, instance,
+		     c->ike_version > 0 ? enum_name(&ike_version_names, c->ike_version) : "",
+		     c->ike_version > 0 && policy != LEMPTY ? "+" : "",
+		     str_policy(policy, &pb),
+		     NEVER_NEGOTIATE(policy) ? "+NEVER_NEGOTIATE" : "",
+		     (c->spd.this.key_from_DNS_on_demand ||
+		      c->spd.that.key_from_DNS_on_demand) ? "; " : "",
+		     c->spd.this.key_from_DNS_on_demand ? "+lKOD" : "",
+		     c->spd.that.key_from_DNS_on_demand ? "+rKOD" : "");
 
 	if (c->ike_version == IKEv2) {
-		char hashpolbuf[200];
-		const char *hashstr = bitnamesofb(sighash_policy_bit_names,
-				c->sighash_policy,
-				hashpolbuf, sizeof(hashpolbuf));
-
+		lset_buf hashpolbuf;
+		const char *hashstr = str_lset(&sighash_policy_bit_names,
+					       c->sighash_policy,
+					       &hashpolbuf);
 		show_comment(s, "\"%s\"%s:   v2-auth-hash-policy: %s;",
 			c->name, instance, hashstr);
 	}
@@ -4280,6 +4315,8 @@ void connection_delete_unused_instance(struct connection **cp,
 				       struct fd *whackfd)
 {
 	struct connection *c = (*cp);
+	*cp = NULL;
+
 	if (c->kind != CK_INSTANCE) {
 		dbg("connection %s is not an instance, skipping delete-unused", c->name);
 		return;
@@ -4331,7 +4368,6 @@ void connection_delete_unused_instance(struct connection **cp,
 	close_any(&c->logger->global_whackfd);
 	c->logger->global_whackfd = dup_any(whackfd);
 	delete_connection(c, false);
-	*cp = c = NULL;
 }
 
 /*
@@ -4344,6 +4380,8 @@ void connection_delete_unused_instance(struct connection **cp,
 void update_state_connection(struct state *st, struct connection *new)
 {
 	struct connection *old = st->st_connection;
+	passert(old != NULL);
+	passert(new != NULL);
 
 	if (old != new) {
 		st->st_connection = new;
@@ -4568,7 +4606,7 @@ so_serial_t get_newer_sa_from_connection(struct state *st)
 		    newest, st->st_serialno);
 	}
 
-	if (newest != SOS_NOBODY && newest > st->st_serialno) {
+	if (newest != SOS_NOBODY && newest != st->st_serialno) {
 		return newest;
 	} else {
 		return SOS_NOBODY;

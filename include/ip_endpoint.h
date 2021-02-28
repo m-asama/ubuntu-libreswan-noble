@@ -28,15 +28,6 @@
 struct jambuf;
 struct ip_protocol;
 
-/*
- * ip_endpoint and ip_address should be distinct types where the
- * latter consists of ADDRESS:PORT.  Unfortunately separating them is
- * going to be slow.
- *
- * Defining ENDPOINT_TYPE causes the the types to become distinct.
- */
-
-#ifdef ENDPOINT_TYPE
 typedef struct {
 	/*
 	 * Index into the struct ip_info array; must be stream
@@ -55,34 +46,26 @@ typedef struct {
 	int hport;
 	unsigned ipproto;
 	bool is_endpoint;
-/*ifndef ENDPOINT_TYPE*/
-	bool is_address;
-/*#endif*/
 } ip_endpoint;
-#else
-typedef ip_address ip_endpoint;
-#endif
 
-#define PRI_ENDPOINT "%s (version=%d hport=%u ipproto=%u is_address=%s is_endpoint=%s)"
+#define PRI_ENDPOINT "%s (version=%d hport=%u ipproto=%u is_endpoint=%s)"
 #define pri_endpoint(A, B)						\
 		str_endpoint(A, B),					\
 		(A)->version,						\
 		(A)->hport,						\
 		(A)->ipproto,						\
-		bool_str((A)->is_address),				\
 		bool_str((A)->is_endpoint)
 
 void pexpect_endpoint(const ip_endpoint *e, const char *t, where_t where);
 #define pendpoint(E) pexpect_endpoint(E, #E, HERE)
 
-ip_address strip_endpoint(const ip_endpoint *address, where_t where);
-
 /*
  * Constructors.
  */
 
-ip_endpoint endpoint(const ip_address *address, int port);
-
+ip_endpoint endpoint_from_address_protocol_port(const ip_address *address,
+						const struct ip_protocol *protocol,
+						ip_port port);
 ip_endpoint endpoint3(const struct ip_protocol *protocol,
 		      const ip_address *address, ip_port port);
 
@@ -92,16 +75,26 @@ ip_endpoint endpoint3(const struct ip_protocol *protocol,
  * Endpoint formatting is always "cooked".  For instance, the address
  * "::1" is printed as "[::1]:PORT" (raw would print it as
  * "[0:0....:0]:PORT"
+ *
+ * XXX: sizeof("") includes '\0'.  What's an extra few bytes between
+ * friends?
  */
 
 typedef struct {
-	char buf[1/*[*/ + sizeof(address_buf) + 1/*]*/ + 5/*:65535*/];
+	char buf[sizeof("[") + sizeof(address_buf) + sizeof("]:65535")];
 } endpoint_buf;
 
 const char *str_endpoint(const ip_endpoint *, endpoint_buf *);
 size_t jam_endpoint(struct jambuf *, const ip_endpoint*);
 const char *str_sensitive_endpoint(const ip_endpoint *, endpoint_buf *);
 size_t jam_sensitive_endpoint(struct jambuf *, const ip_endpoint*);
+
+typedef struct {
+	char buf[sizeof(endpoint_buf) + sizeof("--UNKNOWN--UNKNOWN-->") + sizeof(endpoint_buf)];
+} endpoints_buf;
+
+size_t jam_endpoints(struct jambuf *jambuf, const ip_endpoint *src, const ip_endpoint *dst);
+const char *str_endpoints(const ip_endpoint *src, const ip_endpoint *dst, endpoints_buf *buf);
 
 /*
  * Logic

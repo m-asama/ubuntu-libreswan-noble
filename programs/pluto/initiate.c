@@ -70,6 +70,7 @@
 #include "initiate.h"
 #include "iface.h"
 #include "hostpair.h"
+#include "state_db.h"
 
 /*
  * swap ends and try again.
@@ -164,11 +165,7 @@ static bool end_matches_iface_endpoint(const struct end *end,
 				       const struct end *other_end,
 				       const struct iface_endpoint *ifp)
 {
-	/*
-	 * XXX: something stomps on .host_addr turning it into an
-	 * endpoint - .ipproto gets set; hack around it
-	 */
-	ip_address host_addr = strip_endpoint(&end->host_addr, HERE);
+	ip_address host_addr = end->host_addr;
 	/*
 	 * which port?
 	 */
@@ -405,7 +402,8 @@ bool initiate_connection_2(struct connection *c, const char *remote_host, bool b
 	}
 
 	bool ok;
-	if (LIN(POLICY_IKEV2_ALLOW | POLICY_IKEV2_ALLOW_NARROWING, c->policy) &&
+	if (c->ike_version == IKEv2 &&
+	    (c->policy & POLICY_IKEV2_ALLOW_NARROWING) &&
 	    c->kind == CK_TEMPLATE) {
 		struct connection *d = instantiate(c, NULL, NULL);
 		/* XXX: something better? */
@@ -471,7 +469,7 @@ bool initiate_connection_3(struct connection *c, bool background, const threadti
 	 * XXX: mumble something about c->ike_version
 	 */
 #ifdef USE_IKEv1
-	if ((c->policy & POLICY_IKEV1_ALLOW) &&
+	if (c->ike_version == IKEv1 &&
 	    (c->policy & (POLICY_ENCRYPT | POLICY_AUTHENTICATE))) {
 		struct db_sa *phase2_sa = v1_kernel_alg_makedb(c->policy, c->child_proposals,
 							       true, c->logger);
@@ -487,7 +485,7 @@ bool initiate_connection_3(struct connection *c, bool background, const threadti
 	dbg("%s() connection '%s' +POLICY_UP", __func__, c->name);
 	c->policy |= POLICY_UP;
 	ipsecdoi_initiate(background ? null_fd : c->logger->global_whackfd,
-			  c, c->policy, 1, SOS_NOBODY, &inception);
+			  c, c->policy, 1, SOS_NOBODY, &inception, c->spd.this.sec_label);
 	return true;
 }
 
@@ -634,8 +632,19 @@ void restart_connections_by_peer(struct connection *const c)
 struct find_oppo_bundle {
 	const char *want;
 	bool failure_ok;        /* if true, continue_oppo should not die on DNS failure */
-	ip_address our_client;  /* not pointer! */
-	ip_address peer_client;
+	/*
+	 * Traffic that triggered the opportunistic exchange.
+	 */
+	ip_endpoint our_client;
+	ip_endpoint peer_client;
+	struct {
+		/*
+		 * Host addresses for traffic (redundant, but
+		 * convenient).
+		 */
+		ip_address host_addr;
+	} local, remote;
+	/* redundant - prococol involved */
 	int transport_proto;
 	bool held;
 	policy_prio_t policy_prio;
@@ -648,10 +657,10 @@ struct find_oppo_bundle {
 
 static void cannot_oppo(struct find_oppo_bundle *b, err_t ughmsg)
 {
-	address_buf ocb_buf;
-	const char *ocb = ipstr(&b->our_client, &ocb_buf);
-	address_buf pcb_buf;
-	const char *pcb = ipstr(&b->peer_client, &pcb_buf);
+	endpoint_buf ocb_buf;
+	const char *ocb = str_endpoint(&b->our_client, &ocb_buf);
+	endpoint_buf pcb_buf;
+	const char *pcb = str_endpoint(&b->peer_client, &pcb_buf);
 
 	enum stream logger_stream = (DBGP(DBG_BASE) ? ALL_STREAMS : WHACK_STREAM);
 	llog(logger_stream | RC_OPPOFAILURE, b->logger,
@@ -667,7 +676,7 @@ static void cannot_oppo(struct find_oppo_bundle *b, err_t ughmsg)
 		 * If no failure_shunt specified, use SPI_PASS -- THIS MAY CHANGE.
 		 */
 		pexpect(b->failure_shunt != 0); /* PAUL: I don't think this can/should happen? */
-		if (replace_bare_shunt(&b->our_client, &b->peer_client,
+		if (replace_bare_shunt(&b->local.host_addr, &b->remote.host_addr,
 				       b->policy_prio,
 				       b->negotiation_shunt,
 				       b->failure_shunt,
@@ -696,19 +705,17 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 	 * which does not.  So output matches tests the string below
 	 * forces addr:port and not end (latter strips of 0 port).
 	 */
-	ip_address our_address = endpoint_address(&b->our_client);
-	ip_address peer_address = endpoint_address(&b->peer_client);
 
 	int our_port = endpoint_hport(&b->our_client);
 	int peer_port = endpoint_hport(&b->peer_client);
 
 	address_buf ourb;
-	const char *our_addr = str_address(&our_address, &ourb);
+	const char *our_addr = str_address(&b->local.host_addr, &ourb);
 	address_buf peerb;
-	const char *peer_addr = str_address(&peer_address, &peerb);
+	const char *peer_addr = str_address(&b->remote.host_addr, &peerb);
 
 	if (b->sec_label.len != 0) {
-		dbg("received security label string: %.*s",
+		dbg("oppo bundle: received security label string: %.*s",
 			(int)b->sec_label.len, b->sec_label.ptr);
 	}
 
@@ -732,13 +739,13 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 	 * First try for one that explicitly handles the clients.
 	 */
 
-	if ((address_is_unset(&b->our_client) || address_is_any(&b->our_client)) ||
-	    (address_is_unset(&b->peer_client) || address_is_any(&b->peer_client))) {
+	if (!endpoint_is_specified(&b->our_client) &&
+	    !endpoint_is_specified(&b->peer_client)) {
 		cannot_oppo(b, "impossible IP address");
 		return;
 	}
 
-	if (sameaddr(&b->our_client, &b->peer_client)) {
+	if (address_eq(&b->local.host_addr, &b->remote.host_addr)) {
 		/* NETKEY gives us acquires for our own IP */
 		/* this does not catch talking to ourselves on another ip */
 		cannot_oppo(b, "acquire for our own IP address");
@@ -747,11 +754,12 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 
 	struct spd_route *sr;
 	/* Why is this not passed the entire bundle b ? */
+
 	struct connection *c = find_connection_for_clients(&sr,
 							   &b->our_client,
 							   &b->peer_client,
-							   b->transport_proto,
-							   b->sec_label);
+							   b->sec_label,
+							   b->logger);
 	if (c == NULL) {
 		/* No connection explicitly handles the clients and there
 		 * are no Opportunistic connections -- whine and give up.
@@ -761,6 +769,17 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 			llog(RC_LOG, b->logger, "%s", demandbuf);
 		}
 		cannot_oppo(b, "no routed template covers this pair");
+		return;
+	}
+
+	if (c->ike_version == IKEv2 && c->kind == CK_INSTANCE && b->sec_label.ptr != NULL) {
+		/* a bit of a hack until we properly instantiate labeled ipsec connections */
+		struct connection *templ = connection_by_serialno(c->serial_from);
+		struct ike_sa *ikesa = ike_sa(state_by_serialno(c->newest_ipsec_sa), HERE);
+		ip_address b_peer = endpoint_address(&b->peer_client);
+		struct connection *inst = instantiate(templ, &b_peer, NULL);
+		add_pending(NULL, ikesa, inst, inst->policy, 1, SOS_NOBODY, b->sec_label, false );
+		unpend(ikesa, NULL); /* cuases initiate */
 		return;
 	}
 
@@ -781,7 +800,7 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 		return;
 	}
 
-	if (c->kind == CK_INSTANCE) {
+	if (c->kind == CK_INSTANCE && b->sec_label.len == 0) {
 		connection_buf cib;
 		/* there is already an instance being negotiated */
 #if 0
@@ -833,7 +852,7 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 		 */
 		if (b->held) {
 			if (assign_holdpass(c, sr, b->transport_proto, b->negotiation_shunt,
-					    &b->our_client, &b->peer_client)) {
+					    &b->local.host_addr, &b->remote.host_addr)) {
 				dbg("initiate_ondemand_body() installed negotiation_shunt,");
 			} else {
 				llog(RC_LOG, b->logger,
@@ -846,13 +865,13 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 		}
 
 		ipsecdoi_initiate(b->background ? null_fd : b->logger->global_whackfd,
-				  c, c->policy, 1, SOS_NOBODY, &inception);
-		address_buf b1;
-		address_buf b2;
+				  c, c->policy, 1, SOS_NOBODY, &inception, b->sec_label);
+		endpoint_buf b1;
+		endpoint_buf b2;
 		dbg("initiate on demand using %s from %s to %s",
 		    (c->policy & POLICY_AUTH_NULL) ? "AUTH_NULL" : "RSASIG",
-		    str_address(&b->our_client, &b1),
-		    str_address(&b->peer_client, &b2));
+		    str_endpoint(&b->our_client, &b1),
+		    str_endpoint(&b->peer_client, &b2));
 		return;
 	}
 
@@ -889,16 +908,14 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 	    (b->transport_proto != 0 ||
 	     our_port != 0 ||
 	     peer_port != 0)) {
-		const char *const delmsg = "delete bare kernel shunt - was replaced with  negotiationshunt";
 		const char *const addwidemsg = "oe-negotiating";
-		ip_subnet this_client, that_client;
 		int shunt_proto = b->transport_proto;
 
-		happy(endtosubnet(&b->our_client, &this_client, HERE));
-		happy(endtosubnet(&b->peer_client, &that_client, HERE));
+		ip_selector this_client = selector_from_endpoint(&b->our_client);
+		ip_selector that_client = selector_from_endpoint(&b->peer_client);
+
 		/* OLD: negotiationshunt must be wider than bare shunt, esp on NETKEY */
 		/* if the connection we found has protoports, match those for the shunt */
-
 		update_selector_hport(&this_client, 0); /* always catch all ephemeral to dest */
 		update_selector_hport(&that_client, 0); /* default unless connection says otherwise */
 		if (b->transport_proto != 0) {
@@ -907,20 +924,18 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 				shunt_proto = 0;
 				our_port = 0;
 				peer_port = 0;
-			} else {
-				if (peer_port != 0) {
-					if (c->spd.that.port != 0) {
-						if (c->spd.that.port != peer_port) {
-							llog(RC_LOG_SERIOUS, b->logger,
-								    "Dragons! connection port %d mismatches shunt dest port %d",
-								    c->spd.that.port, peer_port);
-						} else {
-							update_selector_hport(&that_client, peer_port);
-							dbg("bare shunt destination port set to %d", peer_port);
-						}
+			} else if (peer_port != 0) {
+				if (c->spd.that.port != 0) {
+					if (c->spd.that.port != peer_port) {
+						llog(RC_LOG_SERIOUS, b->logger,
+						     "Dragons! connection port %d mismatches shunt dest port %d",
+						     c->spd.that.port, peer_port);
 					} else {
-						dbg("not really expecting a shunt for dport 0 ?");
+						update_selector_hport(&that_client, peer_port);
+						dbg("bare shunt destination port set to %d", peer_port);
 					}
+				} else {
+					dbg("not really expecting a shunt for dport 0 ?");
 				}
 			}
 		} else {
@@ -941,8 +956,8 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 			}
 		}
 
-		if (!raw_eroute(&b->our_client, &this_client,
-				&b->peer_client, &that_client,
+		if (!raw_eroute(&b->local.host_addr, &this_client,
+				&b->remote.host_addr, &that_client,
 				htonl(SPI_HOLD), /* kernel induced */
 				htonl(b->negotiation_shunt),
 				&ip_protocol_internal, shunt_proto,
@@ -955,14 +970,16 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 				b->logger)) {
 			llog(RC_LOG, b->logger, "adding bare wide passthrough negotiationshunt failed");
 		} else {
-			dbg("added bare (possibly wided) passthrough negotiationshunt succeeded (violating API)");
+			dbg("adding bare (possibly wided) passthrough negotiationshunt succeeded (violating API)");
 			add_bare_shunt(&this_client, &that_client, shunt_proto, SPI_HOLD, addwidemsg);
 		}
 		/* now delete the (obsoleted) narrow bare kernel shunt - we have a (possibly broadened) negotiationshunt replacement installed */
-		if (!delete_bare_shunt(&b->our_client, &b->peer_client,
+		const char *const delmsg = "delete bare kernel shunt - was replaced with  negotiationshunt";
+		if (!delete_bare_shunt(&b->local.host_addr, &b->remote.host_addr,
 				       b->transport_proto,
-				       SPI_HOLD /* kernel dictated */, delmsg,
-				       b->logger)) {
+				       SPI_HOLD /* kernel dictated */,
+				       /*skip_xfrm_raw_eroute_delete?*/false,
+				       delmsg, b->logger)) {
 			llog(RC_LOG, b->logger, "Failed to: %s", delmsg);
 		} else {
 			dbg("success taking down narrow bare shunt");
@@ -972,19 +989,18 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 	/* XXX: re-use C */
 	/* XXX shouldn't this pass b->sec_label too in theory - but we don't support OE with labels */
 	c = build_outgoing_opportunistic_connection(&b->our_client,
-						    &b->peer_client,
-						    b->transport_proto);
+						    &b->peer_client);
 	if (c == NULL) {
 		/* We cannot seem to instantiate a suitable connection:
 		 * complain clearly.
 		 */
 
 		/* ??? CLANG 3.5 thinks ac might be NULL (look up) */
-		address_buf b1, b2;
+		endpoint_buf b1, b2;
 		llog(RC_OPPOFAILURE, b->logger,
 			    "no suitable connection for opportunism between %s and %s",
-			    str_address(&b->our_client, &b1),
-			    str_address(&b->peer_client, &b2));
+			    str_endpoint(&b->our_client, &b1),
+			    str_endpoint(&b->peer_client, &b2));
 
 		/*
 		 * Replace negotiation_shunt with failure_shunt
@@ -993,8 +1009,8 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 		 * default to HOLD
 		 */
 		if (b->held) {
-			if (replace_bare_shunt(&b->our_client,
-					       &b->peer_client,
+			if (replace_bare_shunt(&b->local.host_addr,
+					       &b->remote.host_addr,
 					       b->policy_prio,
 					       b->negotiation_shunt, /* if not from conn, where did this come from? */
 					       b->failure_shunt, /* if not from conn, where did this come from? */
@@ -1041,8 +1057,8 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 		if (assign_holdpass(c, &c->spd,
 				    b->transport_proto,
 				    b->negotiation_shunt,
-				    &b->our_client,
-				    &b->peer_client)) {
+				    &b->local.host_addr,
+				    &b->remote.host_addr)) {
 			dbg("assign_holdpass succeeded");
 		} else {
 			llog(RC_LOG, b->logger, "assign_holdpass failed!");
@@ -1057,14 +1073,13 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 
 	ipsecdoi_initiate(b->background ? null_fd : b->logger->global_whackfd,
 			  c, c->policy, 1,
-			  SOS_NOBODY, &inception);
+			  SOS_NOBODY, &inception, b->sec_label);
 }
 
-void initiate_ondemand(const ip_address *our_client,
-		       const ip_address *peer_client,
-		       int transport_proto,
+void initiate_ondemand(const ip_endpoint *our_client,
+		       const ip_endpoint *peer_client,
 		       bool held, bool background,
-		       const chunk_t *sec_label,
+		       const chunk_t sec_label,
 		       const char *why,
 		       struct logger *logger)
 {
@@ -1073,17 +1088,17 @@ void initiate_ondemand(const ip_address *our_client,
 		.failure_ok = false,
 		.our_client = *our_client,
 		.peer_client = *peer_client,
-		.transport_proto = transport_proto,
+		.local.host_addr = endpoint_address(our_client),
+		.remote.host_addr = endpoint_address(peer_client),
+		.transport_proto = endpoint_protocol(our_client)->ipproto,
 		.held = held,
 		.policy_prio = BOTTOM_PRIO,
 		.negotiation_shunt = SPI_HOLD, /* until we found connection policy */
 		.failure_shunt = SPI_HOLD, /* until we found connection policy */
 		.logger = logger, /*on-stack*/
-		.background = background
+		.background = background,
+		.sec_label = sec_label
 	};
-	if (sec_label != NULL) {
-		b.sec_label = *sec_label;
-	}
 
 	initiate_ondemand_body(&b);
 }
@@ -1139,7 +1154,7 @@ static void connection_check_ddns1(struct connection *c)
 	 * changed IP? The connection would * need to gets its host_addr
 	 * updated? Do we do that when terminating the conn?
 	 */
-	if (endpoint_is_specified(&c->spd.that.host_addr)) {
+	if (address_is_specified(&c->spd.that.host_addr)) {
 		connection_buf cib;
 		dbg("pending ddns: connection "PRI_CONNECTION" has address",
 		    pri_connection(c, &cib));
@@ -1287,7 +1302,6 @@ void connection_check_phase2(struct logger *logger)
 		    pri_connection(c, &cib));
 
 		if (pending_check_timeout(c)) {
-			struct state *p1st = NULL;
 			ipstr_buf b;
 			connection_buf cib;
 
@@ -1296,14 +1310,21 @@ void connection_check_phase2(struct logger *logger)
 				    ipstr(&c->spd.that.host_addr, &b),
 				    pri_connection(c, &cib));
 
-			if (LIN(POLICY_IKEV2_ALLOW, c->policy))
-				p1st = find_phase1_state(c, IKEV2_ISAKMP_INITIATOR_STATES);
+			struct state *p1st;
+			switch (c->ike_version) {
 #ifdef USE_IKEv1
-			else
+			case IKEv1:
 				p1st = find_phase1_state(c,
-						 ISAKMP_SA_ESTABLISHED_STATES |
-						 PHASE1_INITIATOR_STATES);
+							 (ISAKMP_SA_ESTABLISHED_STATES |
+							  PHASE1_INITIATOR_STATES));
+				break;
 #endif
+			case IKEv2:
+				p1st = find_phase1_state(c, IKEV2_ISAKMP_INITIATOR_STATES);
+				break;
+			default:
+				bad_case(c->ike_version);
+			}
 
 			if (p1st != NULL) {
 				/* arrange to rekey the phase 1, if there was one. */

@@ -25,12 +25,12 @@
     USE_AUTHPAM=true \\\
 %{nil}
 
-#global prever rc1
+#global prever dr1
 
 Name: libreswan
 Summary: Internet Key Exchange (IKEv1 and IKEv2) implementation for IPsec
 # version is generated in the release script
-Version: 4.2
+Version: 4.3
 Release: %{?prever:0.}1%{?prever:.%{prever}}%{?dist}
 License: GPLv2
 Url: https://libreswan.org/
@@ -145,9 +145,6 @@ rm -fr %{buildroot}%{_sysconfdir}/rc.d/rc*
 cp %{SOURCE1} %{SOURCE2} %{SOURCE3} .
 bunzip2 *.fax.bz2
 
-# work around for older xen based machines
-export NSS_DISABLE_HW_GCM=1
-
 : starting CAVS test for IKEv2
 %{buildroot}%{_libexecdir}/ipsec/cavp -v2 ikev2.fax | \
     diff -u ikev2.fax - > /dev/null
@@ -201,5 +198,5 @@ certutil -N -d sql:$tmpdir --empty-password
 %doc %{_mandir}/*/*
 
 %changelog
-* Tue Feb 02 2021 Team Libreswan <team@libreswan.org> - 4.2-1
+* Sun Feb 21 2021 Team Libreswan <team@libreswan.org> - 4.3-1
 - Automated build from release tar ball

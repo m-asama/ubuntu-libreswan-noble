@@ -217,7 +217,8 @@ static stf_status isakmp_add_attr(pb_stream *strattr,
 
 	case INTERNAL_IP4_SUBNET:
 	{
-		diag_t d = pbs_out_address(&attrval, &c->spd.this.client.addr, "IP4_subnet");
+		ip_address client_addr = selector_prefix(&c->spd.this.client);
+		diag_t d = pbs_out_address(&attrval, &client_addr, "IP4_subnet");
 		if (d != NULL) {
 			log_diag(RC_LOG_SERIOUS, attrval.outs_logger, &d, "%s", "");
 			return STF_INTERNAL_ERROR;
@@ -442,8 +443,8 @@ static stf_status modecfg_resp(struct state *st,
 			dbg("We are not sending a banner");
 		}
 
-		if (address_is_unset(&c->spd.this.client.addr) ||
-		    address_is_any(&c->spd.this.client.addr)) {
+		if (selector_is_unset(&c->spd.this.client) ||
+		    selector_contains_all_addresses(&c->spd.this.client)) {
 			dbg("We are 0.0.0.0/0 so not sending CISCO_SPLIT_INC");
 		} else {
 			dbg("We are sending our subnet as CISCO_SPLIT_INC");
@@ -1543,7 +1544,7 @@ static stf_status modecfg_inI2(struct msg_digest *md, pb_stream *rbody)
 				log_diag(RC_LOG, st->st_logger, &d, "%s", "");
 				return STF_FATAL;
 			}
-			endtosubnet(&a, &c->spd.this.client, HERE);
+			c->spd.this.client = selector_from_address(&a);
 
 			c->spd.this.has_client = TRUE;
 			subnet_buf caddr;
@@ -1702,7 +1703,7 @@ stf_status modecfg_inR1(struct state *st, struct msg_digest *md)
 					log_diag(RC_LOG, st->st_logger, &d, "%s", "");
 					return STF_FATAL;
 				}
-				endtosubnet(&a, &c->spd.this.client, HERE);
+				c->spd.this.client = selector_from_address(&a);
 
 				c->spd.this.has_client = TRUE;
 				subnet_buf caddr;

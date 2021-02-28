@@ -173,7 +173,7 @@ void add_bare_shunt(const ip_subnet *our_client, const ip_subnet *peer_client,
 		    const char *why)
 {
 	/* report any duplication; this should NOT happen */
-	struct bare_shunt **bspp = bare_shunt_ptr(our_client, peer_client, transport_proto);
+	struct bare_shunt **bspp = bare_shunt_ptr(our_client, peer_client, transport_proto, why);
 
 	if (bspp != NULL) {
 		/* maybe: passert(bsp == NULL); */
@@ -211,17 +211,26 @@ void add_bare_shunt(const ip_subnet *our_client, const ip_subnet *peer_client,
  * Simple rule: use a string literal.
  */
 
-void record_and_initiate_opportunistic(const ip_selector *our_client,
-				       const ip_selector *peer_client,
-				       unsigned transport_proto,
-				       const chunk_t *sec_label,
+void record_and_initiate_opportunistic(const ip_endpoint *local_client,
+				       const ip_endpoint *remote_client,
+				       const chunk_t sec_label,
 				       const char *why)
 {
 	struct logger logger[1] = { GLOBAL_LOGGER(null_fd), };
-	passert(selector_type(our_client) == selector_type(peer_client));
-	passert(selector_ipproto(our_client) == transport_proto);
-	passert(selector_ipproto(peer_client) == transport_proto);
-	/* XXX: port may or may not be zero */
+	/*
+	 * Port's value and interpretation depends on protocol (ICMP,
+	 * TCP, UDP, ...) and ends may not be equal.
+	 */
+	passert(endpoint_type(local_client) == endpoint_type(remote_client));
+	passert(endpoint_protocol(local_client) == endpoint_protocol(remote_client));
+
+	/*
+	 * XXX: hack to keep code below happy - need to figigure out
+	 * what to do with the shunt functions.
+	 */
+	ip_selector our_client[] = { selector_from_endpoint(local_client), };
+	ip_selector peer_client[] = { selector_from_endpoint(remote_client), };
+	unsigned transport_proto = endpoint_protocol(local_client)->ipproto;
 
 	/*
 	 * Add the kernel shunt to the pluto bare shunt list.
@@ -229,9 +238,8 @@ void record_and_initiate_opportunistic(const ip_selector *our_client,
 	 * We need to do this because the %hold shunt was installed by
 	 * kernel and we want to keep track of it inside pluto.
 	 */
-
 	/*const*/ struct bare_shunt **bspp = bare_shunt_ptr(our_client, peer_client,
-							    transport_proto);
+							    transport_proto, why);
 	if (bspp != NULL &&
 	    (*bspp)->said.proto == &ip_protocol_internal &&
 	    (*bspp)->said.spi == htonl(SPI_HOLD)) {
@@ -241,15 +249,8 @@ void record_and_initiate_opportunistic(const ip_selector *our_client,
 		add_bare_shunt(our_client, peer_client, transport_proto, SPI_HOLD, why);
 	}
 
-	/* XXX: missing transport_proto */
-	ip_address sp = subnet_prefix(our_client);
-	ip_address dp = subnet_prefix(peer_client);
-	ip_endpoint src = endpoint(&sp, selector_hport(our_client));
-	ip_endpoint dst = endpoint(&dp, selector_hport(peer_client));
-	passert(endpoint_type(&src) == endpoint_type(&dst)); /* duh */
-
 	/* actually initiate opportunism / ondemand */
-	initiate_ondemand(&src, &dst, transport_proto,
+	initiate_ondemand(local_client, remote_client,
 			  /*held*/ true,
 			  /*background*/ true,
 			  sec_label,
@@ -523,7 +524,14 @@ static void jam_common_shell_out(struct jambuf *buf, const struct connection *c,
 	}
 
 	jam(buf, "PLUTO_ADDTIME='%" PRIu64 "' ", st == NULL ? (uint64_t)0 : st->st_esp.add_time);
-	jam(buf, "PLUTO_CONN_POLICY='%s%s' ", prettypolicy(c->policy), NEVER_NEGOTIATE(c->policy) ? "+NEVER_NEGOTIATE" : "");
+
+	jam(buf, "PLUTO_CONN_POLICY='");
+	jam_policy(buf, c->policy);
+	if (NEVER_NEGOTIATE(c->policy)) {
+		jam(buf, "+NEVER_NEGOTIATE");
+	}
+	jam(buf, "'");
+
 	jam(buf, "PLUTO_CONN_KIND='%s' ", enum_show(&connection_kind_names, c->kind));
 	jam(buf, "PLUTO_CONN_ADDRFAMILY='ipv%d' ", address_type(&sr->this.host_addr)->ip_version);
 	jam(buf, "XAUTH_FAILED=%d ", (st != NULL && st->st_xauth_soft) ? 1 : 0);
@@ -590,10 +598,10 @@ static void jam_common_shell_out(struct jambuf *buf, const struct connection *c,
 				c->xfrmi->if_id);
 		} else {
 			address_buf bpeer;
-			subnet_buf peerclient_str;
+			selector_buf peerclient_str;
 			dbg("not adding PLUTO_XFRMI_FWMARK. PLUTO_PEER=%s is not inside PLUTO_PEER_CLIENT=%s",
 			    str_address(&sr->that.host_addr, &bpeer),
-			    str_subnet(&sr->that.client, &peerclient_str));
+			    str_selector(&sr->that.client, &peerclient_str));
 			jam(buf, "PLUTO_XFRMI_FWMARK='' ");
 		}
 	}
@@ -870,11 +878,11 @@ static enum routability note_nearconflict(struct connection *outside,	/* CK_PERM
 	 */
 	inside->policy_prio = outside->policy_prio + 1;
 
-	char inst[CONN_INST_BUF];
+	connection_buf inst;
 	llog(RC_LOG_SERIOUS, logger,
-		    "conflict on eroute (%s), switching eroute to %s and linking %s",
-		    fmt_conn_instance(inside, inst),
-		    inside->name, outside->name);
+	     "conflict on eroute (%s), switching eroute to %s and linking %s",
+	     str_connection_instance(inside, &inst),
+	     inside->name, outside->name);
 
 	return route_nearconflict;
 }
@@ -912,9 +920,10 @@ static enum routability could_route(struct connection *c, struct logger *logger)
 	if (!c->spd.that.has_client &&
 	    c->kind == CK_TEMPLATE &&
 	    !(c->policy & POLICY_OPPORTUNISTIC)) {
+		policy_buf pb;
 		llog(RC_ROUTE, logger,
-			    "cannot route template policy of %s",
-			    prettypolicy(c->policy));
+		     "cannot route template policy of %s",
+		     str_policy(c->policy, &pb));
 		return route_impossible;
 	}
 
@@ -993,7 +1002,7 @@ static enum routability could_route(struct connection *c, struct logger *logger)
 		 * other than c, conflicts with c?
 		 */
 
-		if (LDISJOINT(POLICY_OVERLAPIP, c->policy | ero->policy)) {
+		if (LDISJOINT(POLICY_OVERLAPIP, c->policy | ero->policy) && c->spd.this.sec_label.len == 0) {
 			/*
 			 * another connection is already using the eroute,
 			 * TODO: XFRM apparently can do this though
@@ -1167,12 +1176,22 @@ void set_text_said(char *text_said, const ip_address *dst,
  */
 struct bare_shunt **bare_shunt_ptr(const ip_selector *our_client,
 				   const ip_selector *peer_client,
-				   int transport_proto)
+				   int transport_proto,
+				   const char *why)
 
 {
-	struct bare_shunt *p, **pp;
-
-	for (pp = &bare_shunts; (p = *pp) != NULL; pp = &p->next) {
+	selectors_buf sb;
+	dbg("%s looking for %s (%d)",
+	    why, str_selectors(our_client, peer_client, &sb),
+	    transport_proto);
+#if 0
+	/* XXX: transport_proto is redundant */
+	pexpect(selector_protocol(our_client)->ipproto == (unsigned)transport_proto);
+	pexpect(selector_protocol(peer_client)->ipproto == (unsigned)transport_proto);
+#endif
+	for (struct bare_shunt **pp = &bare_shunts; *pp != NULL; pp = &(*pp)->next) {
+		struct bare_shunt *p = *pp;
+		dbg_bare_shunt("comparing", p);
 		if (transport_proto == p->transport_proto &&
 		    samesubnet(our_client, &p->our_client) &&
 		    samesubnet(peer_client, &p->peer_client)) {
@@ -1282,19 +1301,15 @@ bool raw_eroute(const ip_address *this_host,
 		bad_case(op);
 	}
 
-	if (DBGP(DBG_BASE)) {
-		selector_buf mybuf;
-		selector_buf peerbuf;
-		DBG_log("%s eroute %s --%d-> %s => %s using reqid %d (raw_eroute) proto=%d %s sec_label",
-			opname,
-			str_selector(this_client, &mybuf),
-			transport_proto,
-			str_selector(that_client, &peerbuf),
-			text_said,
-			proto_info->reqid,
-			proto_info->proto,
-			sec_label == NULL  ? "with" : "without");
-	}
+	selectors_buf sb;
+	dbg("raw_eroute: %s eroute %s (%d) => %s using reqid %d proto=%d %s sec_label",
+	    opname,
+	    str_selectors(this_client, that_client, &sb),
+	    transport_proto,
+	    text_said,
+	    proto_info->reqid,
+	    proto_info->proto,
+	    sec_label == NULL  ? "with" : "without");
 
 	bool result = kernel_ops->raw_eroute(this_host, this_client,
 					     that_host, that_client,
@@ -1305,7 +1320,7 @@ bool raw_eroute(const ip_address *this_host,
 					     xfrm_if_id, op, text_said,
 					     sec_label,
 					     logger);
-	dbg("raw_eroute result=%s", result ? "success" : "failed");
+	dbg("raw_eroute: result=%s", result ? "success" : "failed");
 
 	return result;
 }
@@ -1330,8 +1345,11 @@ static void clear_narrow_holds(const ip_selector *our_client,
 		    transport_proto == p->transport_proto &&
 		    selector_in_selector(&p->our_client, our_client) &&
 		    selector_in_selector(&p->peer_client, peer_client)) {
-			if (!delete_bare_shunt(&p->our_client.addr, &p->peer_client.addr,
+			ip_address our_addr = selector_prefix(&p->our_client);
+			ip_address peer_addr = selector_prefix(&p->peer_client);
+			if (!delete_bare_shunt(&our_addr, &peer_addr,
 					       transport_proto, SPI_HOLD,
+					       /*skip_xfrm_raw_eroute_delete?*/false,
 					       "removing clashing narrow hold",
 					       logger)) {
 				/* ??? we could not delete a bare shunt */
@@ -1360,143 +1378,155 @@ static void clear_narrow_holds(const ip_selector *our_client,
 	}
 }
 
-/*
- * Replace (or delete) a shunt that is in the bare_shunts table.
- * Issues the PF_KEY commands and updates the bare_shunts table.
- */
-static bool fiddle_bare_shunt(const ip_address *src, const ip_address *dst,
-			      policy_prio_t policy_prio,	/* of replacing shunt*/
-			      ipsec_spi_t cur_shunt_spi,	/* in host order! */
-			      ipsec_spi_t new_shunt_spi,	/* in host order! */
-			      bool repl,		/* if "true", replace; if "false", delete */
-			      int transport_proto,
-			      const char *why,
-			      struct logger *logger)
-{
-	ip_subnet this_client, that_client;
-	const ip_address null_host = address_any(address_type(src));
-
-	dbg("fiddle_bare_shunt called");
-
-	passert(addrtypeof(src) == addrtypeof(dst));
-	happy(endtosubnet(src, &this_client, HERE));
-	happy(endtosubnet(dst, &that_client, HERE));
-
-	/*
-	 * ??? this comment might be obsolete.
-	 * If the transport protocol is not the wildcard (0), then we need
-	 * to look for a host<->host shunt, and replace that with the
-	 * shunt spi, and then we add a %HOLD for what was there before.
-	 *
-	 * This is at odds with !repl, which should delete things.
-	 *
-	 */
-
-	dbg("fiddle_bare_shunt with transport_proto %d", transport_proto);
-
-	enum pluto_sadb_operations op = repl ? ERO_REPLACE : ERO_DELETE;
-
-	dbg("%s specific host-to-host bare shunt", repl ? "replacing" : "removing");
-	if (kernel_ops->type == USE_XFRM && strstr(why, "IGNORE_ON_XFRM:") != NULL) {
-		dbg("skipping raw_eroute because IGNORE_ON_XFRM");
-		struct bare_shunt **bs_pp = bare_shunt_ptr(
-			&this_client,
-			&that_client,
-			transport_proto);
-
-		free_bare_shunt(bs_pp);
-		llog(RC_LOG, logger,
-			    "raw_eroute() to op='%s' with transport_proto='%d' kernel shunt skipped - deleting from pluto shunt table",
-			    repl ? "replace" : "delete",
-			    transport_proto);
-		return true;
-	} else if (raw_eroute(&null_host, &this_client,
-			      &null_host, &that_client,
-			      htonl(cur_shunt_spi),
-			      htonl(new_shunt_spi),
-			      &ip_protocol_internal, transport_proto,
-			      ET_INT, null_proto_info,
-			      deltatime(SHUNT_PATIENCE),
-			      0, /* we don't know connection for priority yet */
-			      NULL, /* sa_marks */
-			      0 /* xfrm interface id */,
-			      op, why, NULL, logger))
-	{
-		struct bare_shunt **bs_pp = bare_shunt_ptr(
-			&this_client,
-			&that_client,
-			transport_proto);
-
-		dbg("raw_eroute with op='%s' for transport_proto='%d' kernel shunt succeeded, bare shunt lookup %s",
-		    repl ? "replace" : "delete", transport_proto,
-		    (bs_pp == NULL) ? "failed" : "succeeded");
-
-		/* we can have proto mismatching acquires with xfrm - this is a bad workaround */
-		/* ??? what is the nature of those mismatching acquires? */
-		/* passert(bs_pp != NULL); */
-		if (bs_pp == NULL) {
-			ipstr_buf srcb, dstb;
-
-			llog(RC_LOG, logger,
-				    "can't find expected bare shunt to %s: %s->%s transport_proto='%d'",
-				    repl ? "replace" : "delete",
-				    ipstr(src, &srcb), ipstr(dst, &dstb),
-				    transport_proto);
-			return true;
-		}
-
-		if (repl) {
-			/*
-			 * change over to new bare eroute
-			 * ours, peers, transport_proto are the same.
-			 */
-			struct bare_shunt *bs = *bs_pp;
-
-			bs->why = why;
-			bs->policy_prio = policy_prio;
-			bs->said = said3(&null_host, htonl(new_shunt_spi), &ip_protocol_internal);
-			bs->count = 0;
-			bs->last_activity = mononow();
-			dbg_bare_shunt("change", bs);
-		} else {
-			/* delete pluto bare shunt */
-			free_bare_shunt(bs_pp);
-		}
-		return true;
-	} else {
-		struct bare_shunt **bs_pp = bare_shunt_ptr(
-			&this_client,
-			&that_client,
-			transport_proto);
-
-		free_bare_shunt(bs_pp);
-		llog(RC_LOG, logger,
-			    "raw_eroute() to op='%s' with transport_proto='%d' kernel shunt failed - deleting from pluto shunt table",
-			    repl ? "replace" : "delete",
-			    transport_proto);
-		return false;
-	}
-}
-
-bool replace_bare_shunt(const ip_address *src, const ip_address *dst,
+bool replace_bare_shunt(const ip_address *src_address, const ip_address *dst_address,
 			policy_prio_t policy_prio,	/* of replacing shunt*/
 			ipsec_spi_t cur_shunt_spi,	/* in host order! */
 			ipsec_spi_t new_shunt_spi,	/* in host order! */
 			int transport_proto,
-			const char *why,
-			struct logger *logger)
+			const char *why, struct logger *logger)
 {
-	return fiddle_bare_shunt(src, dst, policy_prio, cur_shunt_spi, new_shunt_spi,
-				 true, transport_proto, why, logger);
+	const struct ip_info *afi = address_type(src_address);
+	passert(afi == address_type(dst_address));
+	const ip_protocol *protocol = protocol_by_ipproto(transport_proto);
+	/* ports? assumed wide? */
+	ip_selector src = selector_from_address_protocol(src_address, protocol);
+	ip_selector dst = selector_from_address_protocol(dst_address, protocol);
+
+	selectors_buf sb;
+	dbg("replace bare shunt %s for %s",
+	    str_selectors(&src, &dst, &sb), why);
+
+	/*
+	 * ??? this comment might be obsolete.
+	 *
+	 * If the transport protocol is not the wildcard (0), then we
+	 * need to look for a host<->host shunt, and replace that with
+	 * the shunt spi, and then we add a %HOLD for what was there
+	 * before.
+	 *
+	 * This is at odds with !repl, which should delete things.
+	 */
+
+	const ip_address null_host = afi->any_address;
+	bool ok = raw_eroute(&null_host, &src, &null_host, &dst,
+			     htonl(cur_shunt_spi), htonl(new_shunt_spi),
+			     &ip_protocol_internal, transport_proto,
+			     ET_INT, null_proto_info,
+			     deltatime(SHUNT_PATIENCE),
+			     0, /* we don't know connection for priority yet */
+			     NULL, /* sa_marks */
+			     0 /* xfrm interface id */,
+			     ERO_REPLACE, why, NULL, logger);
+	if (!ok) {
+		llog(RC_LOG, logger,
+		     "replace kernel shunt %s failed - deleting from pluto shunt table",
+		     str_selectors_sensitive(&src, &dst, &sb));
+	}
+
+	/*
+	 * We can have proto mismatching acquires with xfrm - this is
+	 * a bad workaround.
+	 *
+	 * ??? what is the nature of those mismatching acquires?
+	 *
+	 * XXX: for instance, when whack initiates an OE connection.
+	 * There is no kernel-acquire shunt to remove.
+	 */
+	struct bare_shunt **bs_pp = bare_shunt_ptr(&src, &dst, transport_proto, why);
+	/* passert(bs_pp != NULL); */
+	if (bs_pp == NULL) {
+		selectors_buf sb;
+		llog(RC_LOG, logger,
+		     "can't find expected bare shunt to %s: %s",
+		     ok ? "replace" : "delete",
+		     str_selectors_sensitive(&src, &dst, &sb));
+		return ok;
+	}
+
+	if (ok) {
+		/*
+		 * change over to new bare eroute ours, peers,
+		 * transport_proto are the same.
+		 */
+		struct bare_shunt *bs = *bs_pp;
+		bs->why = why;
+		bs->policy_prio = policy_prio;
+		bs->said = said3(&null_host, htonl(new_shunt_spi), &ip_protocol_internal);
+		bs->count = 0;
+		bs->last_activity = mononow();
+		dbg_bare_shunt("replace", bs);
+	} else {
+		free_bare_shunt(bs_pp);
+	}
+
+	return ok;
 }
 
-bool delete_bare_shunt(const ip_address *src, const ip_address *dst,
+bool delete_bare_shunt(const ip_address *src_address,
+		       const ip_address *dst_address,
 		       int transport_proto, ipsec_spi_t cur_shunt_spi,
-		       const char *why,
-		       struct logger *logger)
+		       bool skip_xfrm_raw_eroute_delete,
+		       const char *why, struct logger *logger)
 {
-	return fiddle_bare_shunt(src, dst, BOTTOM_PRIO, cur_shunt_spi, SPI_PASS /* unused */,
-				 false, transport_proto, why, logger);
+	const struct ip_info *afi = address_type(src_address);
+	pexpect(afi == address_type(dst_address));
+	const ip_protocol *protocol = protocol_by_ipproto(transport_proto);
+	/* port? assumed wide? */
+	ip_selector src = selector_from_address_protocol(src_address, protocol);
+	ip_selector dst = selector_from_address_protocol(dst_address, protocol);
+
+	bool ok;
+	if (kernel_ops->type == USE_XFRM && skip_xfrm_raw_eroute_delete) {
+		selectors_buf sb;
+		llog(RC_LOG, logger, "deleting bare shunt %s from pluto shunt table",
+		     str_selectors_sensitive(&src, &dst, &sb));
+		ok = true; /* always succeed */
+	} else {
+		selectors_buf sb;
+		dbg("deleting bare shunt %s from kernel for %s",
+		    str_selectors(&src, &dst, &sb), why);
+		const ip_address null_host = afi->any_address;
+		/* assume low code logged action */
+		ok = raw_eroute(&null_host, &src, &null_host, &dst,
+				htonl(cur_shunt_spi), htonl(SPI_PASS),
+				&ip_protocol_internal,
+				transport_proto,
+				ET_INT, null_proto_info,
+				deltatime(SHUNT_PATIENCE),
+				0, /* we don't know connection for priority yet */
+				NULL, /* sa_marks */
+				0 /* xfrm interface id */,
+				ERO_DELETE, why, NULL, logger);
+		if (!ok) {
+			/* did/should kernel log this? */
+			selectors_buf sb;
+			llog(RC_LOG, logger,
+			     "delete kernel shunt %s failed - deleting from pluto shunt table",
+			     str_selectors_sensitive(&src, &dst, &sb));
+		}
+	}
+
+	/*
+	 * We can have proto mismatching acquires with xfrm - this is
+	 * a bad workaround.
+	 *
+	 * ??? what is the nature of those mismatching acquires?
+	 *
+	 * XXX: for instance, when whack initiates an OE connection.
+	 * There is no kernel-acquire shunt to remove.
+	 */
+
+	struct bare_shunt **bs_pp = bare_shunt_ptr(&src, &dst, transport_proto, why);
+	if (bs_pp == NULL) {
+		selectors_buf sb;
+		llog(RC_LOG, logger,
+		     "can't find expected bare shunt to delete: %s",
+		     str_selectors_sensitive(&src, &dst, &sb));
+		return ok;
+	}
+
+	free_bare_shunt(bs_pp);
+	return ok;
 }
 
 bool eroute_connection(const struct spd_route *sr,
@@ -1522,9 +1552,7 @@ bool eroute_connection(const struct spd_route *sr,
 		peer = address_any(address_type(&peer));
 
 	if (sr->this.has_cat) {
-		ip_subnet client;
-
-		endtosubnet(&sr->this.host_addr, &client, HERE);
+		ip_subnet client = subnet_from_address(&sr->this.host_addr);
 		bool t = raw_eroute(&sr->this.host_addr, &client,
 				    &peer, &sr->that.client,
 				    cur_spi,
@@ -1602,7 +1630,8 @@ bool assign_holdpass(const struct connection *c,
 		 * Although %hold or %pass is appropriately broad, it will
 		 * no longer be bare so we must ditch it from the bare table
 		 */
-		struct bare_shunt **old = bare_shunt_ptr(&sr->this.client, &sr->that.client, sr->this.protocol);
+		struct bare_shunt **old = bare_shunt_ptr(&sr->this.client, &sr->that.client,
+							 sr->this.protocol, "assign_holdpass");
 
 		if (old == NULL) {
 			/* ??? should this happen?  It does. */
@@ -1658,8 +1687,10 @@ bool assign_holdpass(const struct connection *c,
 		if (!delete_bare_shunt(src, dst,
 				       transport_proto,
 				       (c->policy & POLICY_NEGO_PASS) ? SPI_PASS : SPI_HOLD,
-				       (c->policy & POLICY_NEGO_PASS) ? "delete narrow %pass" :
-				       "delete narrow %hold", c->logger)) {
+				       /*skip_xfrm_raw_eroute_delete?*/false,
+				       ((c->policy & POLICY_NEGO_PASS) ? "delete narrow %pass" :
+					"delete narrow %hold"),
+				       c->logger)) {
 			dbg("assign_holdpass() delete_bare_shunt() succeeded");
 		} else {
 			llog(RC_LOG, c->logger,
@@ -1781,9 +1812,6 @@ static bool setup_half_ipsec_sa(struct state *st, bool inbound)
 		dst = c->spd.that.host_addr;
 		dst_client = c->spd.that.client;
 	}
-	/* XXX: code is stuffing an endpoint in .host_addr */
-	src = strip_endpoint(&src, HERE);
-	dst = strip_endpoint(&dst, HERE);
 
 	/*
 	 * mode: encapsulation mode called for
@@ -1821,6 +1849,14 @@ static bool setup_half_ipsec_sa(struct state *st, bool inbound)
 		.outif = -1,
 		.sec_label = c->spd.this.sec_label /* assume connection outlive their kernel_sa's */
 	};
+	if (st->st_acquired_sec_label.len != 0) {
+			said_boilerplate.sec_label.ptr = st->st_acquired_sec_label.ptr;
+			said_boilerplate.sec_label.len = st->st_acquired_sec_label.len;
+	}
+	if (st->st_seen_sec_label.len != 0) {
+			said_boilerplate.sec_label.ptr = st->st_seen_sec_label.ptr;
+			said_boilerplate.sec_label.len = st->st_seen_sec_label.len;
+	}
 
 	inner_spi = SPI_PASS;
 	if (mode == ENCAPSULATION_MODE_TUNNEL) {
@@ -2368,16 +2404,15 @@ static bool teardown_half_ipsec_sa(struct state *st, bool inbound)
 	 * We point effective_that_host_address to the appropriate address.
 	 */
 
-	const ip_address *effective_that_host_addr = &c->spd.that.host_addr;
-
-	if (!sameaddr(&st->st_remote_endpoint, effective_that_host_addr) &&
+	ip_address effective_remote_address = c->spd.that.host_addr;
+	if (!endpoint_address_eq(&st->st_remote_endpoint, &effective_remote_address) &&
 	    address_is_specified(&c->temp_vars.redirect_ip)) {
-		effective_that_host_addr = &st->st_remote_endpoint;
+		effective_remote_address = endpoint_address(&st->st_remote_endpoint);
 	}
 
 	/* ??? CLANG 3.5 thinks that c might be NULL */
 	if (inbound && c->spd.eroute_owner == SOS_NOBODY &&
-	    !raw_eroute(effective_that_host_addr,
+	    !raw_eroute(&effective_remote_address,
 			&c->spd.that.client,
 			&c->spd.this.host_addr,
 			&c->spd.this.client,
@@ -2445,12 +2480,12 @@ static bool teardown_half_ipsec_sa(struct state *st, bool inbound)
 
 		if (inbound) {
 			spi = protos[i].info->our_spi;
-			src = effective_that_host_addr;
+			src = &effective_remote_address;
 			dst = &c->spd.this.host_addr;
 		} else {
 			spi = protos[i].info->attrs.spi;
 			src = &c->spd.this.host_addr;
-			dst = effective_that_host_addr;
+			dst = &effective_remote_address;
 		}
 
 		result &= del_spi(spi, proto, src, dst, st->st_logger);
@@ -2698,14 +2733,29 @@ bool route_and_eroute(struct connection *c,
 		      struct state *st/*can be NULL*/,
 		      struct logger *logger/*st or c */)
 {
-	dbg("route_and_eroute() for proto %d, and source port %d dest port %d",
+	selectors_buf sb;
+	dbg("route_and_eroute() for %s; proto %d, and source port %d dest port %d sec_label",
+	    str_selectors(&sr->this.client, &sr->that.client, &sb),
 	    sr->this.protocol, sr->this.port, sr->that.port);
+#if 0
+	/* XXX: apparently not so */
+	pexpect(sr->this.client.addr.ipproto == sr->this.protocol);
+	pexpect(sr->that.client.addr.ipproto == sr->that.protocol);
+	pexpect(sr->this.client.addr.hport == sr->this.port);
+	pexpect(sr->that.client.addr.hport == sr->that.port);
+#endif
+
+	/* XXX: ... so make it so */
 	update_selector_hport(&sr->this.client, sr->this.port);
 	update_selector_hport(&sr->that.client, sr->that.port);
+#if 0
+	sr->this.client.addr.ipproto = sr->this.protocol;
+	sr->that.client.addr.ipproto = sr->that.protocol;
+#endif
 
 	struct spd_route *esr, *rosr;
-	struct connection *ero,
-		*ro = route_owner(c, sr, &rosr, &ero, &esr);	/* who, if anyone, owns our eroute? */
+	struct connection *ero;
+	struct connection *ro = route_owner(c, sr, &rosr, &ero, &esr);	/* who, if anyone, owns our eroute? */
 
 	dbg("route_and_eroute with c: %s (next: %s) ero:%s esr:{%p} ro:%s rosr:{%p} and state: #%lu",
 	    c->name,
@@ -2721,9 +2771,11 @@ bool route_and_eroute(struct connection *c,
 	/* we should look for dest port as well? */
 	/* ports are now switched to the ones in this.client / that.client ??????? */
 	/* but port set is sr->this.port and sr.that.port ! */
-	struct bare_shunt **bspp = (ero == NULL) ?
-		bare_shunt_ptr(&sr->this.client, &sr->that.client, sr->this.protocol) :
-		NULL;
+	struct bare_shunt **bspp = ((ero == NULL) ? bare_shunt_ptr(&sr->this.client,
+								   &sr->that.client,
+								   sr->this.protocol,
+								   "route and eroute") :
+				    NULL);
 
 	/* install the eroute */
 
@@ -3264,29 +3316,25 @@ bool get_sa_info(struct state *st, bool inbound, deltatime_t *ago /* OUTPUT */)
 		return false;
 	}
 
-	const ip_address *src, *dst;
-	ipsec_spi_t spi;
-	bool redirected = false;
-	ip_address tmp_ip = {
-		.hport = 0,
-		.version = 0
-	};
-
 	/*
-	 * if we were redirected (using the REDIRECT
-	 * mechanism), change
-	 * spd.that.host_addr temporarily, we reset
-	 * it back later
+	 * If we were redirected (using the REDIRECT mechanism),
+	 * change spd.that.host_addr temporarily, we reset it back
+	 * later.
 	 */
-	if (!sameaddr(&st->st_remote_endpoint, &c->spd.that.host_addr) &&
+	bool redirected = false;
+	ip_address tmp_host_addr = unset_address;
+	unsigned tmp_host_port = 0;
+	if (!endpoint_address_eq(&st->st_remote_endpoint, &c->spd.that.host_addr) &&
 	    address_is_specified(&c->temp_vars.redirect_ip)) {
 		redirected = true;
-		tmp_ip = c->spd.that.host_addr;
-		tmp_ip.version = c->spd.that.host_addr.version;
-		tmp_ip.hport = c->spd.that.host_addr.hport;
-		c->spd.that.host_addr = st->st_remote_endpoint;
+		tmp_host_addr = c->spd.that.host_addr;
+		tmp_host_port = c->spd.that.host_port; /* XXX: needed? */
+		c->spd.that.host_addr = endpoint_address(&st->st_remote_endpoint);
+		c->spd.that.host_port = endpoint_hport(&st->st_remote_endpoint);
 	}
 
+	const ip_address *src, *dst;
+	ipsec_spi_t spi;
 	if (inbound) {
 		src = &c->spd.that.host_addr;
 		dst = &c->spd.this.host_addr;
@@ -3339,8 +3387,10 @@ bool get_sa_info(struct state *st, bool inbound, deltatime_t *ago /* OUTPUT */)
 			*ago = monotimediff(mononow(), p2->peer_lastused);
 	}
 
-	if (redirected)
-		c->spd.that.host_addr = tmp_ip;
+	if (redirected) {
+		c->spd.that.host_addr = tmp_host_addr;
+		c->spd.that.host_port = tmp_host_port;
+	}
 
 	return true;
 }
@@ -3393,7 +3443,10 @@ bool orphan_holdpass(const struct connection *c, struct spd_route *sr,
 		/* are we replacing a bare shunt ? */
 		update_selector_hport(&sr->this.client, sr->this.port);
 		update_selector_hport(&sr->that.client, sr->that.port);
-		struct bare_shunt **old = bare_shunt_ptr(&sr->this.client, &sr->that.client, sr->this.protocol);
+		struct bare_shunt **old = bare_shunt_ptr(&sr->this.client,
+							 &sr->that.client,
+							 sr->this.protocol,
+							 "orphan holdpass");
 
 		if (old != NULL) {
 			free_bare_shunt(old);
@@ -3465,12 +3518,13 @@ static void expire_bare_shunts(struct logger *logger, bool all)
 					}
 				}
 			}
-			if (!delete_bare_shunt(&bsp->our_client.addr, &bsp->peer_client.addr,
+			ip_address our_addr = selector_prefix(&bsp->our_client);
+			ip_address peer_addr = selector_prefix(&bsp->peer_client);
+			if (!delete_bare_shunt(&our_addr, &peer_addr,
 					       bsp->transport_proto,
 					       ntohl(bsp->said.spi),
-					       (bsp->from_cn == NULL ? "expire_bare_shunt" :
-						"IGNORE_ON_XFRM: expire_bare_shunt"),
-					       logger)) {
+					       /*skip_xfrm_raw_eroute_delete?*/(bsp->from_cn != NULL),
+					       "expire_bare_shunt", logger)) {
 				llog(RC_LOG_SERIOUS, logger,
 					    "failed to delete bare shunt");
 			}

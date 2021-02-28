@@ -70,7 +70,7 @@ static bool parse_secctx_attr(pb_stream *pbs UNUSED, struct state *st)
 #include "security_selinux.h"
 #include "labeled_ipsec.h"
 #include <linux/xfrm.h> /* for XFRM_SC_DOI_LSM and XFRM_SC_ALG_SELINUX */
-static bool parse_secctx_attr(pb_stream *pbs, struct state *st)
+static bool parse_secctx_attr(struct pbs_in *pbs, struct state *st)
 {
 	diag_t d;
 
@@ -83,50 +83,59 @@ static bool parse_secctx_attr(pb_stream *pbs, struct state *st)
 		return false;
 	}
 
-	if (pbs_left(pbs) != uctx.ctx.ctx_len) {
+	/*
+	 * XXX: this and the IKEv2 equivalent have a lot in common.
+	 */
+	shunk_t sec_label = pbs_in_left_as_shunk(pbs);
+	if (sec_label.len != uctx.ctx.ctx_len) {
 		/* ??? should we ignore padding? */
 		log_state(RC_LOG_SERIOUS, st,
-			  "IPsec Security Label length mismatch (length=%u; packet space = %u)",
-			  uctx.ctx.ctx_len, (unsigned)pbs_left(pbs));
-		return FALSE;
+			  "IPsec Security Label length mismatch (length=%u; packet space = %zu)",
+			  uctx.ctx.ctx_len, sec_label.len);
+		return false;
 	}
 
-	if (uctx.ctx.ctx_len > MAX_SECCTX_LEN) {
+	if (sec_label.len > MAX_SECCTX_LEN) {
 		log_state(RC_LOG_SERIOUS, st,
-			  "IPsec Security Label too long (%u > %u)",
-			  uctx.ctx.ctx_len, MAX_SECCTX_LEN);
-		return FALSE;
+			  "IPsec Security Label too long (%zu > %u)",
+			  sec_label.len, MAX_SECCTX_LEN);
+		return false;
 	}
 
-	if (st->st_seen_sec_label.len != 0) {
-		dbg("already received IPsec Security Label in responder state: updating st_seen_sec_label");
-		free_chunk_content(&st->st_seen_sec_label);
-	} 
-	st->st_seen_sec_label.ptr = alloc_bytes(uctx.ctx.ctx_len, "st_seen_sec_label");
-	st->st_seen_sec_label.len = uctx.ctx.ctx_len;
-
-	d = pbs_in_raw(pbs, st->st_seen_sec_label.ptr, uctx.ctx.ctx_len, "sec_label from pbs");
-	if (d != NULL) {
-		log_diag(RC_LOG, st->st_logger, &d, "%s", "");
-		return FALSE;
+	if (hunk_strnlen(sec_label) + 1 != sec_label.len) {
+		llog(RC_LOG, st->st_logger, "security label is not NUL terminated");
+		return false;
 	}
 
-	dbg("received sec_label:%.*s", (int)st->st_seen_sec_label.len, st->st_seen_sec_label.ptr);
-
-	if (c->spd.this.sec_label.ptr == NULL) {
+	if (c->spd.this.sec_label.len == 0) {
 		log_state(RC_LOG_SERIOUS, st,
 			  "received IPsec Security Label on connection not configured with labeled ipsec");
-		return FALSE;
-	} else if (hunk_eq(st->st_seen_sec_label, c->spd.this.sec_label)) {
-		dbg("connection security context IPsec Security Label verification succeeded");
-	} else {
-		log_state(RC_LOG_SERIOUS, st,
-			  "received IPsec Security Label '%.*s' mismatches our configured security label %.*s",
-			(int)st->st_seen_sec_label.len, st->st_seen_sec_label.ptr,
-			(int)c->spd.this.sec_label.len, c->spd.this.sec_label.ptr);
-		return FALSE;
+		return false;
 	}
-	return TRUE;
+
+	if (!within_range(sec_label.ptr, /* we ensured NUL termination above */
+			  (const char *)c->spd.this.sec_label.ptr,  /* we ensured NUL termination earlier? */
+			  st->st_logger)) {
+		LLOG_JAMBUF(RC_LOG_SERIOUS, st->st_logger, buf) {
+			jam(buf, "received IPsec Security Label '");
+			jam_sanitized_bytes(buf, sec_label.ptr,
+					    sec_label.len-1/*drop'\0'*/);
+			jam(buf, "' not within range of our configured security label '");
+			jam_sanitized_bytes(buf, c->spd.this.sec_label.ptr,
+					    c->spd.this.sec_label.len-1/*drop'\0'*/);
+			jam(buf, "'");
+		}
+		return false;
+	}
+
+	/* free old when needed */
+	free_chunk_content(&st->st_seen_sec_label);
+	st->st_seen_sec_label = clone_hunk(sec_label, "st_seen_sec_label");
+	if (DBGP(DBG_BASE)) {
+		DBG_dump_hunk("connection security context IPsec Security Label verification succeeded with:",
+			      st->st_seen_sec_label);
+	}
+	return true;
 }
 #endif
 
@@ -225,11 +234,11 @@ static bool ikev1_verify_esp(const struct connection *c,
 		llog(RC_LOG_SERIOUS, logger,
 			    "kernel algorithm does not like: %s key_len %u is incorrect",
 			    ta->ta_encrypt->common.fqn, ta->enckeylen);
-		endpoint_buf epb;
+		address_buf epb;
 		llog(RC_LOG_SERIOUS, logger,
 			    "unsupported ESP Transform %s from %s",
 			    ta->ta_encrypt->common.fqn,
-			    str_sensitive_endpoint(&c->spd.that.host_addr, &epb));
+			    str_address_sensitive(&c->spd.that.host_addr, &epb));
 		return false; /* try another */
 	}
 
@@ -510,8 +519,9 @@ struct db_sa *v1_kernel_alg_makedb(lset_t policy,
 	if (proposals.p == NULL) {
 		lset_t pm = policy & (POLICY_ENCRYPT | POLICY_AUTHENTICATE);
 
+		policy_buf pb;
 		dbg("empty esp_info, returning defaults for %s",
-		    bitnamesof(sa_policy_bit_names, pm));
+		    str_policy(pm, &pb));
 
 		/* make copy, to keep from freeing the static policies */
 		const struct db_sa *db = &ipsec_sadb[pm >> POLICY_IPSEC_SHIFT];
@@ -1262,12 +1272,22 @@ bool ikev1_out_sa(pb_stream *outs,
 
 #ifdef HAVE_LABELED_IPSEC
 					if (c->spd.this.sec_label.len != 0) {
+						chunk_t out_label = c->spd.this.sec_label;
+
+						if (st->st_acquired_sec_label.len != 0) {
+							out_label = st->st_acquired_sec_label;
+						} else {
+							if (st->st_seen_sec_label.len !=0)
+								out_label = st->st_seen_sec_label;
+						}
+
 						pb_stream val_pbs;
 						struct sec_ctx uctx = {
 							.ctx_doi = XFRM_SC_DOI_LSM,
 							.ctx_alg = XFRM_SC_ALG_SELINUX,
-							.ctx_len = c->spd.this.sec_label.len
+							.ctx_len = out_label.len
 						};
+
 
 						struct isakmp_attribute attr = {
 							.isaat_af_type = secctx_attr_type |
@@ -1282,8 +1302,7 @@ bool ikev1_out_sa(pb_stream *outs,
 								&sec_ctx_desc,
 								&val_pbs,
 								NULL) ||
-						    !out_raw(c->spd.this.sec_label.ptr,
-							     c->spd.this.sec_label.len, &val_pbs,
+						    !out_raw(out_label.ptr, out_label.len, &val_pbs,
 							     " variable length sec_label"))
 							goto fail;
 
@@ -1653,8 +1672,9 @@ notification_t parse_isakmp_sa_body(pb_stream *sa_pbs,		/* body of input SA Payl
 	}
 
 	if (ipsecdoisit != SIT_IDENTITY_ONLY) {
+		lset_buf lb;
 		log_state(RC_LOG_SERIOUS, st, "unsupported IPsec DOI situation (%s)",
-			  bitnamesof(sit_bit_names, ipsecdoisit));
+			  str_lset(&sit_bit_names, ipsecdoisit, &lb));
 		/* XXX Could send notification back */
 		return SITUATION_NOT_SUPPORTED;	/* reject whole SA */
 	}
@@ -2135,9 +2155,10 @@ rsasig_common:
 					 LELEM(OAKLEY_GROUP_DESCRIPTION));
 
 				if (missing) {
+					lset_buf lb;
 					log_state(RC_LOG_SERIOUS, st,
 						  "missing mandatory attribute(s) %s in Oakley Transform %u",
-						  bitnamesof(oakley_attr_bit_names, missing),
+						  str_lset(&oakley_attr_bit_names, missing, &lb),
 						  trans.isat_transnum);
 					return BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
 				}
@@ -2561,21 +2582,30 @@ static bool parse_ipsec_transform(struct isakmp_transform *trans,
 			switch (val) {
 			case ENCAPSULATION_MODE_TUNNEL:
 			case ENCAPSULATION_MODE_TRANSPORT:
+			{
+				lset_buf lb;
 				dbg("NAT-T non-encap: Installing IPsec SA without ENCAP, st->hidden_variables.st_nat_traversal is %s",
-				    bitnamesof(natt_bit_names, st->hidden_variables.st_nat_traversal));
+				    str_lset(&natt_method_names, st->hidden_variables.st_nat_traversal, &lb));
 				break;
+			}
 
 			case ENCAPSULATION_MODE_UDP_TRANSPORT_DRAFTS:
 			case ENCAPSULATION_MODE_UDP_TUNNEL_DRAFTS:
+			{
+				lset_buf lb;
 				dbg("NAT-T draft: Installing IPsec SA with ENCAP, st->hidden_variables.st_nat_traversal is %s",
-				    bitnamesof(natt_bit_names, st->hidden_variables.st_nat_traversal));
+				    str_lset(&natt_method_names, st->hidden_variables.st_nat_traversal, &lb));
 				break;
+			}
 
 			case ENCAPSULATION_MODE_UDP_TRANSPORT_RFC:
 			case ENCAPSULATION_MODE_UDP_TUNNEL_RFC:
+			{
+				lset_buf lb;
 				dbg("NAT-T RFC: Installing IPsec SA with ENCAP, st->hidden_variables.st_nat_traversal is %s",
-				    bitnamesof(natt_bit_names, st->hidden_variables.st_nat_traversal));
+				    str_lset(&natt_method_names, st->hidden_variables.st_nat_traversal, &lb));
 				break;
+			}
 
 			default:
 				/* should already be filtered out by enum checker */
@@ -2834,8 +2864,9 @@ notification_t parse_ipsec_sa_body(pb_stream *sa_pbs,           /* body of input
 	}
 
 	if (ipsecdoisit != SIT_IDENTITY_ONLY) {
+		lset_buf lb;
 		log_state(RC_LOG_SERIOUS, st, "unsupported IPsec DOI situation (%s)",
-			  bitnamesof(sit_bit_names, ipsecdoisit));
+			  str_lset(&sit_bit_names, ipsecdoisit, &lb));
 		/* XXX Could send notification back */
 		return SITUATION_NOT_SUPPORTED;	/* reject whole SA */
 	}
@@ -3198,7 +3229,7 @@ notification_t parse_ipsec_sa_body(pb_stream *sa_pbs,           /* body of input
 					    !ah_seen) {
 						LSWDBGP(DBG_BASE, buf) {
 							jam_string(buf, "ESP from ");
-							jam_endpoint(buf, &c->spd.that.host_addr);
+							jam_address(buf, &c->spd.that.host_addr);
 							jam_string(buf, " must either have AUTH or be combined with AH");
 						}
 						continue; /* try another */
@@ -3244,13 +3275,12 @@ notification_t parse_ipsec_sa_body(pb_stream *sa_pbs,           /* body of input
 			int tn;
 
 			if (!(st->st_policy & POLICY_COMPRESS)) {
-				ipstr_buf b;
-				char cib[CONN_INST_BUF];
-
+				address_buf b;
+				connection_buf cib;
 				log_state(RC_LOG, st,
-					  "compression proposed by %s, but policy for \"%s\"%s forbids it",
-					  ipstr(&c->spd.that.host_addr, &b),
-					  c->name, fmt_conn_instance(c, cib));
+					  "compression proposed by %s, but policy for "PRI_CONNECTION" forbids it",
+					  str_address(&c->spd.that.host_addr, &b),
+					  pri_connection(c, &cib));
 				return BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
 			}
 

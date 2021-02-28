@@ -247,36 +247,15 @@ static void free_host_pair(struct host_pair **hp, where_t where)
 	*hp = NULL;
 }
 
-/* find head of list of connections with this pair of hosts */
-struct connection *find_host_pair_connections(const ip_address *myaddr,
-					      const ip_address *peer_addr)
-{
-	struct host_pair *hp = find_host_pair(myaddr, peer_addr);
-
-#if 0
-	address_buf bm, bh;
-	connection_buf ci;
-	dbg("find_host_pair_conn: %s:%d %s:%d -> hp:%s%s",
-	    str_address(myaddr, &bm), myport,
-	    peer_addr != NULL ? str_address(peer_addr, &bh) : "%any",
-	    peer_port,
-	    hp != NULL && hp->connections != NULL ?
-	    hp->connections->name : "none",
-	    hp != NULL && hp->connections != NULL ?
-	    str_conn_instance(hp->connections, ci) : ""));
-#endif
-
-	return hp == NULL ? NULL : hp->connections;
-}
-
 struct connection *next_host_pair_connection(const ip_address *local,
 					     const ip_address *remote,
 					     struct connection **next,
+					     bool first,
 					     where_t where)
 {
 	/* for moment just wrap above; should merge */
 	struct connection *c;
-	if (*next == NULL) {
+	if (first) {
 		address_buf lb, rb;
 		dbg("FOR_EACH_HOST_PAIR_CONNECTION(%s->%s) in "PRI_WHERE,
 		    str_address(local, &lb), str_address(remote, &rb),
@@ -482,7 +461,7 @@ void update_host_pairs(struct connection *c)
 			 * client info
 			 */
 			if (!d->spd.that.has_client) {
-				endtosubnet(&new_addr, &d->spd.that.client, HERE);
+				d->spd.that.client = selector_from_address(&new_addr);
 			}
 
 			d->spd.that.host_addr = new_addr;
@@ -550,7 +529,7 @@ void check_orientations(void)
 				 * the port logic?
 				 */
 				if (sameaddr(&hp->remote,
-					     &i->local_endpoint)) {
+					     &i->ip_dev->id_address)) {
 					/*
 					 * bad news: the whole chain
 					 * of connections hanging off
@@ -609,23 +588,35 @@ void check_orientations(void)
  * For all bits in policy_exact mask, the req_policy
  * and connection's policy must be equal.  Likely candidates:
  * - XAUTH (POLICY_XAUTH)
- * - kind of IKEV1 (POLICY_AGGRESSIVE | POLICY_IKEV1_ALLOW)
+ * - kind of IKEV1 (POLICY_AGGRESSIVE)
  * These should only be used if the caller actually knows
  * the exact value and has included it in req_policy.
  */
-struct connection *find_host_connection(const ip_endpoint *local,
-					const ip_endpoint *remote,
+struct connection *find_host_connection(enum ike_version ike_version,
+					const ip_endpoint *local_endpoint,
+					const ip_endpoint *remote_endpoint,
 					lset_t req_policy, lset_t policy_exact_mask)
 {
 	endpoint_buf lb;
 	endpoint_buf rb;
-	dbg("find_host_connection local=%s remote=%s policy=%s but ignoring ports",
-	    str_endpoint(local, &lb), str_endpoint(remote, &rb),
-	    bitnamesof(sa_policy_bit_names, req_policy));
+	policy_buf pb;
+	dbg("find_host_connection %s local=%s remote=%s policy=%s but ignoring ports",
+	    enum_name(&ike_version_names, ike_version),
+	    str_endpoint(local_endpoint, &lb),
+	    str_endpoint(remote_endpoint, &rb),
+	    str_policy(req_policy, &pb));
 
-	struct connection *c =
-		find_next_host_connection(find_host_pair_connections(local, remote),
-					  req_policy, policy_exact_mask);
+	/* strip port */
+	ip_address local_address = endpoint_address(local_endpoint);
+	ip_address remote_address = endpoint_address(remote_endpoint);/*could return unset OR any*/
+	struct host_pair *hp = find_host_pair(&local_address, &remote_address);
+	if (hp == NULL) {
+		return NULL;
+	}
+
+	/* XXX: don't be fooled by "next", the search includes hp->connections */
+	struct connection *c = find_next_host_connection(ike_version, hp->connections,
+							 req_policy, policy_exact_mask);
 	/*
 	 * This could be a shared IKE SA connection, in which case
 	 * we prefer to find the connection that has the IKE SA
@@ -636,8 +627,8 @@ struct connection *find_host_connection(const ip_endpoint *local,
 	 */
 	for (struct connection *candidate = c;
 	     candidate != NULL;
-	     candidate = find_next_host_connection(candidate->hp_next, req_policy,
-						   policy_exact_mask)) {
+	     candidate = find_next_host_connection(ike_version, candidate->hp_next,
+						   req_policy, policy_exact_mask)) {
 		if (candidate->newest_isakmp_sa != SOS_NOBODY)
 			return candidate;
 	}
@@ -645,16 +636,18 @@ struct connection *find_host_connection(const ip_endpoint *local,
 	return c;
 }
 
-struct connection *find_next_host_connection(
-	struct connection *c,
-	lset_t req_policy, lset_t policy_exact_mask)
+struct connection *find_next_host_connection(enum ike_version ike_version,
+					     struct connection *c,
+					     lset_t req_policy, lset_t policy_exact_mask)
 {
+	policy_buf pb;
 	dbg("find_next_host_connection policy=%s",
-	    bitnamesof(sa_policy_bit_names, req_policy));
+	    str_policy(req_policy, &pb));
 
 	for (; c != NULL; c = c->hp_next) {
+		policy_buf fb;
 		dbg("found policy = %s (%s)",
-		    bitnamesof(sa_policy_bit_names, c->policy),
+		    str_policy(c->policy, &fb),
 		    c->name);
 
 		if (NEVER_NEGOTIATE(c->policy)) {
@@ -684,11 +677,14 @@ struct connection *find_next_host_connection(
 		/*
 		 * Success may require exact match of:
 		 * (1) XAUTH (POLICY_XAUTH)
-		 * (2) kind of IKEV1 (POLICY_AGGRESSIVE | POLICY_IKEV1_ALLOW)
+		 * (2) kind of IKEV1 (POLICY_AGGRESSIVE)
+		 * (3) IKE_VERSION
 		 * So if any bits are on in the exclusive OR, we fail.
 		 * Each of our callers knows what is known so specifies
 		 * the policy_exact_mask.
 		 */
+		if (c->ike_version != ike_version)
+			continue;
 		if ((req_policy ^ c->policy) & policy_exact_mask)
 			continue;
 
@@ -716,55 +712,62 @@ struct connection *find_next_host_connection(
 static struct connection *ikev2_find_host_connection(struct msg_digest *md,
 						     lset_t policy, bool *send_reject_response)
 {
-	const ip_endpoint *local = &md->iface->local_endpoint;
-	const ip_endpoint *remote = &md->sender;
+	const ip_endpoint *local_endpoint = &md->iface->local_endpoint;
+	const ip_endpoint *remote_endpoint = &md->sender;
+	/* just the adddress */
+	ip_address local_address = endpoint_address(local_endpoint);
+	ip_address remote_address = endpoint_address(remote_endpoint);
 
-	struct connection *c = find_host_connection(local, remote, policy, LEMPTY);
+	struct connection *c = find_host_connection(IKEv2, local_endpoint,
+						    remote_endpoint,
+						    policy, LEMPTY);
 	if (c == NULL) {
-		/* See if a wildcarded connection can be found.
-		 * We cannot pick the right connection, so we're making a guess.
-		 * All Road Warrior connections are fair game:
-		 * we pick the first we come across (if any).
-		 * If we don't find any, we pick the first opportunistic
+		/*
+		 * See if a wildcarded connection can be found.  We
+		 * cannot pick the right connection, so we're making a
+		 * guess.  All Road Warrior connections are fair game:
+		 * we pick the first we come across (if any).  If we
+		 * don't find any, we pick the first opportunistic
 		 * with the smallest subnet that includes the peer.
-		 * There is, of course, no necessary relationship between
-		 * an Initiator's address and that of its client,
-		 * but Food Groups kind of assumes one.
+		 * There is, of course, no necessary relationship
+		 * between an Initiator's address and that of its
+		 * client, but Food Groups kind of assumes one.
 		 */
-		{
-			struct connection *d = find_host_connection(local, NULL,
-								    policy, LEMPTY);
+		for (struct connection *d = find_host_connection(IKEv2, local_endpoint,
+								 &unset_endpoint,
+								 policy, LEMPTY);
+		     d != NULL; d = find_next_host_connection(IKEv2, d->hp_next, policy, LEMPTY)) {
+			if (d->kind == CK_GROUP) {
+				continue;
+			}
+			/*
+			 * Road Warrior: we have an instant winner.
+			 */
+			if (d->kind == CK_TEMPLATE && !(d->policy & POLICY_OPPORTUNISTIC)) {
+				c = d;
+				break;
+			}
+			/*
+			 * Opportunistic or Shunt: keep searching
+			 * selecting the tightest match.
+			 */
+			if (address_in_selector(&remote_address, &d->spd.that.client) &&
+			    (c == NULL || !selector_in_selector(&c->spd.that.client,
+								&d->spd.that.client))) {
 
-			while (d != NULL) {
-				if (d->kind == CK_GROUP) {
-					/* ignore */
-				} else {
-					if (d->kind == CK_TEMPLATE &&
-							!(d->policy & POLICY_OPPORTUNISTIC)) {
-						/* must be Road Warrior: we have a winner */
-						c = d;
-						break;
-					}
-
-					/* Opportunistic or Shunt: pick tightest match */
-					if (addrinsubnet(remote, &d->spd.that.client) &&
-							(c == NULL ||
-							 !subnetinsubnet(&c->spd.that.client,
-								 &d->spd.that.client))) {
-						c = d;
-					}
-				}
-				d = find_next_host_connection(d->hp_next,
-						policy, LEMPTY);
+				c = d;
+				/* keep looking */
 			}
 		}
+
 		if (c == NULL) {
 			endpoint_buf b;
+			policy_buf pb;
 			dbgl(md->md_logger,
 			     "%s message received on %s but no connection has been authorized with policy %s",
 			     enum_name(&ikev2_exchange_names, md->hdr.isa_xchg),
-			     str_endpoint(local, &b),
-			     bitnamesof(sa_policy_bit_names, policy));
+			     str_endpoint(local_endpoint, &b),
+			     str_policy(policy, &pb));
 			*send_reject_response = true;
 			return NULL;
 		}
@@ -775,7 +778,7 @@ static struct connection *ikev2_find_host_connection(struct msg_digest *md,
 			dbgl(md->md_logger,
 			     "%s message received on %s for "PRI_CONNECTION" with kind=%s dropped",
 			     enum_name(&ikev2_exchange_names, md->hdr.isa_xchg),
-			     str_endpoint(local, &b),
+			     str_endpoint(local_endpoint, &b),
 			     pri_connection(c, &cib),
 			     enum_name(&connection_kind_names, c->kind));
 			/*
@@ -801,13 +804,12 @@ static struct connection *ikev2_find_host_connection(struct msg_digest *md,
 		if (LIN(POLICY_OPPORTUNISTIC, c->policy) &&
 		    c->ike_version == IKEv2) {
 			dbgl(md->md_logger, "oppo_instantiate");
-			ip_address remote_addr = endpoint_address(remote);
-			c = oppo_instantiate(c, &remote_addr, &c->spd.that.id, &c->spd.this.host_addr, remote);
+			c = oppo_instantiate(c, &c->spd.that.id,
+					     &local_address, &remote_address);
 		} else {
 			/* regular roadwarrior */
 			dbgl(md->md_logger, "rw_instantiate");
-			ip_address remote_addr = endpoint_address(remote);
-			c = rw_instantiate(c, &remote_addr, NULL, NULL);
+			c = rw_instantiate(c, &remote_address, NULL, NULL);
 		}
 	} else {
 		/*
@@ -820,14 +822,12 @@ static struct connection *ikev2_find_host_connection(struct msg_digest *md,
 		if (c->kind == CK_TEMPLATE && c->spd.that.virt != NULL) {
 			dbgl(md->md_logger,
 			     "local endpoint has virt (vnet/vhost) set without wildcards - needs instantiation");
-			ip_address remote_addr = endpoint_address(remote);
-			c = rw_instantiate(c, &remote_addr, NULL, NULL);
+			c = rw_instantiate(c, &remote_address, NULL, NULL);
 		} else if ((c->kind == CK_TEMPLATE) &&
 				(c->policy & POLICY_IKEV2_ALLOW_NARROWING)) {
 			dbgl(md->md_logger,
 			     "local endpoint has narrowing=yes - needs instantiation");
-			ip_address remote_addr = endpoint_address(remote);
-			c = rw_instantiate(c, &remote_addr, NULL, NULL);
+			c = rw_instantiate(c, &remote_address, NULL, NULL);
 		}
 	}
 	return c;
@@ -855,7 +855,7 @@ struct connection *find_v2_host_pair_connection(struct msg_digest *md, lset_t *p
 		 * For instance, if an earlier search returns NULL but
 		 * clears SEND_REJECT_RESPONSE, that will be lost.
 		 */
-		*policy = policies[i] | POLICY_IKEV2_ALLOW;
+		*policy = policies[i];
 		*send_reject_response = true;
 		c = ikev2_find_host_connection(md, *policy,
 					       send_reject_response);
@@ -876,34 +876,36 @@ struct connection *find_v2_host_pair_connection(struct msg_digest *md, lset_t *p
 	passert(c != NULL);	/* (e != STF_OK) == (c == NULL) */
 
 	connection_buf ci;
+	policy_buf pb;
 	dbgl(md->md_logger,
 	     "found connection: "PRI_CONNECTION" with policy %s",
 	     pri_connection(c, &ci),
-	     bitnamesof(sa_policy_bit_names, *policy));
+	     str_policy(*policy, &pb));
 
 	/*
 	 * Did we overlook a type=passthrough foodgroup?
 	 */
-	{
-		struct connection *tmp = find_host_pair_connections(&md->iface->local_endpoint, NULL);
-
-		for (; tmp != NULL; tmp = tmp->hp_next) {
-			if ((tmp->policy & POLICY_SHUNT_MASK) != POLICY_SHUNT_TRAP &&
-			    tmp->kind == CK_INSTANCE &&
-			    addrinsubnet(&md->sender, &tmp->spd.that.client))
-			{
-				dbgl(md->md_logger,
-				     "passthrough conn %s also matches - check which has longer prefix match", tmp->name);
-
-				if (c->spd.that.client.maskbits  < tmp->spd.that.client.maskbits) {
-					dbgl(md->md_logger,
-					     "passthrough conn was a better match (%d bits versus conn %d bits) - suppressing NO_PROPSAL_CHOSEN reply",
-					     tmp->spd.that.client.maskbits,
-					     c->spd.that.client.maskbits);
-					return NULL;
-				}
-			}
+	FOR_EACH_HOST_PAIR_CONNECTION(&md->iface->ip_dev->id_address, NULL, tmp) {
+		if ((tmp->policy & POLICY_SHUNT_MASK) == POLICY_SHUNT_TRAP) {
+			continue;
 		}
+		if (tmp->kind != CK_INSTANCE) {
+			continue;
+		}
+		ip_address sender = endpoint_address(&md->sender);
+		if (!addrinsubnet(&sender, &tmp->spd.that.client)) {
+			continue;
+		}
+		dbgl(md->md_logger,
+		     "passthrough conn %s also matches - check which has longer prefix match", tmp->name);
+		if (c->spd.that.client.maskbits >= tmp->spd.that.client.maskbits) {
+			continue;
+		}
+		dbgl(md->md_logger,
+		     "passthrough conn was a better match (%d bits versus conn %d bits) - suppressing NO_PROPSAL_CHOSEN reply",
+		     tmp->spd.that.client.maskbits,
+		     c->spd.that.client.maskbits);
+		return NULL;
 	}
 	return c;
 }

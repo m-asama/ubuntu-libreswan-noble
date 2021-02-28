@@ -87,12 +87,13 @@ static void help(void)
 		"	[--client <subnet> \\\n"
 		"	[--clientprotoport <protocol>/<port>] \\\n"
 		"	[--dnskeyondemand] [--updown <updown>] \\\n"
-		"	[--psk] | [--rsasig] | [--rsa-sha1] | [--rsa-sha2] | [--rsa-sha2_256] | \\\n"
-		"		[--rsa-sha2_384 ] | [--rsa-sha2_512 ] | [ --auth-null] | \\\n"
-		"		[--auth-never] \\\n"
+		"	[--psk] | [--rsasig] | [--rsa-sha1] | [--rsa-sha2] | \\\n"
+		"		[--rsa-sha2_256] | [--rsa-sha2_384 ] | [--rsa-sha2_512 ] | \\\n"
+		"		[ --auth-null] | [--auth-never] \\\n"
 		"	[--encrypt] [--authenticate] [--compress] [--sha2-truncbug] \\\n"
 		"	[--ms-dh-downgrade] \\\n"
-		"	[--overlapip] [--tunnel] [--pfs] [--dns-match-id] [--allow-cert-without-san-id]\\\n"
+		"	[--overlapip] [--tunnel] [--pfs] \\\n"
+		"	[--allow-cert-without-san-id] [--dns-match-id] \\\n"
 		"	[--pfsgroup modp1024 | modp1536 | modp2048 | \\\n"
 		"		modp3072 | modp4096 | modp6144 | modp8192 \\\n"
 		"		dh22 | dh23 | dh24] \\\n"
@@ -137,7 +138,8 @@ static void help(void)
 		"	[--nflog-group <groupnum>] \\\n"
 		"	[--conn-mark <mark/mask>] [--conn-mark-in <mark/mask>] \\\n"
 		"	[--conn-mark-out <mark/mask>] \\\n"
-		"	[--vti-iface <iface> ] [--vti-routing] [--vti-shared] [--ipsec-interface <num>] \\\n"
+		"	[--ipsec-interface <num>] \\\n"
+		"	[--vti-iface <iface> ] [--vti-routing] [--vti-shared] \\\n"
 		"	[--initiateontraffic | --pass | --drop | --reject] \\\n"
 		"	[--failnone | --failpass | --faildrop | --failreject] \\\n"
 		"	[--negopass ] \\\n"
@@ -154,11 +156,16 @@ static void help(void)
 		"rekey: whack (--rekey-ike | --rekey-ipsec) \\\n"
 		"	--name <connection_name> [--asynchronous] \\\n"
 		"\n"
-		"active redirect: whack [--name <connection_name>] --redirect-to <ip-address(es)> \n"
+		"active redirect: whack [--name <connection_name>] \\\n"
+		"	--redirect-to <ip-address(es)> \n"
+		"\n"
+		"global redirect: whack --global-redirect yes|no|auto\n"
+		"	--global-redirect-to <ip-address, dns-domain, ..> \n"
 		"\n"
 		"opportunistic initiation: whack [--tunnelipv4 | --tunnelipv6] \\\n"
 		"	--oppohere <ip-address> --oppothere <ip-address> \\\n"
-		"	[-oppotproto <protocol>]\n"
+		"	--opposport <port> --oppodport <port> \\\n"
+		"	[--oppoproto <protocol>]\n"
 		"\n"
 		"delete: whack --delete --name <connection_name>\n"
 		"\n"
@@ -190,7 +197,7 @@ static void help(void)
 		"\n"
 		"purge: whack --purgeocsp\n"
 		"\n"
-		"reread: whack [--rereadsecrets] [--fetchcrls] [--rereadall]\n"
+		"reread: whack [--fetchcrls] [--rereadcerts] [--rereadsecrets] [--rereadall]\n"
 		"\n"
 		"status: whack [--status] | [--trafficstatus] | [--globalstatus] | \\\n"
 		"	[--clearstats] | [--shuntstatus] | [--fipsstatus] | [--briefstatus] \n"
@@ -304,6 +311,8 @@ enum option_enums {
 	OPT_REKEY_IPSEC,
 
 	OPT_ACTIVE_REDIRECT,
+	OPT_GLOBAL_REDIRECT,
+	OPT_GLOBAL_REDIRECT_TO,
 
 	OPT_DDOS_BUSY,
 	OPT_DDOS_UNLIMITED,
@@ -339,6 +348,7 @@ enum option_enums {
 	OPT_OPPO_HERE,
 	OPT_OPPO_THERE,
 	OPT_OPPO_PROTO,
+	OPT_OPPO_SPORT,
 	OPT_OPPO_DPORT,
 
 #   define OPT_LAST1 OPT_OPPO_DPORT	/* last "normal" option, range 1 */
@@ -404,6 +414,9 @@ enum option_enums {
 
 #   define CD_FIRST CD_TO	/* first connection description */
 	CD_TO,
+
+	CD_IKEv1,
+	CD_IKEv2,
 
 	CD_MODECFGDNS,
 	CD_MODECFGDOMAINS,
@@ -570,6 +583,8 @@ static const struct option long_opts[] = {
 	{ "ike-socket-errqueue-toggle", no_argument, NULL, OPT_IKE_MSGERR + OO },
 
 	{ "redirect-to", required_argument, NULL, OPT_ACTIVE_REDIRECT + OO },
+	{ "global-redirect", required_argument, NULL, OPT_GLOBAL_REDIRECT + OO },
+	{ "global-redirect-to", required_argument, NULL, OPT_GLOBAL_REDIRECT_TO + OO },
 
 	{ "ddos-busy", no_argument, NULL, OPT_DDOS_BUSY + OO },
 	{ "ddos-unlimited", no_argument, NULL, OPT_DDOS_UNLIMITED + OO },
@@ -608,6 +623,7 @@ static const struct option long_opts[] = {
 	{ "oppohere", required_argument, NULL, OPT_OPPO_HERE + OO },
 	{ "oppothere", required_argument, NULL, OPT_OPPO_THERE + OO },
 	{ "oppoproto", required_argument, NULL, OPT_OPPO_PROTO + OO },
+	{ "opposport", required_argument, NULL, OPT_OPPO_SPORT + OO },
 	{ "oppodport", required_argument, NULL, OPT_OPPO_DPORT + OO },
 
 	{ "asynchronous", no_argument, NULL, OPT_ASYNC + OO },
@@ -781,11 +797,11 @@ static const struct option long_opts[] = {
 	{ "rsa-sha2_512", no_argument, NULL, ALGO_RSA_SHA2_512 + OO },
 
 
-	PS("ikev1", IKEV1_ALLOW),
-	PS("ikev1-allow", IKEV1_ALLOW), /* obsolete name */
-	PS("ikev2", IKEV2_ALLOW),
-	PS("ikev2-allow", IKEV2_ALLOW), /* obsolete name */
-	PS("ikev2-propose", IKEV2_ALLOW), /* obsolete, map onto allow */
+	{ "ikev1", no_argument, NULL, CD_IKEv1 + OO },
+	{ "ikev1-allow", no_argument, NULL, CD_IKEv1 + OO }, /* obsolete name */
+	{ "ikev2", no_argument, NULL, CD_IKEv2 +OO },
+	{ "ikev2-allow", no_argument, NULL, CD_IKEv2 +OO }, /* obsolete name */
+	{ "ikev2-propose", no_argument, NULL, CD_IKEv2 +OO }, /* obsolete, map onto allow */
 
 	PS("allow-narrowing", IKEV2_ALLOW_NARROWING),
 #ifdef AUTH_HAVE_PAM
@@ -827,7 +843,7 @@ static const struct option long_opts[] = {
 };
 
 /*
- * figure out an adress family.
+ * figure out an address family.
  */
 struct family {
 	const char *used_by;
@@ -924,7 +940,7 @@ static void check_end(struct whack_end *this, struct whack_end *that,
 	}
 
 	/* check protocol */
-	if (this->protoport.protocol != that->protoport.protocol) {
+	if (this->protoport.ipproto != that->protoport.ipproto) {
 		diagq("the protocol for leftprotoport and rightprotoport must be the same",
 			NULL);
 	}
@@ -969,7 +985,6 @@ int main(int argc, char **argv)
 	int xauthpasslen = 0;
 	bool gotusername = FALSE, gotxauthpass = FALSE;
 	const char *ugh;
-	int oppo_dport = 0;
 	bool ignore_errors = FALSE;
 
 	/* check division of numbering space */
@@ -1033,6 +1048,11 @@ int main(int argc, char **argv)
 	msg.remote_tcpport = NAT_IKE_UDP_PORT;
 
 	msg.xfrm_if_id = UINT32_MAX;
+
+	/* set defaults to ICMP PING request */
+	msg.oppo.ipproto = IPPROTO_ICMP;
+	msg.oppo.local.port = ip_hport(8);
+	msg.oppo.remote.port = ip_hport(0);
 
 	for (;;) {
 		/* numeric argument for some flags */
@@ -1356,6 +1376,26 @@ int main(int argc, char **argv)
 			msg.active_redirect_dests = strdup(optarg);
 			continue;
 
+		case OPT_GLOBAL_REDIRECT:	/* --global-redirect */
+			if (streq(optarg, "yes")) {
+				msg.global_redirect = GLOBAL_REDIRECT_YES;
+			} else if (streq(optarg, "no")) {
+				msg.global_redirect = GLOBAL_REDIRECT_NO;
+			} else if (streq(optarg, "auto")) {
+				msg.global_redirect = GLOBAL_REDIRECT_AUTO;
+			} else {
+				diag("invalid option argument for --global-redirect (allowed arguments: yes, no, auto)");
+			}
+			continue;
+
+		case OPT_GLOBAL_REDIRECT_TO:	/* --global-redirect-to */
+			if (!strlen(optarg)) {
+				msg.global_redirect_to = strdup("<none>");
+			} else {
+				msg.global_redirect_to = strdup(optarg);
+			}
+			continue;
+
 		case OPT_DDOS_BUSY:	/* --ddos-busy */
 			msg.whack_ddos = DDOS_FORCE_BUSY;
 			continue;
@@ -1381,9 +1421,9 @@ int main(int argc, char **argv)
 			continue;
 
 		case OPT_REREADSECRETS:	/* --rereadsecrets */
-		case OPT_REREADCRLS:    /* --rereadcrls */
-		case OPT_REREADCERTS:    /* --rereadcerts */
-		case OPT_FETCHCRLS:    /* --fetchcrls */
+		case OPT_REREADCRLS:	/* --rereadcrls */
+		case OPT_REREADCERTS:	/* --rereadcerts */
+		case OPT_FETCHCRLS:	/* --fetchcrls */
 			msg.whack_reread |= LELEM(c - OPT_REREADSECRETS);
 			continue;
 
@@ -1460,29 +1500,35 @@ int main(int argc, char **argv)
 		case OPT_OPPO_HERE:	/* --oppohere <ip-address> */
 			tunnel_af_used_by = long_opts[long_index].name;
 			diagq(ttoaddr(optarg, 0, msg.tunnel_addr_family,
-				      &msg.oppo_my_client), optarg);
-			if (address_is_unset(&msg.oppo_my_client) || address_is_any(&msg.oppo_my_client)) {
+				      &msg.oppo.local.address), optarg);
+			if (address_is_unset(&msg.oppo.local.address) ||
+			    address_is_any(&msg.oppo.local.address)) {
 				diagq("0.0.0.0 or 0::0 isn't a valid client address",
-					optarg);
+				      optarg);
 			}
 			continue;
 
 		case OPT_OPPO_THERE:	/* --oppothere <ip-address> */
 			tunnel_af_used_by = long_opts[long_index].name;
 			diagq(ttoaddr(optarg, 0, msg.tunnel_addr_family,
-				      &msg.oppo_peer_client), optarg);
-			if (address_is_unset(&msg.oppo_peer_client) || address_is_any(&msg.oppo_peer_client)) {
+				      &msg.oppo.remote.address), optarg);
+			if (address_is_unset(&msg.oppo.remote.address) ||
+			    address_is_any(&msg.oppo.remote.address)) {
 				diagq("0.0.0.0 or 0::0 isn't a valid client address",
-					optarg);
+				      optarg);
 			}
 			continue;
 
 		case OPT_OPPO_PROTO:	/* --oppoproto <protocol> */
-			msg.oppo_proto = strtol(optarg, NULL, 0);
+			msg.oppo.ipproto = strtol(optarg, NULL, 0);
+			continue;
+
+		case OPT_OPPO_SPORT:	/* --opposport <port> */
+			msg.oppo.local.port = ip_hport(strtol(optarg, NULL, 0));
 			continue;
 
 		case OPT_OPPO_DPORT:	/* --oppodport <port> */
-			oppo_dport = strtol(optarg, NULL, 0);
+			msg.oppo.remote.port = ip_hport(strtol(optarg, NULL, 0));
 			continue;
 
 		case OPT_ASYNC:	/* --asynchronous */
@@ -1716,6 +1762,18 @@ int main(int argc, char **argv)
 			end_seen = LEMPTY;
 			continue;
 
+		/* --ikev1 --ikev2 --ikev2-propose */
+		case CD_IKEv1:
+		case CD_IKEv2:
+		{
+			enum ike_version ike_version = IKEv1 + c - CD_IKEv1;
+			if (msg.ike_version != 0 && msg.ike_version != ike_version) {
+				diag("connection can no longer have --ikev1 and --ikev2");
+			}
+			msg.ike_version = ike_version;
+			continue;
+		}
+
 		/* RSASIG/ECDSA need more than a single policy bit */
 		case CDP_SINGLETON + POLICY_PSK_IX:	/* --psk */
 		case CDP_SINGLETON + POLICY_AUTH_NEVER_IX:	/* --auth-never */
@@ -1746,11 +1804,6 @@ int main(int argc, char **argv)
 		case CDP_SINGLETON + POLICY_AGGRESSIVE_IX:
 		/* --overlapip */
 		case CDP_SINGLETON + POLICY_OVERLAPIP_IX:
-
-		/* --ikev1 */
-		case CDP_SINGLETON + POLICY_IKEV1_ALLOW_IX:
-		/* --ikev2 (now also --ikev2-propose) */
-		case CDP_SINGLETON + POLICY_IKEV2_ALLOW_IX:
 
 		/* --allow-narrowing */
 		case CDP_SINGLETON + POLICY_IKEV2_ALLOW_NARROWING_IX:
@@ -2415,40 +2468,34 @@ int main(int argc, char **argv)
 		break;
 	}
 
-	if (msg.policy & POLICY_IKEV2_ALLOW) {
-		if (msg.policy & POLICY_IKEV1_ALLOW) {
-			diag("connection can no longer have --ikev1 and --ikev2");
-		}
-	} else if (!(msg.policy & POLICY_IKEV1_ALLOW)) {
+	if (msg.ike_version == 0) {
 		/* no ike version specified, default to IKEv2 */
-		msg.policy |= POLICY_IKEV2_ALLOW;
+		msg.ike_version = IKEv2;
 	}
 
-	if (msg.policy & POLICY_IKEV1_ALLOW) {
+	switch (msg.ike_version) {
+	case IKEv1:
 		if (msg.policy & POLICY_ECDSA)
 			diag("connection cannot specify --ecdsa and --ikev1");
 		/* delete any inherited sighash_poliyc from --rsasig including sha2 */
 		msg.sighash_policy = LEMPTY;
-	} else {
+		break;
+	case IKEv2:
 		if (msg.policy & POLICY_AGGRESSIVE)
 			diag("connection cannot specify --ikev2 and --aggressive");
+		break;
 	}
 
 	if (!auth_specified) {
 		/* match the parser loading defaults to whack defaults */
 		msg.policy |= POLICY_RSASIG;
-		if (msg.policy & POLICY_IKEV2_ALLOW) {
+		if (msg.ike_version == IKEv2) {
 			msg.policy |= POLICY_RSASIG_v1_5;
 			msg.policy |= POLICY_ECDSA;
 			msg.sighash_policy |= POL_SIGHASH_SHA2_256;
 			msg.sighash_policy |= POL_SIGHASH_SHA2_384;
 			msg.sighash_policy |= POL_SIGHASH_SHA2_512;
 		}
-	}
-
-
-	if (oppo_dport != 0) {
-		update_endpoint_port(&msg.oppo_peer_client, ip_hport(oppo_dport));
 	}
 
 	if (optind != argc) {
@@ -2519,14 +2566,6 @@ int main(int argc, char **argv)
 			if ((msg.policy & POLICY_ID_AUTH_MASK) == LEMPTY &&
 				msg.left.authby == AUTHBY_NEVER && msg.right.authby == AUTHBY_NEVER)
 				diag("must specify connection authentication, eg --rsasig, --psk or --auth-null for non-shunt connection");
-
-			/*
-			 * If neither v1 nor v2, default to v2
-			 */
-			if (!LIN(POLICY_IKEV1_ALLOW, msg.policy) &&
-				!LIN(POLICY_IKEV2_ALLOW, msg.policy))
-					msg.policy |= POLICY_IKEV2_ALLOW;
-
 			/*
 			 * ??? this test can never fail:
 			 *	!NEVER_NEGOTIATE=>HAS_IPSEC_POLICY
@@ -2568,6 +2607,7 @@ int main(int argc, char **argv)
 	if (!(msg.whack_connection || msg.whack_key ||
 	      msg.whack_delete ||msg.whack_deleteid || msg.whack_deletestate ||
 	      msg.whack_deleteuser || msg.active_redirect_dests != NULL ||
+	      msg.global_redirect || msg.global_redirect_to ||
 	      msg.whack_initiate || msg.whack_oppo_initiate ||
 	      msg.whack_terminate ||
 	      msg.whack_route || msg.whack_unroute || msg.whack_listen ||

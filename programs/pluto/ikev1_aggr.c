@@ -130,25 +130,22 @@ stf_status aggr_inI1_outR1(struct state *unused_st UNUSED,
 		return STF_IGNORE;
 	}
 
-	const lset_t policy = preparse_isakmp_sa_body(sa_pd->pbs) |
-		POLICY_AGGRESSIVE | POLICY_IKEV1_ALLOW;
+	const lset_t policy = preparse_isakmp_sa_body(sa_pd->pbs) | POLICY_AGGRESSIVE;
+	const lset_t policy_exact_mask = POLICY_XAUTH | POLICY_AGGRESSIVE;
 
-	const lset_t policy_exact_mask = POLICY_XAUTH |
-		POLICY_AGGRESSIVE | POLICY_IKEV1_ALLOW;
-
-	struct connection *c = find_host_connection(&md->iface->local_endpoint,
+	struct connection *c = find_host_connection(IKEv1, &md->iface->local_endpoint,
 						    &md->sender, policy, policy_exact_mask);
 
 	if (c == NULL) {
-		c = find_host_connection(&md->iface->local_endpoint, NULL,
+		c = find_host_connection(IKEv1, &md->iface->local_endpoint, NULL,
 					 policy, policy_exact_mask);
 		if (c == NULL) {
 			endpoint_buf b;
-
+			policy_buf pb;
 			llog(RC_LOG_SERIOUS, md->md_logger,
 			     "initial Aggressive Mode message from %s but no (wildcard) connection has been configured with policy %s",
 			     str_endpoint(&md->sender, &b),
-			     bitnamesof(sa_policy_bit_names, policy));
+			     str_policy(policy, &pb));
 			/* XXX notification is in order! */
 			return STF_IGNORE;
 		}
@@ -161,11 +158,9 @@ stf_status aggr_inI1_outR1(struct state *unused_st UNUSED,
 	}
 
 	/* Set up state */
-	struct ike_sa *ike = new_v1_rstate(md);
+	struct ike_sa *ike = new_v1_rstate(c, md);
 	struct state *st = &ike->sa;
-
 	md->st = st;  /* (caller will reset cur_state) */
-	update_state_connection(st, c);
 	change_state(st, STATE_AGGR_R1);
 
 	/* warn for especially dangerous Aggressive Mode and PSK */
@@ -209,13 +204,13 @@ stf_status aggr_inI1_outR1(struct state *unused_st UNUSED,
 	binlog_refresh_state(st);
 
 	{
-		ipstr_buf b;
-		char cib[CONN_INST_BUF];
-
-		log_state(RC_LOG, st, "responding to Aggressive Mode, state #%lu, connection \"%s\"%s from %s",
+		address_buf b;
+		connection_buf cib;
+		log_state(RC_LOG, st,
+			  "responding to Aggressive Mode, state #%lu, connection "PRI_CONNECTION" from %s",
 			  st->st_serialno,
-			  st->st_connection->name, fmt_conn_instance(st->st_connection, cib),
-			  sensitive_ipstr(&c->spd.that.host_addr, &b));
+			  pri_connection(st->st_connection, &cib),
+			  str_address_sensitive(&c->spd.that.host_addr, &b));
 	}
 
 	merge_quirks(st, md);
@@ -967,14 +962,15 @@ void aggr_outI1(struct fd *whack_sock,
 		struct state *predecessor,
 		lset_t policy,
 		unsigned long try,
-		const threadtime_t *inception)
+		const threadtime_t *inception,
+		chunk_t sec_label)
 {
 	/* set up new state */
-	struct ike_sa *ike = new_v1_istate(whack_sock);
+	struct ike_sa *ike = new_v1_istate(c, whack_sock);
 	struct state *st = &ike->sa;
 	statetime_t start = statetime_backdate(st, inception);
 	change_state(st, STATE_AGGR_I1);
-	initialize_new_state(st, c, policy, try);
+	initialize_new_state(st, policy, try);
 
 	if (LIN(POLICY_PSK, c->policy) && LIN(POLICY_AGGRESSIVE, c->policy)) {
 		log_state(RC_LOG_SERIOUS, st,
@@ -996,7 +992,7 @@ void aggr_outI1(struct fd *whack_sock,
 	if (HAS_IPSEC_POLICY(policy))
 		add_pending(whack_sock, ike, c, policy, 1,
 			    predecessor == NULL ? SOS_NOBODY : predecessor->st_serialno,
-			    true /*part of initiate*/);
+			    sec_label, true /*part of initiate*/);
 
 	if (predecessor == NULL) {
 		log_state(RC_LOG, st, "initiating IKEv1 Aggressive Mode connection");

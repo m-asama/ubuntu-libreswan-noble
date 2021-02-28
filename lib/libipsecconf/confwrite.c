@@ -153,8 +153,7 @@ static void confwrite_int(FILE *out,
 
 				if (val != 0) {
 					JAMBUF(buf) {
-						jam_enum_lset_short(buf, k->info->names,
-								    ",", val);
+						jam_lset_short(buf, k->info->names, ",", val);
 						fprintf(out, "\t%s%s=\""PRI_SHUNK"\"\n",
 							side, k->keyname,
 							pri_shunk(jambuf_as_shunk(buf)));
@@ -537,14 +536,18 @@ static void confwrite_conn(FILE *out, struct starter_conn *conn, bool verbose)
 
 			/* ikev2= */
 			{
-				const char *v2ps = "UNKNOWN";
-
-				if (conn->policy & POLICY_IKEV2_ALLOW)
-					v2ps = "yes";
-
-				if (conn->policy & POLICY_IKEV1_ALLOW)
+				const char *v2ps;
+				switch (conn->ike_version) {
+				case IKEv1:
 					v2ps = "no";
-
+					break;
+				case IKEv2:
+					v2ps = "yes";
+					break;
+				default:
+					v2ps = "UNKNOWN";
+					break;
+				}
 				cwf("ikev2", v2ps);
 			}
 

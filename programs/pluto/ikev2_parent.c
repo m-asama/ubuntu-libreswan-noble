@@ -490,11 +490,11 @@ static bool id_ipseckey_allowed(struct state *st, enum ikev2_auth_method atype)
 		}
 
 		id_buf thatid;
-		ipstr_buf ra;
+		endpoint_buf ra;
 		DBG_log("%s #%lu not fetching ipseckey %s%s remote=%s thatid=%s",
 			c->name, st->st_serialno,
 			err1, err2,
-			ipstr(&st->st_remote_endpoint, &ra),
+			str_endpoint(&st->st_remote_endpoint, &ra),
 			str_id(&id, &thatid));
 	}
 	return FALSE;
@@ -522,7 +522,8 @@ void ikev2_parent_outI1(struct fd *whack_sock,
 		       struct state *predecessor,
 		       lset_t policy,
 		       unsigned long try,
-		       const threadtime_t *inception)
+		       const threadtime_t *inception,
+		       chunk_t sec_label)
 {
 	if (drop_new_exchanges()) {
 		/* Only drop outgoing opportunistic connections */
@@ -534,9 +535,9 @@ void ikev2_parent_outI1(struct fd *whack_sock,
 	const struct finite_state *fs = finite_states[STATE_PARENT_I0];
 	pexpect(fs->nr_transitions == 1);
 	const struct state_v2_microcode *transition = &fs->v2_transitions[0];
-	struct ike_sa *ike = new_v2_ike_state(transition, SA_INITIATOR,
+	struct ike_sa *ike = new_v2_ike_state(c, transition, SA_INITIATOR,
 					      ike_initiator_spi(), zero_ike_spi,
-					      c, policy, try, whack_sock);
+					      policy, try, whack_sock);
 	statetime_t start = statetime_backdate(&ike->sa, inception);
 
 	/* set up new state */
@@ -545,6 +546,18 @@ void ikev2_parent_outI1(struct fd *whack_sock,
 	passert(st->st_state->kind == STATE_PARENT_I0);
 	passert(st->st_sa_role == SA_INITIATOR);
 	st->st_try = try;
+
+	if (sec_label.len != 0) {
+		dbg("%s: received security label from acquire: \"%.*s\"", __FUNCTION__,
+				(int)sec_label.len, sec_label.ptr);
+		dbg("%s: connection security label: \"%.*s\"", __FUNCTION__,
+				(int)c->spd.this.sec_label.len, c->spd.this.sec_label.ptr);
+		/*
+		 * Should we have a within_range() check here? In theory, the ACQUIRE came
+		 * from a policy we gave the kernel, so it _should_ be within our range?
+		 */
+		st->st_acquired_sec_label = clone_hunk(sec_label, "st_acquired_sec_label");
+	}
 
 	if ((c->iketcp == IKE_TCP_ONLY) || (try > 1 && c->iketcp != IKE_TCP_NO)) {
 		dbg("TCP: forcing #%lu remote endpoint port to %d",
@@ -559,17 +572,15 @@ void ikev2_parent_outI1(struct fd *whack_sock,
 	}
 
 	if (HAS_IPSEC_POLICY(policy)) {
-		dbg("%s: set security label to \"%.*s\"", __FUNCTION__,
-			(int)c->spd.this.sec_label.len, c->spd.this.sec_label.ptr);
-#if 0
-		st->st_ts_this = ikev2_end_to_ts(&c->spd.this);
-		st->st_ts_that = ikev2_end_to_ts(&c->spd.that);
-		ikev2_print_ts(&st->st_ts_this);
-		ikev2_print_ts(&st->st_ts_that);
-#endif
+		if (DBGP(DBG_BASE)) {
+			st->st_ts_this = ikev2_end_to_ts(&c->spd.this, st->st_acquired_sec_label);
+			st->st_ts_that = ikev2_end_to_ts(&c->spd.that, st->st_seen_sec_label);
+			ikev2_print_ts(&st->st_ts_this);
+			ikev2_print_ts(&st->st_ts_that);
+		}
 		add_pending(whack_sock, ike, c, policy, 1,
 			    predecessor == NULL ? SOS_NOBODY : predecessor->st_serialno,
-			    true /*part of initiate*/);
+			    sec_label, true /*part of initiate*/);
 	}
 
 	/*
@@ -1804,9 +1815,10 @@ bool emit_v2_child_configuration_payload(struct connection *c,
 		return false;
 
 	if (cfg_reply) {
+		ip_address that_client_address = subnet_prefix(&c->spd.that.client);
 		ikev2_ship_cp_attr_ip(subnet_type(&c->spd.that.client) == &ipv4_info ?
-			IKEv2_INTERNAL_IP4_ADDRESS : IKEv2_INTERNAL_IP6_ADDRESS,
-			&c->spd.that.client.addr, "Internal IP Address", &cp_pbs);
+				      IKEv2_INTERNAL_IP4_ADDRESS : IKEv2_INTERNAL_IP6_ADDRESS,
+				      &that_client_address, "Internal IP Address", &cp_pbs);
 
 		if (c->modecfg_dns != NULL) {
 			char *ipstr;
@@ -2102,7 +2114,8 @@ static stf_status ikev2_parent_inR1outI2_auth_signature_continue(struct ike_sa *
 	 * SA.  It might later change when its discovered that the
 	 * child is for something pending?
 	 */
-	struct child_sa *child = new_v2_child_state(ike, IPSEC_SA,
+	struct child_sa *child = new_v2_child_state(ike->sa.st_connection,
+						    ike, IPSEC_SA,
 						    SA_INITIATOR,
 						    STATE_V2_IKE_AUTH_CHILD_I0,
 						    ike->sa.st_logger->object_whackfd);
@@ -2370,8 +2383,8 @@ static stf_status ikev2_parent_inR1outI2_auth_signature_continue(struct ike_sa *
 		return STF_INTERNAL_ERROR;
 	}
 
-	child->sa.st_ts_this = ikev2_end_to_ts(&cc->spd.this);
-	child->sa.st_ts_that = ikev2_end_to_ts(&cc->spd.that);
+	child->sa.st_ts_this = ikev2_end_to_ts(&cc->spd.this, child->sa.st_acquired_sec_label);
+	child->sa.st_ts_that = ikev2_end_to_ts(&cc->spd.that, child->sa.st_seen_sec_label);
 
 	v2_emit_ts_payloads(child, &sk.pbs, cc);
 
@@ -3202,8 +3215,8 @@ static bool assign_child_responder_client(struct ike_sa *ike,
 					    ENCRYPTED_PAYLOAD);
 			return false;
 		}
-		child->sa.st_ts_this = ikev2_end_to_ts(&spd->this);
-		child->sa.st_ts_that = ikev2_end_to_ts(&spd->that);
+		child->sa.st_ts_this = ikev2_end_to_ts(&spd->this, child->sa.st_acquired_sec_label);
+		child->sa.st_ts_that = ikev2_end_to_ts(&spd->that, child->sa.st_seen_sec_label);
 	} else {
 		if (!v2_process_ts_request(child, md)) {
 			/* already logged? */
@@ -3230,10 +3243,9 @@ static stf_status ike_auth_child_responder(struct ike_sa *ike,
 	struct connection *c = md->st->st_connection;
 	pexpect(md->hdr.isa_xchg == ISAKMP_v2_IKE_AUTH); /* redundant */
 
-	struct child_sa *child = new_v2_child_state(ike, IPSEC_SA, SA_RESPONDER,
+	struct child_sa *child = new_v2_child_state(c, ike, IPSEC_SA, SA_RESPONDER,
 						    STATE_V2_IKE_AUTH_CHILD_R0,
 						    null_fd);
-	update_state_connection(&child->sa, c);
 	binlog_refresh_state(&child->sa);
 
 	/*
@@ -4058,12 +4070,10 @@ static bool ikev2_rekey_child_req(struct child_sa *child,
 	child->sa.st_ts_this = rst->st_ts_this;
 	child->sa.st_ts_that = rst->st_ts_that;
 
-	char cib[CONN_INST_BUF];
-
-	dbg("#%lu initiate rekey request for \"%s\"%s #%lu SPI 0x%x TSi TSr",
+	connection_buf cib;
+	dbg("#%lu initiate rekey request for "PRI_CONNECTION" #%lu SPI 0x%x TSi TSr",
 	    child->sa.st_serialno,
-	    rst->st_connection->name,
-	    fmt_conn_instance(rst->st_connection, cib),
+	    pri_connection(rst->st_connection, &cib),
 	    rst->st_serialno, ntohl(*rekey_spi));
 
 	ikev2_print_ts(&child->sa.st_ts_this);
@@ -4216,8 +4226,8 @@ static bool ikev2_rekey_child_copy_ts(struct child_sa *child)
 	    rchild->sa.st_serialno);
 
 	struct spd_route *spd = &rchild->sa.st_connection->spd;
-	child->sa.st_ts_this = ikev2_end_to_ts(&spd->this);
-	child->sa.st_ts_that = ikev2_end_to_ts(&spd->that);
+	child->sa.st_ts_this = ikev2_end_to_ts(&spd->this, child->sa.st_acquired_sec_label);
+	child->sa.st_ts_that = ikev2_end_to_ts(&spd->that, child->sa.st_seen_sec_label);
 	ikev2_print_ts(&child->sa.st_ts_this);
 	ikev2_print_ts(&child->sa.st_ts_that);
 
@@ -4302,8 +4312,8 @@ static stf_status ikev2_child_add_ipsec_payloads(struct child_sa *child,
 
 	if (rekey_spi == 0) {
 		/* not rekey */
-		child->sa.st_ts_this = ikev2_end_to_ts(&cc->spd.this);
-		child->sa.st_ts_that = ikev2_end_to_ts(&cc->spd.that);
+		child->sa.st_ts_this = ikev2_end_to_ts(&cc->spd.this, child->sa.st_acquired_sec_label);
+		child->sa.st_ts_that = ikev2_end_to_ts(&cc->spd.that, child->sa.st_seen_sec_label);
 	}
 
 	v2_emit_ts_payloads(child, outpbs, cc);
@@ -5377,8 +5387,7 @@ static void mobike_switch_remote(struct msg_digest *md, struct mobike *est_remot
 
 	if (mobike_check_established(st) &&
 	    !LHAS(st->hidden_variables.st_nat_traversal, NATED_HOST) &&
-	    (!sameaddr(&md->sender, &st->st_remote_endpoint) ||
-	     endpoint_hport(&md->sender) != endpoint_hport(&st->st_remote_endpoint))) {
+	    !endpoint_eq(&md->sender, &st->st_remote_endpoint)) {
 		/* remember the established/old address and interface */
 		est_remote->remote = st->st_remote_endpoint;
 		est_remote->interface = st->st_interface;
@@ -5919,14 +5928,28 @@ void ikev2_initiate_child_sa(struct pending *p)
 			/* can't replace a state that isn't established */
 			child_being_replaced = NULL;
 		}
-		child = new_v2_child_state(ike, IPSEC_SA,
+		child = new_v2_child_state(c, ike, IPSEC_SA,
 					   SA_INITIATOR,
 					   (child_being_replaced != NULL ? STATE_V2_REKEY_CHILD_I0 :
 					    STATE_V2_NEW_CHILD_I0),
 					   p->whack_sock);
+		if (p->sec_label.len != 0) {
+			dbg("%s: received security label from acquire via pending: \"%.*s\"", __FUNCTION__,
+					(int)p->sec_label.len, p->sec_label.ptr);
+			dbg("%s: connection security label: \"%.*s\"", __FUNCTION__,
+					(int)c->spd.this.sec_label.len, c->spd.this.sec_label.ptr);
+			/*
+			 * Should we have a within_range() check here? In theory, the ACQUIRE came
+			 * from a policy we gave the kernel, so it _should_ be within our range?
+			 */
+			child->sa.st_acquired_sec_label = clone_hunk(p->sec_label, "st_acquired_sec_label");
+			c->spd.this.sec_label = clone_hunk(p->sec_label, "updated conn label");
+			c->spd.that.sec_label = clone_hunk(p->sec_label, "updated conn label");
+		}
+
 	} else {
 		child_being_replaced = NULL; /* obviously the IKE SA */
-		child = new_v2_child_state(ike, IKE_SA,
+		child = new_v2_child_state(c, ike, IKE_SA,
 					   SA_INITIATOR,
 					   STATE_V2_REKEY_IKE_I0,
 					   p->whack_sock);
@@ -5934,7 +5957,6 @@ void ikev2_initiate_child_sa(struct pending *p)
 		child->sa.st_ike_rekey_spis.initiator = ike_initiator_spi();
 		child->sa.st_ike_pred = ike->sa.st_serialno;
 	}
-	update_state_connection(&child->sa, c);
 
 	child->sa.st_try = p->try;
 
@@ -5988,17 +6010,19 @@ void ikev2_initiate_child_sa(struct pending *p)
 
 		child->sa.st_pfs_group = ikev2_proposals_first_dh(child_proposals, child->sa.st_logger);
 
+		policy_buf pb;
 		dbg("#%lu schedule %s IPsec SA %s%s using IKE# %lu pfs=%s",
 		    child->sa.st_serialno,
 		    child_being_replaced != NULL ? "rekey initiate" : "initiate",
-		    prettypolicy(p->policy),
+		    str_policy(p->policy, &pb),
 		    replacestr,
 		    ike->sa.st_serialno,
 		    child->sa.st_pfs_group == NULL ? "no-pfs" : child->sa.st_pfs_group->common.fqn);
 	} else {
+		policy_buf pb;
 		dbg("#%lu schedule initiate IKE Rekey SA %s to replace IKE# %lu",
 		    child->sa.st_serialno,
-		    prettypolicy(p->policy),
+		    str_policy(p->policy, &pb),
 		    ike->sa.st_serialno);
 	}
 
@@ -6081,6 +6105,9 @@ static stf_status ikev2_child_outI_continue(struct state *st,
 	if (local_secret != NULL) {
 		unpack_KE_from_helper(st, local_secret, &st->st_gi);
 	}
+
+	dbg("queueing child sa with acquired label %.*s",
+			(int)st->st_acquired_sec_label.len, st->st_acquired_sec_label.ptr);
 
 	dbg("adding CHILD SA #%lu to IKE SA #%lu message initiator queue",
 	    child->sa.st_serialno, ike->sa.st_serialno);
@@ -6248,7 +6275,7 @@ void ikev2_addr_change(struct state *st)
 	struct starter_end that = {
 		.addrtype = KH_IPADDR,
 		.host_family = endpoint_type(&st->st_remote_endpoint),
-		.addr = st->st_remote_endpoint
+		.addr = endpoint_address(&st->st_remote_endpoint),
 	};
 
 	/*

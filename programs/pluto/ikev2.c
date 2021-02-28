@@ -942,7 +942,8 @@ static struct child_sa *process_v2_child_ix(struct ike_sa *ike,
 				svm->state == STATE_V2_REKEY_CHILD_R0 ? IPSEC_SA :
 				pexpect(svm->state == STATE_V2_REKEY_IKE_R0) ? IKE_SA :
 				IKE_SA);
-	struct child_sa *child = new_v2_child_state(ike, sa_type,
+	struct child_sa *child = new_v2_child_state(ike->sa.st_connection,
+						    ike, sa_type,
 						    SA_RESPONDER,
 						    svm->state,
 						    null_fd);
@@ -1214,7 +1215,7 @@ static bool is_duplicate_request(struct ike_sa *ike,
 		return true;
 	}
 
-	struct v2_incomming_fragments *frags = ike->sa.st_v2_incomming[MESSAGE_REQUEST];
+	struct v2_incoming_fragments *frags = ike->sa.st_v2_incoming[MESSAGE_REQUEST];
 	if (frags != NULL) {
 		pexpect(frags->count < frags->total);
 		dbg_v2_msgid(ike, &ike->sa,
@@ -1749,11 +1750,11 @@ void ikev2_process_packet(struct msg_digest *md)
 			 * presumably, dedicating real resources to
 			 * the connection.
 			 */
-			struct ike_sa *ike = new_v2_ike_state(transition, SA_RESPONDER,
+			struct ike_sa *ike = new_v2_ike_state(c, transition, SA_RESPONDER,
 							      md->hdr.isa_ike_spis.initiator,
 							      ike_responder_spi(&md->sender,
 										md->md_logger),
-							      c, policy, 0, null_fd);
+							      policy, 0, null_fd);
 
 			statetime_t start = statetime_backdate(&ike->sa, &md->md_inception);
 			/* XXX: keep test results happy */
@@ -2186,8 +2187,8 @@ void ikev2_process_state_packet(struct ike_sa *ike, struct state *st,
 			 * with all fragments present (so "the"
 			 * function should not be called).
 			 */
-			struct v2_incomming_fragments *frags =
-				ike->sa.st_v2_incomming[v2_msg_role(md)];
+			struct v2_incoming_fragments *frags =
+				ike->sa.st_v2_incoming[v2_msg_role(md)];
 			bool have_all_fragments =
 				(frags != NULL && frags->count == frags->total);
 			/*
@@ -3127,7 +3128,7 @@ static void success_v2_state_transition(struct state *st, struct msg_digest *md,
 	     * integrity ...
 	     *
 	     * Once keymat is present, only encrypted messessages with
-	     * valid integrity can succesfully complete a transaction
+	     * valid integrity can successfully complete a transaction
 	     * with STF_OK.  True?
 	     *
 	     * IS_IKE_SA_ESTABLISHED() better?
@@ -3142,7 +3143,7 @@ static void success_v2_state_transition(struct state *st, struct msg_digest *md,
 	    !LHAS(ike->sa.hidden_variables.st_nat_traversal, NATED_HOST) &&
 	    LHAS(ike->sa.hidden_variables.st_nat_traversal, NATED_PEER)) {
 		/*
-		 * Things are looking plausable.
+		 * Things are looking plausible.
 		 */
 		if ((ike->sa.st_sent_mobike && st->st_seen_mobike) &&
 		    md->hdr.isa_xchg == ISAKMP_v2_INFORMATIONAL) {
@@ -3195,7 +3196,10 @@ static void success_v2_state_transition(struct state *st, struct msg_digest *md,
 			 */
 			if (LIN(POLICY_OPPORTUNISTIC, c->policy)) {
 				struct spd_route *sr = &c->spd;
-				struct bare_shunt **bs = bare_shunt_ptr(&sr->this.client, &sr->that.client, sr->this.protocol);
+				struct bare_shunt **bs = bare_shunt_ptr(&sr->this.client,
+									&sr->that.client,
+									sr->this.protocol,
+									"old bare shunt to delete");
 
 				if (bs != NULL) {
 					dbg("deleting old bare shunt");
@@ -3203,8 +3207,8 @@ static void success_v2_state_transition(struct state *st, struct msg_digest *md,
 							       &c->spd.that.host_addr,
 							       c->spd.this.protocol,
 							       SPI_PASS /* else its not bare */,
-							       /* this text is used to signal the low level :/ */
-							       "IGNORE_ON_XFRM: installed IPsec SA replaced old bare shunt",
+							       /*skip_xfrm_raw_eroute_delete?*/true,
+							       "installed IPsec SA replaced old bare shunt",
 							       st->st_logger)) {
 						log_state(RC_LOG_SERIOUS, &ike->sa,
 							  "Failed to delete old bare shunt");

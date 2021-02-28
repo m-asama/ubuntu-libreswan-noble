@@ -1,6 +1,15 @@
 
 See also https://libreswan.org/
 
+v4.3 (February 21, 2021)
+* pluto: Restore range checking on Labeled IPsec [Paul/Andrew]
+* pluto: Higher state serialno does not imply newest state [Paul]
+* pluto: Cleanup ip_address vs ip_endpoint (protoport dropping) [Andrew]
+* pluto: Revival of code could accidentally fallback to IKEv1 [Andrew]
+* newhostkey: Add support for generating ECDSA keys [Daiki Ueno]
+* libipsecconf: Ignore empty option at end of config (rhbz#1685653) [Andrew]
+* whack: Add --global-redirect and --global-redirect-to options [Pietro Monteiro]
+
 v4.2 (February 2, 2021)
 * IKEv2: Support for IKEv2 Labeled IPsec [Hugh, Sahana, Paul, Kavinda Wewegama]
 * IKEv2: MOBIKE could cause assertion failure due to eroute ownership [Paul]
@@ -163,7 +172,7 @@ v3.30 (February 13, 2020)
 * IKEv2: Refuse SHA1 for RFC 7427 Digital Signatures as per RFC 8247 [Sahana]
 * IKEv2: Use IKEv2 fragment size values (not IKEv1) [Andrew]
 * IKEv2: On initiator, do not retransmit on IKE_AUTH processing failure [Paul]
-* IKEv1: Re-implement CVE-2019-10155 fix to prevent future occurences [Andrew]
+* IKEv1: Re-implement CVE-2019-10155 fix to prevent future occurrences [Andrew]
 * IKEv1: do not assert on bad virtual private entry [Paul]
 * pluto: Simplify plutodebug= options to: base, cpu-usage, crypt, private and tmi
          (maps old values to new ones for compatibility) [Andrew]

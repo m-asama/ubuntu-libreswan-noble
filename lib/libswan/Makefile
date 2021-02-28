@@ -40,7 +40,8 @@ LIB = libswan.a
 OBJS += x509dn.o asn1.o oid.o
 
 OBJS += constants.o \
-	id.o initaddr.o initsubnet.o \
+	id.o \
+	initaddr.o \
 	lex.o \
 	lswconf.o \
 	lswfips.o \
@@ -142,8 +143,6 @@ OBJS += jam_nss_ckf.o
 OBJS += jam_nss_cka.o
 OBJS += jam_nss_secitem.o
 
-OBJS += lswlog_enum_lset_short.o
-
 # Crypto code:
 
 OBJS += test_buffer.o
@@ -224,7 +223,7 @@ OBJS += $(abs_builddir)/version.o
 # build version.c using version number from Makefile.ver
 $(abs_builddir)/version.c: $(srcdir)/version.in.c $(top_srcdir)/Makefile.ver
 	rm -f $@.tmp
-	sed -e '/"/s/@IPSECVERSION@/$(IPSECVERSION)/' \
+	sed -e '/"/s/@IPSECVERSION@/$(subst /,\/,$(IPSECVERSION))/' \
 	    -e '/"/s/@IPSECVIDVERSION@/$(IPSECVIDVERSION)/' \
 	    $(srcdir)/version.in.c \
 	    > $@.tmp

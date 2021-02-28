@@ -11,7 +11,6 @@ Copyright: 1998-2016 The Libreswan Project or their individual authors
 License: GPL-2+
 
 Files:
- lib/libswan/initsubnet.c
  lib/libswan/ip_range.c
  lib/libswan/rangetosubnet.c
  lib/libswan/sameaddr.c

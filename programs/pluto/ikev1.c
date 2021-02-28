@@ -1033,7 +1033,6 @@ static stf_status informational(struct state *st, struct msg_digest *md)
 					for (const struct spd_route *tmp_spd = &tmp_c->spd;
 					     tmp_spd != NULL; tmp_spd = tmp_spd->spd_next) {
 						address_buf b;
-						endpoint_buf e;
 
 						DBG_log("spd route number: %d",
 							count_spd++);
@@ -1048,7 +1047,7 @@ static stf_status informational(struct state *st, struct msg_digest *md)
 								      tmp_spd->that.id. name);
 						}
 						DBG_log("that host_addr: %s",
-							str_endpoint(&tmp_spd->that.host_addr, &e));
+							str_address(&tmp_spd->that.host_addr, &b));
 						DBG_log("that nexthop: %s",
 							str_address(&tmp_spd->that.host_nexthop, &b));
 						DBG_log("that srcip: %s",
@@ -1085,55 +1084,40 @@ static stf_status informational(struct state *st, struct msg_digest *md)
 				tmp_c->spd.that.id.ip_addr = new_peer;
 
 				/* update things that were the old peer */
-				ipstr_buf b;
-				if (sameaddr(&tmp_c->spd.this.host_nexthop,
-					     &old_addr)) {
-					if (DBGP(DBG_BASE)) {
-						DBG_log("this host's next hop %s was the same as the old remote addr",
-							ipstr(&old_addr, &b));
-						DBG_log("changing this host's next hop to %s",
-							ipstr(&new_peer, &b));
-					}
+				if (address_eq(&tmp_c->spd.this.host_nexthop, &old_addr)) {
+					address_buf ob, nb;
+					dbg("local next hop %s is the same as the old remote addr, changing local next hop to %s",
+					    str_address(&old_addr, &ob),
+					    str_address(&new_peer, &nb));
 					tmp_c->spd.this.host_nexthop = new_peer;
 				}
 
-				if (sameaddr(&tmp_c->spd.that.host_srcip,
-					     &old_addr)) {
-					if (DBGP(DBG_BASE)) {
-						DBG_log("Old that host's srcip %s was the same as the old remote addr",
-							ipstr(&old_addr, &b));
-						DBG_log("changing that host's srcip to %s",
-							ipstr(&new_peer, &b));
-					}
+				if (address_eq(&tmp_c->spd.that.host_srcip, &old_addr)) {
+					address_buf ob, nb;
+					dbg("remote host's srcip %s is the same as the old remote addr, changing remote host's srcip to %s",
+					    str_address(&old_addr, &ob),
+					    str_address(&new_peer, &nb));
 					tmp_c->spd.that.host_srcip = new_peer;
 				}
 
-				if (sameaddr(&tmp_c->spd.that.client.addr,
-					     &old_addr)) {
-					if (DBGP(DBG_BASE)) {
-						DBG_log("Old that client ip %s was the same as the old remote address",
-							ipstr(&old_addr, &b));
-						DBG_log("changing that client's ip to %s",
-							ipstr(&new_peer, &b));
-					}
-					tmp_c->spd.that.client.addr = new_peer;
+				/*
+				 * XXX: should this also check that
+				 * the client is a single address?
+				 */
+				ip_address client_prefix = selector_prefix(&tmp_c->spd.that.client);
+				if (address_eq(&client_prefix, &old_addr)) {
+					address_buf ob, nb;
+					dbg("old remote client's ip %s is the same as the old remote address, changing remote client ip to %s",
+					    str_address(&old_addr, &ob),
+					    str_address(&new_peer, &nb));
+					tmp_c->spd.that.client = selector_from_address(&new_peer);
 				}
 
 				/*
 				 * ??? is this wise?  This may changes
 				 * a lot of other connections.
-				 *
-				 * XXX:
-				 *
-				 * As for the old code, preserve the
-				 * existing port.  NEW_PEER, an
-				 * address, doesn't have a port and
-				 * presumably the port wasn't
-				 * updated(?).
 				 */
-				tmp_c->host_pair->remote = endpoint3(&ip_protocol_udp,
-								     &new_peer,
-								     endpoint_port(&tmp_c->host_pair->remote));
+				tmp_c->host_pair->remote = new_peer;
 
 				/* Initiating connection to the redirected peer */
 				initiate_connections_by_name(tmp_name, NULL,
@@ -1282,6 +1266,8 @@ void process_v1_packet(struct msg_digest *md)
 			llog(RC, md->md_logger, __VA_ARGS__);	\
 		}						\
 	}
+#define LOG_PACKET_JAMBUF(RC_FLAGS, BUF)				\
+	LLOG_JAMBUF(RC_FLAGS, (st != NULL ? st->st_logger : md->md_logger), BUF)
 
 	switch (md->hdr.isa_xchg) {
 	case ISAKMP_XCHG_AGGR:
@@ -2048,9 +2034,11 @@ void process_packet_tail(struct msg_digest *md)
 						 * don't accept NAT-D/NAT-OA reloc directly in message,
 						 * unless we're using NAT-T RFC
 						 */
+						lset_buf lb;
 						dbg("st_nat_traversal was: %s",
-						    bitnamesof(natt_bit_names,
-							       st->hidden_variables.st_nat_traversal));
+						    str_lset(&natt_method_names,
+							     st->hidden_variables.st_nat_traversal,
+							     &lb));
 						sd = NULL;
 					}
 					break;
@@ -2235,10 +2223,11 @@ void process_packet_tail(struct msg_digest *md)
 		/* check that all mandatory payloads appeared */
 
 		if (needed != 0) {
-			LOG_PACKET(RC_LOG_SERIOUS,
-				   "message for %s is missing payloads %s",
-				   finite_states[from_state]->name,
-				   bitnamesof(payload_name_ikev1, needed));
+			LOG_PACKET_JAMBUF(RC_LOG_SERIOUS, buf) {
+				jam(buf, "message for %s is missing payloads ",
+				    finite_states[from_state]->name);
+				jam_lset_short(buf, &ikev1_payload_names, "+", needed);
+			}
 			if (!md->encrypted) {
 				SEND_NOTIFICATION(PAYLOAD_MALFORMED);
 			}
@@ -2908,7 +2897,7 @@ void complete_v1_state_transition(struct state *st, struct msg_digest *md, stf_s
 			log_state(RC_LOG, st, "Nortel 'Contivity Mode' detected, starting Quick Mode");
 			change_state(st, STATE_MAIN_R3); /* ISAKMP is up... */
 			quick_outI1(st->st_logger->object_whackfd, st, st->st_connection,
-				    st->st_connection->policy, 1, SOS_NOBODY);
+				    st->st_connection->policy, 1, SOS_NOBODY, empty_chunk);
 			break;
 		}
 
