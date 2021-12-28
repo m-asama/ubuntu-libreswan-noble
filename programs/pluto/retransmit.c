@@ -117,8 +117,8 @@ void start_retransmits(struct state *st)
 	rt->nr_retransmits = 0;
 	rt->limit = MAXIMUM_RETRANSMITS_PER_EXCHANGE;
 	/* correct values */
-	rt->timeout = c->r_timeout;
-	rt->delay = c->r_interval;
+	rt->timeout = c->config->retransmit_timeout;
+	rt->delay = c->config->retransmit_interval;
 	if (impair.suppress_retransmits) {
 		/*
 		 * Suppress retransmits by using the full TIMEOUT as
@@ -128,9 +128,9 @@ void start_retransmits(struct state *st)
 		 * operation that is expected to be slow (and the
 		 * network is assumed to be reliable).
 		 */
-		rt->delay = c->r_timeout;
+		rt->delay = c->config->retransmit_timeout;
 		deltatime_buf db;
-		log_state(RC_LOG, st, "IMPAIR: suppressing retransmits; scheduling timeout in %s seconds",
+		dbg_retransmit(st, "IMPAIR: suppressing retransmits; scheduling timeout in %s seconds",
 			  str_deltatime(rt->delay, &db));
 	}
 	rt->start = mononow();
@@ -174,7 +174,7 @@ enum retransmit_status retransmit(struct state *st)
 	}
 
 	if (st->st_interface->protocol == &ip_protocol_tcp) {
-		log_state(RC_LOG, st, "TCP: retransmit skipped because TCP is handling retransmits");
+		dbg_retransmit(st, "TCP: retransmit skipped because TCP is handling retransmits");
 		return RETRANSMIT_NO;
 	}
 
@@ -205,7 +205,7 @@ enum retransmit_status retransmit(struct state *st)
 		       retransmit_count_exceeded ? "YES" : "NO");
 	/* accumulated delay (ignores timewarp) */
 	deltatime_buf dt;
-	dbg_retransmit(st, "deltatime %s  exceeds limit? %s",
+	dbg_retransmit(st, "deltatime %s exceeds limit? %s",
 		       str_deltatime(rt->delays, &dt),
 		       deltatime_exceeds_limit ? "YES" : "NO");
 	/* waittime, perhaps went to sleep but can warp */
@@ -245,10 +245,10 @@ enum retransmit_status retransmit(struct state *st)
 				}
 				break;
 #endif
-			case STATE_PARENT_I2:
+			case STATE_V2_PARENT_I2:
 				jam_string(buf, ".  Possible authentication failure: no acceptable response to our first encrypted message");
 				break;
-			case STATE_PARENT_I1:
+			case STATE_V2_PARENT_I1:
 				jam_string(buf, ".  No response (or no acceptable response) to our first IKEv2 message");
 				break;
 			default:

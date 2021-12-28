@@ -8,7 +8,7 @@ west #
  ipsec start
 Redirecting to: [initsystem]
 west #
- /testing/pluto/bin/wait-until-pluto-started
+ ../../guestbin/wait-until-pluto-started
 west #
  ipsec auto --add westnet-eastnet-ikev2
 002 "westnet-eastnet-ikev2": added IKEv2 connection
@@ -16,29 +16,22 @@ west #
  echo "initdone"
 initdone
 west #
- ipsec whack --impair delete-on-retransmit
+ ipsec whack --impair suppress-retransmits
 west #
  # should fail - our FIPS code requires 3072 minimum key
 west #
  ipsec auto --up westnet-eastnet-ikev2
 1v2 "westnet-eastnet-ikev2" #1: initiating IKEv2 connection
 1v2 "westnet-eastnet-ikev2" #1: sent IKE_SA_INIT request
-1v2 "westnet-eastnet-ikev2" #1: sent IKE_AUTH request {auth=IKEv2 cipher=AES_GCM_16_256 integ=n/a prf=HMAC_SHA2_512 group=MODP2048}
-002 "westnet-eastnet-ikev2" #2: IMPAIR: retransmit so deleting SA
-002 "westnet-eastnet-ikev2" #1: deleting state (STATE_PARENT_I2) and NOT sending notification
-003 "westnet-eastnet-ikev2" #2: reschedule pending CHILD SA - the IKE SA #1 is going away
+1v2 "westnet-eastnet-ikev2" #1: sent IKE_AUTH request {cipher=AES_GCM_16_256 integ=n/a prf=HMAC_SHA2_512 group=MODP2048}
+003 "westnet-eastnet-ikev2" #1: IKE SA authentication request rejected by peer: AUTHENTICATION_FAILED
+036 "westnet-eastnet-ikev2" #1: encountered fatal error in state STATE_V2_PARENT_I2
+002 "westnet-eastnet-ikev2" #1: deleting state (STATE_V2_PARENT_I2) and NOT sending notification
 002 "westnet-eastnet-ikev2" #1: deleting IKE SA but connection is supposed to remain up; schedule EVENT_REVIVE_CONNS
 west #
  echo done
 done
 west #
- ipsec stop
-Redirecting to: [initsystem]
-west #
- hostname | grep east > /dev/null && grep "FIPS: Rejecting" /tmp/pluto.log
-west #
- ../bin/check-for-core.sh
-west #
- if [ -f /sbin/ausearch ]; then ausearch -r -m avc -ts recent ; fi
+ grep "FIPS: rejecting" /tmp/pluto.log
 west #
  

@@ -102,51 +102,11 @@ struct fld {
 	ssize_t offset;
 };
 
-static const struct fld RSA_private_field[] = {
-	{
-		.name = "Modulus",
-		.offset = offsetof(struct RSA_private_key, pub.n),
-	},
-	{
-		.name = "PublicExponent",
-		.offset = offsetof(struct RSA_private_key, pub.e),
-	},
-
-	{
-		.name = "PrivateExponent",
-		.offset = -1,
-	},
-	{
-		.name = "Prime1",
-		.offset = -1,
-	},
-	{
-		.name = "Prime2",
-		.offset = -1,
-	},
-	{
-		.name = "Exponent1",
-		.offset = -1,
-	},
-	{
-		.name = "Exponent2",
-		.offset = -1,
-	},
-	{
-		.name = "Coefficient",
-		.offset = -1,
-	},
-	{
-		.name = "CKAIDNSS",
-		.offset = -1,
-	},
-};
-
 static void process_secrets_file(struct file_lex_position *flp,
 				 struct secret **psecrets, const char *file_pat);
 
 struct secret {
-	struct secret  *next;
+	struct secret *next;
 	struct id_list *ids;
 	struct private_key_stuff pks;
 };
@@ -302,8 +262,8 @@ static struct hash_signature RSA_sign_hash(const struct private_key_stuff *pks,
 		SECStatus s = PK11_Sign(pks->private_key, &signature, &data);
 		if (s != SECSuccess) {
 			/* PR_GetError() returns the thread-local error */
-			log_nss_error(RC_LOG_SERIOUS, logger,
-				      "RSA sign function failed");
+			llog_nss_error(RC_LOG_SERIOUS, logger,
+				       "RSA sign function failed");
 			return (struct hash_signature) { .len = 0, };
 		}
 	} else { /* Digital signature scheme with rsa-pss*/
@@ -324,8 +284,8 @@ static struct hash_signature RSA_sign_hash(const struct private_key_stuff *pks,
 						     &mech_item, &signature, &data);
 		if (s != SECSuccess) {
 			/* PR_GetError() returns the thread-local error */
-			log_nss_error(RC_LOG_SERIOUS, logger,
-				      "RSA DSS sign function failed");
+			llog_nss_error(RC_LOG_SERIOUS, logger,
+				       "RSA DSS sign function failed");
 			return (struct hash_signature) { .len = 0, };
 		}
 	}
@@ -467,8 +427,8 @@ static struct hash_signature ECDSA_sign_hash(const struct private_key_stuff *pks
 	}
 	if (s != SECSuccess) {
 		/* PR_GetError() returns the thread-local error */
-		log_nss_error(RC_LOG_SERIOUS, logger,
-			      "ECDSA sign function failed");
+		llog_nss_error(RC_LOG_SERIOUS, logger,
+			       "ECDSA sign function failed");
 		return (struct hash_signature) { .len = 0, };
 	}
 
@@ -476,8 +436,8 @@ static struct hash_signature ECDSA_sign_hash(const struct private_key_stuff *pks
 	if (DSAU_EncodeDerSigWithLen(&encoded_signature, &raw_signature,
 				     raw_signature.len) != SECSuccess) {
 		/* PR_GetError() returns the thread-local error */
-		log_nss_error(RC_LOG, logger,
-			      "NSS: constructing DER encoded ECDSA signature using DSAU_EncodeDerSigWithLen() failed:");
+		llog_nss_error(RC_LOG, logger,
+			       "NSS: constructing DER encoded ECDSA signature using DSAU_EncodeDerSigWithLen() failed:");
 		return (struct hash_signature) { .len = 0, };
 	}
 	struct hash_signature signature = {
@@ -613,15 +573,6 @@ static struct secret *find_secret_by_pubkey_ckaid_1(struct secret *secrets,
 	return NULL;
 }
 
-struct secret *find_secret_by_pubkey_ckaid(struct secret *secrets,
-					   const struct pubkey_type *type,
-					   const ckaid_t *pubkey_ckaid)
-{
-	SECItem ckaid_secitem = same_ckaid_as_secitem(pubkey_ckaid);
-	return find_secret_by_pubkey_ckaid_1(secrets, type, &ckaid_secitem);
-}
-
-
 struct secret *lsw_find_secret_by_id(struct secret *secrets,
 				     enum PrivateKeyKind kind,
 				     const struct id *local_id,
@@ -739,11 +690,11 @@ struct secret *lsw_find_secret_by_id(struct secret *secrets,
 					 * two good matches are equally good:
 					 * do they agree?
 					 */
-					bool same = FALSE;
+					bool same = false;
 
 					switch (kind) {
 					case PKK_NULL:
-						same = TRUE;
+						same = true;
 						break;
 					case PKK_PSK:
 						same = hunk_eq(s->pks.u.preshared_secret,
@@ -813,22 +764,6 @@ struct secret *lsw_find_secret_by_id(struct secret *secrets,
 }
 
 /*
- * check the existence of an RSA private key matching an RSA public
- */
-bool lsw_has_private_rawkey(const struct secret *secrets, const struct pubkey *pk)
-{
-	for (const struct secret *s = secrets; s != NULL; s = s->next) {
-		if (s->pks.kind == PKK_RSA &&
-		    same_RSA_public_key(&s->pks.u.RSA_private_key.pub,
-					&pk->u.rsa))
-		{
-			return TRUE;
-		}
-	}
-	return FALSE;
-}
-
-/*
  * digest a secrets file
  *
  * The file is a sequence of records.  A record is a maximal sequence of
@@ -875,7 +810,7 @@ static err_t process_psk_secret(struct file_lex_position *flp, chunk_t *psk)
 	err_t ugh = NULL;
 
 	if (flp->tok[0] == '"' || flp->tok[0] == '\'') {
-		size_t len = flp->cur - flp->tok  - 2;
+		size_t len = flp->cur - flp->tok - 2;
 
 		if (len < 8) {
 			llog(RC_LOG_SERIOUS, flp->logger,
@@ -952,7 +887,7 @@ static err_t process_xauth_secret(struct file_lex_position *flp, chunk_t *xauth)
 	return ugh;
 }
 
-/* parse static PPK  */
+/* parse static PPK */
 static err_t process_ppk_static_secret(struct file_lex_position *flp,
 				       chunk_t *ppk, chunk_t *ppk_id)
 {
@@ -1047,149 +982,6 @@ static SECKEYPrivateKey *copy_private_key(SECKEYPrivateKey *private_key)
 	return unpacked_key;
 }
 
-/*
- * Parse fields of RSA private key.
- *
- * A braced list of keyword and value pairs.
- * At the moment, each field is required, in order.
- * The fields come from BIND 8.2's representation
- *
- * Danger! When an error is returned, the contents of *PKS are a mess
- * - the caller gets to free this up (which is still easier than try
- * to do it here).
- */
-static err_t process_rsa_secret(struct file_lex_position *flp,
-				struct private_key_stuff *pks)
-{
-	struct RSA_private_key *rsak = &pks->u.RSA_private_key;
-	passert(tokeq("{"));
-	while (1) {
-		if (!shift(flp)) {
-			return "premature end of RSA key";
-		}
-		if (tokeq("}")) {
-			break;
-		}
-
-		const struct fld *p = NULL;
-		const struct fld *f;
-		for (f = RSA_private_field;
-		     f < RSA_private_field + elemsof(RSA_private_field);
-		     f++) {
-			if (tokeqword(f->name)) {
-				p = f;
-				break;
-			}
-		}
-		if (p == NULL) {
-			return builddiag("RSA keyword '%s' not recognised", flp->tok);
-		}
-		if (!shift(flp)) {
-			return "premature end of RSA key";
-		}
-
-		/* skip optional ':' */
-		if (tokeq(":") && !shift(flp)) {
-			return "premature end of RSA key";
-		}
-
-		/* Binary Value of key field */
-		unsigned char bv[RSA_MAX_ENCODING_BYTES];
-		size_t bvlen;
-		char diag_space[TTODATAV_BUF];
-		err_t ugh = ttodatav(flp->tok, flp->cur - flp->tok, 0,
-				     (char *)bv, sizeof(bv),
-				     &bvlen,
-				     diag_space, sizeof(diag_space),
-				     TTODATAV_SPACECOUNTS);
-		if (ugh != NULL) {
-			/* in RSA key, ttodata didn't like */
-			return builddiag("RSA data malformed (%s): %s",
-					 ugh, flp->tok);
-		}
-		passert(sizeof(bv) >= bvlen);
-
-		/* dispose of the data */
-		if (p->offset >= 0) {
-			dbg("saving %s", p->name);
-			if (DBGP(DBG_CRYPT)) {
-				DBG_dump(p->name, bv, bvlen);
-			}
-			chunk_t *n = (chunk_t*) ((char *)rsak + p->offset);
-			*n = clone_bytes_as_chunk(bv, bvlen, p->name);
-			if (DBGP(DBG_CRYPT)) {
-				DBG_dump_hunk(p->name, *n);
-			}
-		} else {
-			dbg("ignoring %s", p->name);
-		}
-	}
-	passert(tokeq("}"));
-	if (shift(flp)) {
-		return "malformed end of RSA private key -- unexpected token after '}'";
-	}
-
-	/*
-	 * Check that all required fields are present.
-	 */
-	const struct fld *p;
-	for (p = RSA_private_field;
-	     p < &RSA_private_field[elemsof(RSA_private_field)]; p++) {
-		if (p->offset >= 0) {
-			chunk_t *n = (chunk_t*) ((char *)rsak + p->offset);
-			if (n->len == 0) {
-				return builddiag("field '%s' either missing or empty", p->name);
-			}
-		}
-	}
-
-	pks->size = rsak->pub.n.len;
-	pks->keyid = empty_keyid;	/* in case of failure */
-	if (rsak->pub.e.len > 0 || rsak->pub.n.len >0) {
-		err_t e = splitkey_to_keyid(rsak->pub.e.ptr, rsak->pub.e.len,
-					    rsak->pub.n.ptr, rsak->pub.n.len,
-					    &pks->keyid);
-		if (e != NULL) {
-			return e;
-		}
-	}
-
-	/* Finally, the CKAID */
-	err_t err = form_ckaid_rsa(rsak->pub.n, &pks->ckaid);
-	if (err) {
-		/* let caller recover from mess */
-		return err;
-	}
-
-	/* now try to find the private key in NSS */
-
-	PK11SlotInfo *slot = PK11_GetInternalKeySlot();
-	if (!pexpect(slot != NULL)) {
-		return "NSS: has no internal slot ....";
-	}
-
-	SECItem nss_ckaid = same_ckaid_as_secitem(&pks->ckaid);
-	SECKEYPrivateKey *private_key = PK11_FindKeyByKeyID(slot, &nss_ckaid,
-							    lsw_nss_get_password_context(flp->logger));
-	if (private_key == NULL) {
-		dbg("NSS: can't find the private key using the NSS CKAID");
-		CERTCertificate *cert = get_cert_by_ckaid_from_nss(&pks->ckaid,
-								   flp->logger);
-		if (cert == NULL) {
-			return "can't find the private key matching the NSS CKAID";
-		}
-		private_key = PK11_FindKeyByAnyCert(cert, lsw_nss_get_password_context(flp->logger));
-		CERT_DestroyCertificate(cert);
-		if (private_key == NULL) {
-			return "can't find the private key (the certificate found using NSS CKAID has no matching private key)";
-		}
-	}
-	pks->private_key = copy_private_key(private_key);
-	SECKEY_DestroyPrivateKey(private_key);
-
-	return pks->pubkey_type->secret_sane(pks);
-}
-
 static pthread_mutex_t certs_and_keys_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /*
@@ -1220,13 +1012,13 @@ static void add_secret(struct secret **slist,
 		idl->next = NULL;
 		idl->id = empty_id;
 		idl->id.kind = ID_NONE;
-		idl->id.ip_addr = address_any(&ipv4_info);
+		idl->id.ip_addr = ipv4_info.address.any;
 
 		struct id_list *idl2 = alloc_bytes(sizeof(struct id_list), "id list");
 		idl2->next = idl;
 		idl2->id = empty_id;
 		idl2->id.kind = ID_NONE;
-		idl2->id.ip_addr = address_any(&ipv4_info);
+		idl2->id.ip_addr = ipv4_info.address.any;
 
 		s->ids = idl2;
 	}
@@ -1252,39 +1044,12 @@ static void process_secret(struct file_lex_position *flp,
 		s->pks.kind = PKK_XAUTH;
 		ugh = !shift(flp) ? "ERROR: unexpected end of record in PSK" :
 			process_xauth_secret(flp, &s->pks.u.preshared_secret);
-	} else if (tokeqword("rsa")) {
-		/*
-		 * RSA key: the fun begins.
-		 * A braced list of keyword and value pairs.
-		 */
-		s->pks.kind = PKK_RSA;
-		s->pks.pubkey_type = &pubkey_type_rsa;
-		if (!shift(flp)) {
-			ugh = "ERROR: bad RSA key syntax";
-		} else if (tokeq("{")) {
-			/* raw RSA key in NSS */
-			ugh = process_rsa_secret(flp, &s->pks);
-		} else {
-			/* RSA key in certificate in NSS */
-			ugh = "WARNING: The :RSA secrets entries for X.509 certificates are no longer needed";
-		}
-		if (ugh == NULL) {
-			llog(RC_LOG, flp->logger,
-				    "loaded private key for keyid: %s:%s",
-				    enum_name(&pkk_names, s->pks.kind),
-				    str_keyid(s->pks.keyid));
-		} else {
-			dbg("cleaning up mess left in raw rsa key");
-			s->pks.pubkey_type->free_secret_content(&s->pks);
-		}
 	} else if (tokeqword("ppks")) {
 		s->pks.kind = PKK_PPK;
 		ugh = !shift(flp) ? "ERROR: unexpected end of record in static PPK" :
 			process_ppk_static_secret(flp, &s->pks.ppk, &s->pks.ppk_id);
-	} else if (tokeqword("pin")) {
-		ugh = "ERROR: keyword 'pin' obsoleted, please use NSS for smartcard support";
 	} else {
-		ugh = builddiag("ERROR: unrecognized key format: %s", flp->tok);
+		ugh = builddiag("WARNING: ignored unrecognized keyword: %s", flp->tok);
 	}
 
 	if (ugh != NULL) {
@@ -1402,12 +1167,12 @@ static void process_secret_records(struct file_lex_position *flp,
 				if (tokeq("%any")) {
 					id = empty_id;
 					id.kind = ID_IPV4_ADDR;
-					id.ip_addr = address_any(&ipv4_info);
+					id.ip_addr = ipv4_info.address.any;
 					ugh = NULL;
 				} else if (tokeq("%any6")) {
 					id = empty_id;
 					id.kind = ID_IPV6_ADDR;
-					id.ip_addr = address_any(&ipv6_info);
+					id.ip_addr = ipv6_info.address.any;
 					ugh = NULL;
 				} else {
 					ugh = atoid(flp->tok, &id);
@@ -1557,25 +1322,25 @@ void lsw_load_preshared_secrets(struct secret **psecrets, const char *secrets_fi
 
 struct pubkey *pubkey_addref(struct pubkey *pk, where_t where)
 {
-	return refcnt_addref(pk, where);
+	return addref(pk, where);
 }
 
 /*
  * free a public key struct
  */
-static void free_public_key(struct pubkey **pk, where_t where UNUSED)
+static void free_public_key(void *obj, where_t where UNUSED)
 {
-	free_id_content(&(*pk)->id);
-	free_chunk_content(&(*pk)->issuer);
+	struct pubkey *pk = obj;
+	free_id_content(&pk->id);
+	free_chunk_content(&pk->issuer);
 	/* algorithm-specific freeing */
-	(*pk)->type->free_pubkey_content(&(*pk)->u);
-	pfree(*pk);
-	*pk = NULL;
+	pk->type->free_pubkey_content(&pk->u);
+	pfree(pk);
 }
 
 void pubkey_delref(struct pubkey **pkp, where_t where)
 {
-	refcnt_delref(pkp, free_public_key, where);
+	delref(pkp, where);
 }
 
 /*
@@ -1675,7 +1440,7 @@ static struct pubkey *alloc_public_key(const struct id *id, /* ASKK */
 				       const keyid_t *keyid, const ckaid_t *ckaid, size_t size,
 				       where_t where)
 {
-	struct pubkey *pk = refcnt_alloc(struct pubkey, where);
+	struct pubkey *pk = refcnt_alloc(struct pubkey, free_public_key, where);
 	pk->u = *pkc;
 	pk->id = clone_id(id, "public key id");
 	pk->dns_auth_level = dns_auth_level;
@@ -1845,17 +1610,17 @@ err_t find_or_load_private_key_by_cert(struct secret **secrets, const struct cer
 {
 	*load_needed = false;
 
-	if (cert == NULL || cert->u.nss_cert == NULL) {
+	if (cert == NULL || cert->nss_cert == NULL) {
 		return "NSS cert not found";
 	}
 
-	SECKEYPublicKey *pubk = SECKEY_ExtractPublicKey(&cert->u.nss_cert->subjectPublicKeyInfo);
+	SECKEYPublicKey *pubk = SECKEY_ExtractPublicKey(&cert->nss_cert->subjectPublicKeyInfo);
 	if (pubk == NULL) {
 		/* dbg(... nss error) */
 		return "NSS: could not determine certificate kind; SECKEY_ExtractPublicKey() failed";
 	}
 
-	err_t err = find_or_load_private_key_by_cert_1(secrets, cert->u.nss_cert, pks, load_needed, logger,
+	err_t err = find_or_load_private_key_by_cert_1(secrets, cert->nss_cert, pks, load_needed, logger,
 						       /* extracted fields */
 						       pubk);
 	SECKEY_DestroyPublicKey(pubk);

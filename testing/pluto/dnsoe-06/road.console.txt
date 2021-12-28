@@ -9,7 +9,7 @@ road #
  ipsec start
 Redirecting to: [initsystem]
 road #
- /testing/pluto/bin/wait-until-pluto-started
+ ../../guestbin/wait-until-pluto-started
 road #
  #ipsec whack --impair suppress-retransmits
 road #
@@ -19,7 +19,8 @@ road #
 road #
  # give OE policies time to load
 road #
- sleep 5
+ ../../guestbin/wait-for.sh --match 'loaded 6' -- ipsec auto --status
+000 Total IPsec connections: loaded 6, active 0
 road #
  ipsec whack --listpubkeys
 000  
@@ -32,15 +33,13 @@ road #
  # Expected to fail as all IPSECKEY's are wrong
 road #
  ipsec whack --oppohere 192.1.3.209 --oppothere 192.1.2.67
-002 initiate on demand from 192.1.3.209:8 to 192.1.2.67:0 proto=1 because: whack
-002 can't find expected bare shunt to delete: 192.1.3.209/32:0 -ICMP-> 192.1.2.67/32:0
+002 initiate on demand by whack from 192.1.3.209:8 to 192.1.2.67:0 proto=ICMP
 1v2 "private-or-clear#192.1.2.0/24"[1] ...192.1.2.67 #1: initiating IKEv2 connection
-003 "private-or-clear#192.1.2.0/24"[1] ...192.1.2.67 #1: RSA Signature check (on 192.1.2.67) failed: tried *AQBBBBBBB *AQAAAAAAA keys but none worked.
-002 "private-or-clear#192.1.2.0/24"[1] ...192.1.2.67 #1: Digital Signature authentication using rsasig failed in R2 Auth Payload
-036 "private-or-clear#192.1.2.0/24"[1] ...192.1.2.67 #2: encountered fatal error in state STATE_PARENT_I2
+003 "private-or-clear#192.1.2.0/24"[1] ...192.1.2.67 #1: authentication failed: using RSA with SHA2_512 for '192.1.2.67' tried preloaded: *AQAAAAAAA *AQBBBBBBB
+002 "private-or-clear#192.1.2.0/24"[1] ...192.1.2.67 #1: deleting state (STATE_V2_PARENT_I2) and sending notification
 road #
  grep "DNS QUESTION" /tmp/pluto.log
-| DNS QUESTION 67.2.1.192.IN-ADDR.ARPA.\011IN\011IPSECKEY\012
+| DNS QUESTION 67.2.1.192.IN-ADDR.ARPA.\tIN\tIPSECKEY\n
 road #
  # should show large set of keys in pluto cache from IPSECKEY records
 road #
@@ -48,9 +47,9 @@ road #
 000  
 000 List of Public Keys:
 000  
-000 TIMESTAMP, 2192 RSA Key AQBBBBBBB (no private key), until TIMESTAMP warning (expires in X days)
-000        ID_IPV4_ADDR '192.1.2.67'
 000 TIMESTAMP, 2192 RSA Key AQAAAAAAA (no private key), until TIMESTAMP warning (expires in X days)
+000        ID_IPV4_ADDR '192.1.2.67'
+000 TIMESTAMP, 2192 RSA Key AQBBBBBBB (no private key), until TIMESTAMP warning (expires in X days)
 000        ID_IPV4_ADDR '192.1.2.67'
 road #
  echo done
@@ -58,7 +57,7 @@ done
 road #
  # you should see one RSA and on NULL only
 road #
- grep -e 'auth method: ' -e 'hash algorithm identifier' -e ': authenticated using ' /tmp/pluto.log
+ grep -e 'auth method: ' -e 'hash algorithm identifier' -e "^[^|].*: established IKE SA" /tmp/pluto.log
 | emitting 2 raw bytes of hash algorithm identifier IKEv2_HASH_ALGORITHM_SHA2_256 into IKEv2 Notify Payload
 | hash algorithm identifier IKEv2_HASH_ALGORITHM_SHA2_256: 00 02
 | emitting 2 raw bytes of hash algorithm identifier IKEv2_HASH_ALGORITHM_SHA2_384 into IKEv2 Notify Payload
@@ -77,9 +76,5 @@ road #
  # NO ipsec tunnel should be up
 road #
  ipsec whack --trafficstatus
-road #
- ../bin/check-for-core.sh
-road #
- if [ -f /sbin/ausearch ]; then ausearch -r -m avc -ts recent ; fi
 road #
  

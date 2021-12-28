@@ -100,7 +100,7 @@ uint8_t build_ikev2_critical(bool impaired, struct logger *logger)
 
 struct pbs_out open_v2_message(struct pbs_out *message,
 			       struct ike_sa *ike, struct msg_digest *md,
-			       enum isakmp_xchg_types exchange_type)
+			       enum isakmp_xchg_type exchange_type)
 {
 	/* at least one, possibly both */
 	passert(ike != NULL || md != NULL);
@@ -209,7 +209,7 @@ struct pbs_out open_v2_message(struct pbs_out *message,
 	struct pbs_out body;
 	diag_t d = pbs_out_struct(message, &isakmp_hdr_desc, &hdr, sizeof(hdr), &body);
 	if (d != NULL) {
-		log_diag(RC_LOG_SERIOUS, ike->sa.st_logger, &d, "%s", "");
+		llog_diag(RC_LOG_SERIOUS, ike->sa.st_logger, &d, "%s", "");
 		return empty_pbs;
 	}
 	if (impair.add_unknown_v2_payload_to == exchange_type &&
@@ -226,14 +226,14 @@ struct pbs_out open_v2_message(struct pbs_out *message,
  * octets.  The IV will subsequently be discarded after decryption.
  * This is true of Cipher Block Chaining mode (CBC).
  */
-static bool emit_v2SK_iv(v2SK_payload_t *sk)
+static bool emit_v2SK_iv(struct v2SK_payload *sk)
 {
 	/* compute location/size */
 	sk->iv = chunk2(sk->pbs.cur, sk->ike->sa.st_oakley.ta_encrypt->wire_iv_size);
 	/* make space */
 	diag_t d = pbs_out_zero(&sk->pbs, sk->iv.len, "IV");
 	if (d != NULL) {
-		log_diag(RC_LOG_SERIOUS, sk->logger, &d, "%s", "");
+		llog_diag(RC_LOG_SERIOUS, sk->logger, &d, "%s", "");
 		return false;
 	}
 	/* scribble on it */
@@ -241,12 +241,12 @@ static bool emit_v2SK_iv(v2SK_payload_t *sk)
 	return true;
 }
 
-v2SK_payload_t open_v2SK_payload(struct logger *logger,
-				 pb_stream *container,
-				 struct ike_sa *ike)
+struct v2SK_payload open_v2SK_payload(struct logger *logger,
+				      struct pbs_out *container,
+				      struct ike_sa *ike)
 {
-	static const v2SK_payload_t empty_sk;
-	v2SK_payload_t sk = {
+	static const struct v2SK_payload empty_sk;
+	struct v2SK_payload sk = {
 		.logger = logger,
 		.ike = ike,
 		.payload = {
@@ -287,7 +287,7 @@ v2SK_payload_t open_v2SK_payload(struct logger *logger,
 	return sk;
 }
 
-bool close_v2SK_payload(v2SK_payload_t *sk)
+bool close_v2SK_payload(struct v2SK_payload *sk)
 {
 	/* save cleartext end */
 
@@ -310,14 +310,14 @@ bool close_v2SK_payload(v2SK_payload_t *sk)
 	for (unsigned i = 0; i < padding; i++) {
 		diag_t d = pbs_out_repeated_byte(&sk->pbs, i, 1, "padding and length");
 		if (d != NULL) {
-			log_diag(RC_LOG_SERIOUS, sk->logger, &d,
+			llog_diag(RC_LOG_SERIOUS, sk->logger, &d,
 				 "error initializing padding for encrypted %s payload: ",
 				 sk->pbs.container->name);
 			return false;
 		}
 	}
 
-	/* emit space for integrity checksum data; save location  */
+	/* emit space for integrity checksum data; save location */
 
 	size_t integ_size = (encrypt_desc_is_aead(sk->ike->sa.st_oakley.ta_encrypt)
 			     ? sk->ike->sa.st_oakley.ta_encrypt->aead_tag_size
@@ -331,7 +331,7 @@ bool close_v2SK_payload(v2SK_payload_t *sk)
 	sk->integrity = chunk2(sk->pbs.cur, integ_size);
 	diag_t d = pbs_out_zero(&sk->pbs, integ_size, "length of truncated HMAC/KEY");
 	if (d != NULL) {
-		log_diag(RC_LOG_SERIOUS, sk->logger, &d, "%s", "");
+		llog_diag(RC_LOG_SERIOUS, sk->logger, &d, "%s", "");
 		return false;
 	}
 
@@ -376,13 +376,125 @@ static void construct_enc_iv(const char *name,
 	}
 }
 
+/*
+ * Without this the code makes little sense.
+ * https://datatracker.ietf.org/doc/draft-ietf-ipsecme-ikev2-intermediate/?include_text=1
+ *
+ *                       1                   2                   3
+ *   0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
+ *  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+ ^ ^
+ *  |                       IKE SA Initiator's SPI                  | | |
+ *  |                                                               | | |
+ *  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+ I |
+ *  |                       IKE SA Responder's SPI                  | K |
+ *  |                                                               | E |
+ *  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+   |
+ *  |  Next Payload | MjVer | MnVer | Exchange Type |     Flags     | H |
+ *  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+ d |
+ *  |                          Message ID                           | r A
+ *  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+ | |
+ *  |                       Adjusted Length                         | | |
+ *  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+ v |
+ *  |                                                               |   |
+ *  ~                 Unencrypted payloads (if any)                 ~   |
+ *  |                                                               |   |
+ *  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+ ^ |
+ *  | Next Payload  |C|  RESERVED   |    Adjusted Payload Length    | | |
+ *  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+ E v
+ *  |                     Initialization Vector                     | n
+ *  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+ c ^
+ *  |                                                               | r |
+ *  ~             Inner payloads (not yet encrypted)                ~   P
+ *  |                                                               | P |
+ *  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+ l v
+ *  |              Padding (0-255 octets)           |  Pad Length   | d
+ *  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+ |
+ *  ~                    Integrity Checksum Data                    ~ |
+ *  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+ v
+ *
+ *      Figure 1: Data to Authenticate in the IKE_INTERMEDIATE Exchange
+ *                                Messages
+ *
+ *   Figure 1 illustrates the layout of the IntAuth_*_[I/R]_P (denoted as
+ *  P) and the IntAuth_*_[I/R]_A (denoted as A) chunks in case the
+ *  Encrypted payload is not empty.
+ */
 
-stf_status encrypt_v2SK_payload(v2SK_payload_t *sk)
+static void compute_intermediate_mac(struct ike_sa *ike,
+				     PK11SymKey *intermediate_key,
+				     const uint8_t *auth_start, chunk_t plain,
+				     chunk_t *out)
+{
+	/*
+	 * Define variables that match the naming scheme used by the
+	 * RFC's ASCII diagram above.
+	 */
+	const uint8_t *header_start = auth_start;
+	size_t header_size = NSIZEOF_isakmp_hdr;
+	const uint8_t *unencrypted_payload_start = header_start + header_size;
+	size_t unencrypted_payload_size = (plain.ptr
+					   - ike->sa.st_oakley.ta_encrypt->wire_iv_size
+					   - SK_HEADER_SIZE
+					   - unencrypted_payload_start);
+	const uint8_t *sk_header_start = (unencrypted_payload_start + unencrypted_payload_size);
+	size_t sk_header_size = SK_HEADER_SIZE;
+	/* skip the IV */
+	const uint8_t *inner_payloads_start = plain.ptr;
+	size_t inner_payloads_size = plain.len;
+	/* compute the PRF over "A" + "P" */
+	struct crypt_prf *prf = crypt_prf_init_symkey("prf(IntAuth_*_A [| IntAuth_*_P])",
+						      ike->sa.st_oakley.ta_prf,
+						      "SK_p", intermediate_key,
+						      ike->sa.st_logger);
+	/*
+	 * Hash IntAuth_*_[I/R]_A.
+	 */
+
+	/* Header, stooping before Adjusted Length field. */
+	crypt_prf_update_bytes(prf, "IKE Header short of Adjusted Length",
+			       header_start, header_size - ADJ_LENGTH_SIZE);
+	/* Adjusted length; in network byte order */
+	size_t adjusted_length = (header_size
+				  + unencrypted_payload_size
+				  + sk_header_size
+				  + inner_payloads_size);
+	DBG(DBG_CRYPT, DBG_log("adjusted length: %zu", adjusted_length));
+	uint8_t adjusted_length_bytes[ADJ_LENGTH_SIZE];
+	hton_bytes(adjusted_length, adjusted_length_bytes,
+		   sizeof(adjusted_length_bytes));
+	crypt_prf_update_thing(prf, "Adjusted Length",
+			       adjusted_length_bytes);
+	/* Unencrypted payload */
+	crypt_prf_update_bytes(prf, "Unencrypted payloads (if any)",
+			       unencrypted_payload_start, unencrypted_payload_size);
+	/* sk header, stooping before adjusted payload length */
+	crypt_prf_update_bytes(prf, "SK Header short of Adjusted Payload Length",
+			       sk_header_start, sk_header_size - ADJ_PAYLOAD_LENGTH_SIZE);
+	/* adjusted payload length, in network byte order */
+	size_t adjusted_payload_length = inner_payloads_size + SK_HEADER_SIZE;
+	DBG(DBG_CRYPT, DBG_log("adjusted payload length: %zu", adjusted_payload_length));
+	uint8_t adjusted_payload_length_bytes[ADJ_PAYLOAD_LENGTH_SIZE];
+	hton_bytes(adjusted_payload_length, adjusted_payload_length_bytes,
+		   sizeof(adjusted_payload_length_bytes));
+	crypt_prf_update_thing(prf, "Adjusted Payload Length",
+			       adjusted_payload_length_bytes);
+
+	/*
+	 * IntAuth_*_[I/R]_P aka inner payload.
+	 */
+	crypt_prf_update_bytes(prf, "Inner payloads (decrypted)",
+			       inner_payloads_start, inner_payloads_size);
+
+	/* extract the mac */
+	struct crypt_mac mac = crypt_prf_final_mac(&prf, NULL/*no-truncation*/);
+	*out = clone_hunk(mac, "IntAuth");
+}
+
+stf_status encrypt_v2SK_payload(struct v2SK_payload *sk)
 {
 	struct ike_sa *ike = sk->ike;
 	uint8_t *auth_start = sk->pbs.container->start;
 	uint8_t *wire_iv_start = sk->iv.ptr;
-	size_t wire_iv_size = ike->sa.st_oakley.ta_encrypt->wire_iv_size;
 	uint8_t *enc_start = sk->cleartext.ptr;
 	uint8_t *integ_start = sk->integrity.ptr;
 	size_t integ_size = sk->integrity.len;
@@ -395,29 +507,38 @@ stf_status encrypt_v2SK_payload(v2SK_payload_t *sk)
 	chunk_t salt;
 	PK11SymKey *cipherkey;
 	PK11SymKey *authkey;
-	PK11SymKey *intermediatekey;
+	PK11SymKey *intermediate_key;
 	/* encrypt with our end's key */
 	switch (ike->sa.st_sa_role) {
 	case SA_INITIATOR:
 		cipherkey = ike->sa.st_skey_ei_nss;
 		authkey = ike->sa.st_skey_ai_nss;
 		salt = ike->sa.st_skey_initiator_salt;
-		intermediatekey = ike->sa.st_skey_pi_nss;
+		intermediate_key = ike->sa.st_skey_pi_nss;
 		break;
 	case SA_RESPONDER:
 		cipherkey = ike->sa.st_skey_er_nss;
 		authkey = ike->sa.st_skey_ar_nss;
 		salt = ike->sa.st_skey_responder_salt;
-		intermediatekey = ike->sa.st_skey_pr_nss;
+		intermediate_key = ike->sa.st_skey_pr_nss;
 		break;
 	default:
 		bad_case(ike->sa.st_sa_role);
 	}
 
-	/* size of plain or cipher text.  */
+	/* size of plain or cipher text. */
 	size_t enc_size = integ_start - enc_start;
-	chunk_t intermediate_auth = NULL_HUNK;
-	chunk_t sk_data = NULL_HUNK;
+
+	/*
+	 * For Intermediate Exchange, apply PRF to the peer's messages
+	 * and store in state for further authentication.
+	 */
+	if (exchange_type == ISAKMP_v2_IKE_INTERMEDIATE) {
+		compute_intermediate_mac(ike, intermediate_key,
+					 auth_start,
+					 sk->cleartext /* inner payloads */,
+					 &ike->sa.st_intermediate_packet_me);
+	}
 
 	/* encrypt and authenticate the block */
 	if (encrypt_desc_is_aead(ike->sa.st_oakley.ta_encrypt)) {
@@ -431,16 +552,6 @@ stf_status encrypt_v2SK_payload(v2SK_payload_t *sk)
 		pexpect(integ_size == ike->sa.st_oakley.ta_encrypt->aead_tag_size);
 		unsigned char *aad_start = auth_start;
 		size_t aad_size = enc_start - aad_start - wire_iv_size;
-
-		if (exchange_type == ISAKMP_v2_IKE_INTERMEDIATE) {
-			/* save contents of IntAuth_*_A in a chunk */
-			/*
-			 * ??? do these need to be copies?
-			 * Are these chunks of memory mutated before the copy is used?
-			 */
-			intermediate_auth = clone_bytes_as_chunk(aad_start, aad_size, "IntAuth_*_A");
-			sk_data = clone_hunk(sk->cleartext, "IntAuth_*_P");
-		}
 
 		/* now, encrypt */
 		if (DBGP(DBG_CRYPT)) {
@@ -462,8 +573,6 @@ stf_status encrypt_v2SK_payload(v2SK_payload_t *sk)
 			      aad_start, aad_size,
 			      enc_start, enc_size, integ_size,
 			      cipherkey, true, sk->logger)) {
-			free_chunk_content(&intermediate_auth);
-			free_chunk_content(&sk_data);
 			return STF_FAIL;
 		}
 
@@ -490,7 +599,7 @@ stf_status encrypt_v2SK_payload(v2SK_payload_t *sk)
 			->do_crypt(ike->sa.st_oakley.ta_encrypt,
 				   enc_start, enc_size,
 				   cipherkey,
-				   enc_iv, TRUE,
+				   enc_iv, true,
 				   sk->logger);
 
 		if (DBGP(DBG_CRYPT)) {
@@ -514,45 +623,6 @@ stf_status encrypt_v2SK_payload(v2SK_payload_t *sk)
 		}
 	}
 
-	/*
-	 * For Intermediate Exchange, apply PRF to the peer's messages and store in state for
-	 * further authentication.
-	 */
-	if (exchange_type == ISAKMP_v2_IKE_INTERMEDIATE) {
-		/*
-		 * Set Adjusted Payload Length to the length of IntAuth_*_P plus the size
-		 * of the Payload header (four octets)
-		 */
-		uint8_t *adj_payload_len_start = intermediate_auth.ptr + intermediate_auth.len - ADJ_PAYLOAD_LENGTH_SIZE;
-		uint16_t adj_payload_len = sk_data.len + SK_HEADER_SIZE;
-		DBG(DBG_CRYPT, DBG_log("adjusted payload length: %u", adj_payload_len));
-		uint16_t adj_payload_len_no = htons(adj_payload_len);
-		memcpy(adj_payload_len_start, &adj_payload_len_no, sizeof(adj_payload_len_no));
-		/*
-		 * Set the Adjusted Length field to the sum of length of IntAuth_*_A and
-		 * IntAuth_*_P
-		 */
-		uint8_t *adj_len_start = intermediate_auth.ptr + ADJ_LENGTH_OFFSET;
-		uint32_t adj_len = (enc_start - auth_start - wire_iv_size) + (sk_data.len);
-		DBG(DBG_CRYPT, DBG_log("adjusted length: %u", adj_len));
-		uint32_t adj_len_no = htonl(adj_len);	/* network order */
-		memcpy(adj_len_start, &adj_len_no, sizeof(adj_len_no));
-		/*
-		 * If P(SK) not empty, append its decrypted contents IntAuth_*_A | IntAuth_*_P
-		 */
-		if (sk_data.len > 0) {
-			chunk_t both = clone_chunk_chunk(intermediate_auth, sk_data, "IntAuth_*_A | IntAuth_*_P");
-			free_chunk_content(&intermediate_auth);
-			intermediate_auth = both;
-		}
-		struct crypt_prf *prf = crypt_prf_init_symkey("prf(IntAuth_*_A [| IntAuth_*_P])", ike->sa.st_oakley.ta_prf,
-							 "SK_p", intermediatekey, ike->sa.st_logger);
-		crypt_prf_update_bytes(prf, "IntAuth", intermediate_auth.ptr, intermediate_auth.len);
-		struct crypt_mac int_mac = crypt_prf_final_mac(&prf, NULL/*no-truncation*/);
-		ike->sa.st_intermediate_packet_me = clone_hunk(int_mac, "IntAuth");
-	}
-	free_chunk_content(&intermediate_auth);
-	free_chunk_content(&sk_data);
 	return STF_OK;
 }
 
@@ -578,7 +648,7 @@ static bool ikev2_verify_and_decrypt_sk_payload(struct ike_sa *ike,
 	if (!ike->sa.hidden_variables.st_skeyid_calculated) {
 		endpoint_buf b;
 		pexpect_fail(ike->sa.st_logger, HERE,
-			     "received encrypted packet from %s  but no exponents for state #%lu to decrypt it",
+			     "received encrypted packet from %s but no exponents for state #%lu to decrypt it",
 			     str_endpoint(&md->sender, &b),
 			     ike->sa.st_serialno);
 		return false;
@@ -636,27 +706,26 @@ static bool ikev2_verify_and_decrypt_sk_payload(struct ike_sa *ike,
 	chunk_t salt;
 	PK11SymKey *cipherkey;
 	PK11SymKey *authkey;
-	PK11SymKey *intermediatekey;
+	PK11SymKey *intermediate_key;
 	switch (ike->sa.st_sa_role) {
 	case SA_INITIATOR:
 		/* need responders key */
 		cipherkey = ike->sa.st_skey_er_nss;
 		authkey = ike->sa.st_skey_ar_nss;
 		salt = ike->sa.st_skey_responder_salt;
-		intermediatekey = ike->sa.st_skey_pr_nss;
+		intermediate_key = ike->sa.st_skey_pr_nss;
 		break;
 	case SA_RESPONDER:
 		/* need initiators key */
 		cipherkey = ike->sa.st_skey_ei_nss;
 		authkey = ike->sa.st_skey_ai_nss;
 		salt = ike->sa.st_skey_initiator_salt;
-		intermediatekey = ike->sa.st_skey_pi_nss;
+		intermediate_key = ike->sa.st_skey_pi_nss;
 		break;
 	default:
 		bad_case(ike->sa.st_sa_role);
 	}
 
-	chunk_t intermediate_auth = NULL_HUNK;
 	/* authenticate and decrypt the block. */
 	if (encrypt_desc_is_aead(ike->sa.st_oakley.ta_encrypt)) {
 		/*
@@ -667,13 +736,6 @@ static bool ikev2_verify_and_decrypt_sk_payload(struct ike_sa *ike,
 		 */
 		unsigned char *aad_start = auth_start;
 		size_t aad_size = enc_start - auth_start - wire_iv_size;
-
-		if (exchange_type == ISAKMP_v2_IKE_INTERMEDIATE) {
-			/* save contents of IntAuth_*_A in a chunk */
-			/* ??? does this need to be a copy? */
-			/* ??? if so, does sk_data need to be a copy? */
-			intermediate_auth = clone_bytes_as_chunk(aad_start, aad_size, "IntAuth_*_A");
-		}
 
 		/* decrypt */
 		if (DBGP(DBG_CRYPT)) {
@@ -695,7 +757,6 @@ static bool ikev2_verify_and_decrypt_sk_payload(struct ike_sa *ike,
 			      aad_start, aad_size,
 			      enc_start, enc_size, integ_size,
 			      cipherkey, false, ike->sa.st_logger)) {
-			free_chunk_content(&intermediate_auth);
 			return false;
 		}
 
@@ -736,7 +797,7 @@ static bool ikev2_verify_and_decrypt_sk_payload(struct ike_sa *ike,
 			->do_crypt(ike->sa.st_oakley.ta_encrypt,
 				   enc_start, enc_size,
 				   cipherkey,
-				   enc_iv, FALSE,
+				   enc_iv, false,
 				   ike->sa.st_logger);
 
 		if (DBGP(DBG_CRYPT)) {
@@ -761,7 +822,6 @@ static bool ikev2_verify_and_decrypt_sk_payload(struct ike_sa *ike,
 		log_state(RC_LOG, &ike->sa,
 			  "discarding invalid packet: padding-length %u (octet 0x%02x) is larger than %zu octet payload length",
 			  padlen, padlen - 1, enc_size);
-		free_chunk_content(&intermediate_auth);
 		return false;
 	}
 	if (pad_to_blocksize) {
@@ -786,46 +846,17 @@ static bool ikev2_verify_and_decrypt_sk_payload(struct ike_sa *ike,
 	*plain = chunk2(enc_start, enc_size - padlen);
 
 	/*
-	 * For Intermediate Exchange, apply PRF to the peer's messages and store in state for
-	 * further authentication.
+	 * Now that the payload has been decrypted, perform the
+	 * intermediate exchange calculation.
+	 *
+	 * For Intermediate Exchange, apply PRF to the peer's messages
+	 * and store in state for further authentication.
 	 */
 	if (exchange_type == ISAKMP_v2_IKE_INTERMEDIATE) {
-		/*
-		 * Set Adjusted Payload Length to the length of IntAuth_*_P plus the size
-		 * of the Payload header (four octets)
-		 */
-		uint8_t *adj_payload_len_start = intermediate_auth.ptr + intermediate_auth.len - ADJ_PAYLOAD_LENGTH_SIZE;
-		uint16_t adj_payload_len = enc_size - padlen + SK_HEADER_SIZE;
-		DBG(DBG_CRYPT, DBG_log("adjusted payload length: %u", adj_payload_len));
-		uint16_t adj_payload_len_no = htons(adj_payload_len);
-		memcpy(adj_payload_len_start, &adj_payload_len_no, sizeof(adj_payload_len_no));
-		/*
-		 * Set the Adjusted Length field to the sum of length of IntAuth_*_A and
-		 * IntAuth_*_P
-		 */
-		uint8_t *adj_len_start = intermediate_auth.ptr + ADJ_LENGTH_OFFSET;
-		uint32_t adj_len = (enc_start - auth_start - wire_iv_size) + (enc_size - padlen);
-		DBG(DBG_CRYPT, DBG_log("adjusted length: %u", adj_len));
-		uint32_t adj_len_no = htonl(adj_len);	/* network order */
-		memcpy(adj_len_start, &adj_len_no, sizeof(adj_len_no));
-		/*
-		 * If P(SK) not empty, append its decrypted contents IntAuth_*_A | IntAuth_*_P
-		 */
-		if (enc_size - padlen > 0) {
-			chunk_t both = clone_chunk_chunk(intermediate_auth,
-							 chunk2(enc_start, enc_size - padlen),
-							 "IntAuth_*_A | IntAuth_*_P");
-			free_chunk_content(&intermediate_auth);
-			intermediate_auth = both;
-		}
-
-		struct crypt_prf *prf = crypt_prf_init_symkey("prf(IntAuth_*_A [| IntAuth_*_P])", ike->sa.st_oakley.ta_prf,
-							 "SK_p", intermediatekey, ike->sa.st_logger);
-		crypt_prf_update_bytes(prf, "IntAuth", intermediate_auth.ptr, intermediate_auth.len);
-		struct crypt_mac mac = crypt_prf_final_mac(&prf, NULL/*no-truncation*/);
-		ike->sa.st_intermediate_packet_peer = clone_hunk(mac, "IntAuth");
+		compute_intermediate_mac(ike, intermediate_key,
+					 auth_start, *plain,
+					 &ike->sa.st_intermediate_packet_peer);
 	}
-	free_chunk_content(&intermediate_auth);
 	return true;
 }
 
@@ -911,11 +942,11 @@ bool ikev2_collect_fragment(struct msg_digest *md, struct ike_sa *ike)
 {
 	struct v2_incoming_fragments **frags = &ike->sa.st_v2_incoming[v2_msg_role(md)];
 	struct ikev2_skf *skf = &md->chain[ISAKMP_NEXT_v2SKF]->payload.v2skf;
-	pb_stream *e_pbs = &md->chain[ISAKMP_NEXT_v2SKF]->pbs;
+	struct pbs_in *e_pbs = &md->chain[ISAKMP_NEXT_v2SKF]->pbs;
 
 	if (!ike->sa.st_seen_fragmentation_supported) {
 		dbg(" fragments claiming to be from peer while peer did not signal fragmentation support - dropped");
-		return FALSE;
+		return false;
 	}
 
 	if (!ikev2_check_fragment(md, ike)) {
@@ -1007,7 +1038,7 @@ static bool ikev2_reassemble_fragments(struct ike_sa *ike,
 	 * chains).
 	 */
 	struct payload_digest sk = {
-		.pbs = same_chunk_as_in_pbs(md->raw_packet, "decrypted SFK payloads"),
+		.pbs = same_chunk_as_pbs_in(md->raw_packet, "decrypted SFK payloads"),
 		.payload_type = ISAKMP_NEXT_v2SK,
 		.payload.generic.isag_np = (*frags)->first_np,
 	};
@@ -1033,7 +1064,7 @@ bool ikev2_decrypt_msg(struct ike_sa *ike, struct msg_digest *md)
 	if (md->chain[ISAKMP_NEXT_v2SKF] != NULL) {
 		ok = ikev2_reassemble_fragments(ike, md);
 	} else {
-		pb_stream *e_pbs = &md->chain[ISAKMP_NEXT_v2SK]->pbs;
+		struct pbs_in *e_pbs = &md->chain[ISAKMP_NEXT_v2SK]->pbs;
 		/*
 		 * If so impaired, clone the encrypted message before
 		 * it gets decrypted in-place (but only once).
@@ -1055,7 +1086,7 @@ bool ikev2_decrypt_msg(struct ike_sa *ike, struct msg_digest *md)
 		chunk_t plain;
 		ok = ikev2_verify_and_decrypt_sk_payload(ike, md, c, &plain,
 							 e_pbs->cur - md->packet_pbs.start);
-		md->chain[ISAKMP_NEXT_v2SK]->pbs = same_chunk_as_in_pbs(plain, "decrypted SK payload");
+		md->chain[ISAKMP_NEXT_v2SK]->pbs = same_chunk_as_pbs_in(plain, "decrypted SK payload");
 	}
 
 	dbg("#%lu ikev2 %s decrypt %s",
@@ -1108,7 +1139,7 @@ static bool record_outbound_fragment(struct logger *logger,
 
 	/* HDR out */
 
-	pb_stream body;
+	struct pbs_out body;
 	if (!out_struct(hdr, &isakmp_hdr_desc, &frag_stream,
 			&body))
 		return false;
@@ -1122,7 +1153,7 @@ static bool record_outbound_fragment(struct logger *logger,
 	 * fragment, forces the Next Payload.
 	 */
 
-	v2SK_payload_t skf = {
+	struct v2SK_payload skf = {
 		.ike = ike,
 		.logger = logger,
 		.payload = {
@@ -1162,8 +1193,7 @@ static bool record_outbound_fragment(struct logger *logger,
 
 	/* output the fragment */
 
-	if (!pbs_out_hunk(*fragment, &skf.pbs,
-			  "cleartext fragment"))
+	if (!out_hunk(*fragment, &skf.pbs, "cleartext fragment"))
 		return false;
 
 	if (!close_v2SK_payload(&skf)) {
@@ -1184,8 +1214,8 @@ static bool record_outbound_fragment(struct logger *logger,
 	return true;
 }
 
-static bool record_outbound_fragments(const pb_stream *body,
-				      v2SK_payload_t *sk,
+static bool record_outbound_fragments(const struct pbs_out *body,
+				      struct v2SK_payload *sk,
 				      const char *desc,
 				      struct v2_outgoing_fragment **frags)
 {
@@ -1240,15 +1270,16 @@ static bool record_outbound_fragments(const pb_stream *body,
 
 	/*
 	 * Extract the hdr from the original unfragmented message.
-	 * Set it up for auto-update of it's next payload field chain.
+	 * Set it up for auto-update of its next payload field chain.
 	 */
 	struct isakmp_hdr hdr;
 	{
-		pb_stream pbs;
+		struct pbs_in pbs;
 		init_pbs(&pbs, body->start, pbs_offset(body), "sk hdr");
-		diag_t d = pbs_in_struct(&pbs, &isakmp_hdr_desc, &hdr, sizeof(hdr), NULL);
+		struct pbs_in ignored;
+		diag_t d = pbs_in_struct(&pbs, &isakmp_hdr_desc, &hdr, sizeof(hdr), &ignored);
 		if (d != NULL) {
-			log_diag(RC_LOG, sk->logger, &d, "%s", "");
+			llog_diag(RC_LOG, sk->logger, &d, "%s", "");
 			return false;
 		}
 	}
@@ -1261,11 +1292,12 @@ static bool record_outbound_fragments(const pb_stream *body,
 	 */
 	enum next_payload_types_ikev2 skf_np;
 	{
-		pb_stream pbs = same_chunk_as_in_pbs(sk->payload, "sk");
+		struct pbs_in pbs = same_chunk_as_pbs_in(sk->payload, "sk");
 		struct ikev2_generic e;
-		diag_t d = pbs_in_struct(&pbs, &ikev2_sk_desc, &e, sizeof(e), NULL);
+		struct pbs_in ignored;
+		diag_t d = pbs_in_struct(&pbs, &ikev2_sk_desc, &e, sizeof(e), &ignored);
 		if (d != NULL) {
-			log_diag(RC_LOG, sk->logger, &d, "%s", "");
+			llog_diag(RC_LOG, sk->logger, &d, "%s", "");
 			return false;
 		}
 		skf_np = e.isag_np;
@@ -1300,14 +1332,10 @@ static bool record_outbound_fragments(const pb_stream *body,
 /*
  * Record the message ready for sending.  If needed, first fragment
  * it.
- *
- * ST is where to save the outgoing message.  XXX: Currently it is
- * always the parent.  But that breaks when trying to juggle multiple
- * children trying to exchange messages.
  */
 
-stf_status record_v2SK_message(pb_stream *msg,
-			       v2SK_payload_t *sk,
+stf_status record_v2SK_message(struct pbs_out *msg,
+			       struct v2SK_payload *sk,
 			       const char *what,
 			       enum message_role message)
 {
@@ -1357,4 +1385,83 @@ struct ikev2_id build_v2_id_payload(const struct end *end, shunk_t *body,
 		id_header.isai_res3 = ISAKMP_PAYLOAD_FLAG_LIBRESWAN_BOGUS;
 	}
 	return id_header;
+}
+
+bool open_v2_payload(const char *story,
+		     struct ike_sa *ike, struct logger *logger,
+		     struct msg_digest *request_md, enum isakmp_xchg_type exchange_type,
+		     uint8_t *buf, size_t sizeof_buf, struct v2_payload *payload,
+		     enum payload_security security)
+{
+	*payload = (struct v2_payload) {
+		.story = story,
+		.ike = ike,
+		.logger = logger,
+		.security = security,
+		.role = (request_md != NULL ? MESSAGE_RESPONSE : MESSAGE_REQUEST),
+	};
+
+	payload->message = open_pbs_out(story, buf, sizeof_buf, logger);
+
+	payload->body = open_v2_message(&payload->message, ike, request_md, exchange_type);
+	if (!pbs_ok(&payload->body)) {
+		llog(RC_LOG, payload->logger,
+		     "error initializing hdr for encrypted notification");
+		return false;
+	}
+
+	switch (security) {
+	case ENCRYPTED_PAYLOAD:
+		/* never encrypt an IKE_SA_INIT exchange */
+		if (exchange_type == ISAKMP_v2_IKE_SA_INIT) {
+			pexpect_fail(payload->logger, HERE,
+				     "exchange type IKE_SA_INIT is invalid for encrypted notification");
+			return false;
+		}
+		/* check things are at least protected */
+		if (!pexpect(ike->sa.hidden_variables.st_skeyid_calculated)) {
+			return false;
+		}
+		payload->sk = open_v2SK_payload(logger, &payload->body, ike);
+		if (!pbs_ok(&payload->sk.pbs)) {
+			return false;
+		}
+		payload->pbs = &payload->sk.pbs;
+		break;
+	case UNENCRYPTED_PAYLOAD:
+		/* unsecured payload when secured allowed? */
+		pexpect(!ike->sa.hidden_variables.st_skeyid_calculated);
+		payload->pbs = &payload->body;
+		break;
+	}
+
+	return true;
+}
+
+bool close_and_record_v2_payload(struct v2_payload *payload)
+{
+	switch (payload->security) {
+	case ENCRYPTED_PAYLOAD:
+		if (!close_v2SK_payload(&payload->sk)) {
+			return false;
+		}
+		close_output_pbs(&payload->body);
+		close_output_pbs(&payload->message);
+		stf_status ret = encrypt_v2SK_payload(&payload->sk);
+		if (ret != STF_OK) {
+			llog(RC_LOG, payload->logger,
+			     "error encrypting response");
+			return false;
+		}
+		break;
+	case UNENCRYPTED_PAYLOAD:
+		close_output_pbs(&payload->body);
+		close_output_pbs(&payload->message);
+		break;
+	}
+
+	record_v2_message(payload->ike, &payload->message,
+			  payload->story, payload->role);
+
+	return true;
 }

@@ -157,25 +157,33 @@ struct jambuf;
 /*
  * By default messages are broadcast (to both log files and whack),
  * mix-in one of these options to limit this.
+ *
+ * This means that a simple RC_* code will go to both whack and and
+ * the log files.
  */
 
 enum stream {
-	/*
-	 * This means that a simple RC_* code will go to both whack
-	 * and and the log files.
-	 */
 	/* Mask the whack RC; max value is 64435+200 */
 	RC_MASK      = 0x0fffff,
 	STREAM_MASK  = 0xf00000,
-	/*                         syslog()           Prefixes    */
-	/*                         Severity  Whack  Object  Debug */
-	ALL_STREAMS  = 0x000000, /* WARNING   yes    yes          */
-	LOG_STREAM   = 0x100000, /* WARNING   no     yes          */
-	DEBUG_STREAM = 0x200000, /*  DEBUG    no     <*>     "| " */
-	WHACK_STREAM = 0x300000, /*   N/A     yes    yes          */
-	ERROR_STREAM = 0x400000, /*   ERR     no     yes          */
+	NO_PREFIX   = 0x1000000,
+	/*                         syslog()                       */
+	/*                         Severity  Whack  Tools  Prefix */
+	ALL_STREAMS  = 0x000000, /* WARNING   yes    err?   <o>   */
+	LOG_STREAM   = 0x100000, /* WARNING   no     err?   <o>   */
+	DEBUG_STREAM = 0x200000, /*  DEBUG    no     err   |<o>   */
+	WHACK_STREAM = 0x300000, /*   N/A     yes    err    <o>   */
+	ERROR_STREAM = 0x400000, /*   ERR     no     err    <o>   */
 	NO_STREAM    = 0xf00000, /*   N/A     N/A                 */
-	/* <1> when enabled */
+	/*
+	 * <o>: add prefix when object is available
+	 *
+	 * |<o>: add both "| " and prefex when object is available and
+         * feature is enabled
+	 *
+	 * err?: write to stderr when enabled (tests log_to_stderr,
+	 * typically via -v).
+	 */
 #define ERROR_FLAGS (ERROR_STREAM|RC_LOG_SERIOUS)
 };
 
@@ -201,8 +209,9 @@ struct logger_object_vec {
 #define jam_logger_prefix(BUF, LOGGER) (LOGGER)->object_vec->jam_object_prefix(BUF, (LOGGER)->object)
 #define jam_logger_prefix_rc(BUF, LOGGER, RC_FLAGS)			\
 	({								\
-		if (((RC_FLAGS) & STREAM_MASK) != DEBUG_STREAM ||	\
-		    DBGP(DBG_ADD_PREFIX)) {				\
+		if (((RC_FLAGS) & NO_PREFIX) == LEMPTY &&		\
+		    (((RC_FLAGS) & STREAM_MASK) != DEBUG_STREAM ||	\
+		     DBGP(DBG_ADD_PREFIX))) {				\
 			jam_logger_prefix(BUF, LOGGER);			\
 		}							\
 	})
@@ -214,6 +223,15 @@ struct logger_object_vec {
 #define suppress_log(LOGGER) (LOGGER)->object_vec->suppress_object_log((LOGGER)->object)
 };
 
+bool suppress_object_log_false(const void *object);
+bool suppress_object_log_true(const void *object);
+size_t jam_object_prefix_none(struct jambuf *buf, const void *object);
+
+#ifndef FAILSAFE_LOGGER
+extern const struct logger failsafe_logger;
+#define FAILSAFE_LOGGER
+#endif
+
 struct logger {
 	struct fd *global_whackfd;
 	struct fd *object_whackfd;
@@ -223,6 +241,9 @@ struct logger {
 	/* used by timing to nest its logging output */
 	int timing_level;
 };
+
+#define PRI_LOGGER "logger@%p/"PRI_FD"/"PRI_FD
+#define pri_logger(LOGGER) (LOGGER), (LOGGER) == NULL ? NULL : (LOGGER)->global_whackfd, (LOGGER) == NULL ? NULL : (LOGGER)->object_whackfd
 
 void llog(lset_t rc_flags,
 	  const struct logger *log,
@@ -238,18 +259,6 @@ void jambuf_to_logger(struct jambuf *buf, const struct logger *logger, lset_t rc
 		for (jam_logger_prefix_rc(BUF, LOGGER, RC_FLAGS);	\
 		     BUF != NULL;					\
 		     jambuf_to_logger(BUF, (LOGGER), RC_FLAGS), BUF = NULL)
-
-/*
- * Fallback for debug and panic cases where making a logger available
- * is a pain (for instance deep inside code that shouldn't panic).
- *
- * XXX: Currently the error code, when the main thread, writes to
- * whack when available.  Long term it may not (it can't work when on
- * a thread).
- */
-
-void jambuf_to_error_stream(struct jambuf *buf);
-void jambuf_to_debug_stream(struct jambuf *buf);
 
 /*
  * Wrap <message> in a prefix and suffix where the suffix contains
@@ -269,17 +278,23 @@ void libreswan_exit(enum pluto_exit_code rc) NEVER_RETURNS;
 
 /*
  * XXX: The message format is:
- *   ERROR: <log-prefix><message...>
+ *   ERROR: <log-prefix><message...>[. Errno: <errno>: <strerr>"]
  * and not:
- *   <log-prefix>ERROR: <message...>
+ *   <log-prefix>ERROR: <message...>...
  */
-void log_error(struct logger *logger, const char *message, ...) PRINTF_LIKE(2);
+
+void log_error(struct logger *logger, int error,
+	       const char *message, ...) PRINTF_LIKE(3);
+
 #define log_errno(LOGGER, ERRNO, FMT, ...)				\
 	{								\
 		int e_ = ERRNO; /* save value across va args */		\
-		log_error(LOGGER, FMT". "PRI_ERRNO,			\
-			  ##__VA_ARGS__, pri_errno(e_));		\
+		log_error(LOGGER, e_, FMT, ##__VA_ARGS__); \
 	}
+
+/* like log_error() but no ERROR: prefix */
+void llog_errno(lset_t rc_flags, const struct logger *logger, int error,
+		const char *message, ...) PRINTF_LIKE(4);
 
 /*
  * XXX: The message format is:
@@ -287,22 +302,10 @@ void log_error(struct logger *logger, const char *message, ...) PRINTF_LIKE(2);
  * and not:
  *   <log-prefix>FATAL ERROR: <message...>
  */
-void fatal(enum pluto_exit_code rc, struct logger *logger,
+void fatal(enum pluto_exit_code rc, const struct logger *logger,
 	   const char *message, ...) PRINTF_LIKE(3) NEVER_RETURNS;
-#define fatal_errno(RC, LOGGER, ERRNO, FMT, ...)			\
-	{								\
-		int e_ = ERRNO; /* save value across va args */		\
-		fatal(RC, LOGGER, FMT". "PRI_ERRNO,			\
-		      ##__VA_ARGS__, pri_errno(e_));			\
-	}
-
-/*
- * E must have been saved!  Assume it is used as "... "PRI_ERRNO.
- *
- *   _Errno E: <strerror(E)>
- */
-#define PRI_ERRNO "Errno %d: %s"
-#define pri_errno(E) (E), strerror(E)
+void fatal_errno(enum pluto_exit_code rc, const struct logger *logger,
+		 int error, const char *message, ...) PRINTF_LIKE(4) NEVER_RETURNS;
 
 /*
  * Log debug messages to the main log stream, but not the WHACK log
@@ -338,6 +341,7 @@ extern lset_t cur_debugging;	/* current debugging level */
 
 /* DBG_*() are unconditional */
 void DBG_log(const char *message, ...) PRINTF_LIKE(1);
+void DBG_va_list(const char *message, va_list ap) PRINTF_LIKE_VA(1);
 void DBG_dump(const char *label, const void *p, size_t len);
 #define DBG_dump_hunk(LABEL, HUNK)				\
 	{							\
@@ -413,18 +417,29 @@ void lswlog_pexpect_example(void *p)
 }
 #endif
 
-#define pexpect(ASSERTION)						\
+extern void llog_pexpect(const struct logger *logger, where_t where,
+			 const char *message, ...) PRINTF_LIKE(3);
+
+#define PEXPECT(LOGGER, ASSERTION)					\
 	({								\
-		bool assertion__ = ASSERTION;				\
+		/* wrapping ASSERTION in parens suppresses -Wparen */	\
+		bool assertion__ = ASSERTION; /* no parens */		\
 		if (!assertion__) {					\
-			log_pexpect(HERE, "%s", #ASSERTION);		\
+			where_t here_ = HERE;				\
+			const struct logger *logger_ = LOGGER;		\
+			llog_pexpect(logger_, here_, "%s", #ASSERTION);	\
 		}							\
 		assertion__; /* result */				\
 	})
 
-void pexpect_fail(struct logger *logger, where_t where, const char *message, ...) PRINTF_LIKE(3);
+/*
+ * older: message does not reach whack
+ */
 
-void log_pexpect(where_t where, const char *message, ...) PRINTF_LIKE(2);
+#define pexpect(ASSERTION)  PEXPECT(&failsafe_logger, ASSERTION)
+#define log_pexpect(WHERE, FMT, ...) llog_pexpect(&failsafe_logger, WHERE, FMT,##__VA_ARGS__)
+#define pexpect_fail llog_pexpect
+#define llog_pexpect_fail llog_pexpect
 
 /* for a switch statement */
 

@@ -64,7 +64,9 @@
 #include "server.h"
 #include "keys.h"
 #include "ipsec_doi.h"	/* needs demux.h and state.h */
+#ifdef USE_PAM_AUTH
 #include "pam_auth.h"
+#endif
 #include "crypto.h"
 #include "ike_alg.h"
 #include "secrets.h"
@@ -186,10 +188,10 @@ static void fixup_xauth_hash(struct state *st,
  */
 static stf_status isakmp_add_attr(pb_stream *strattr,
 				   const int attr_type,
-				   const ip_address *ia,
+				   const ip_address ia,
 				   const struct state *st)
 {
-	bool ok = TRUE;
+	bool ok = true;
 	struct connection *c = st->st_connection;
 
 	/* ISAKMP attr out */
@@ -209,7 +211,7 @@ static stf_status isakmp_add_attr(pb_stream *strattr,
 	{
 		diag_t d = pbs_out_address(&attrval, ia, "IP_addr");
 		if (d != NULL) {
-			log_diag(RC_LOG_SERIOUS, attrval.outs_logger, &d, "%s", "");
+			llog_diag(RC_LOG_SERIOUS, attrval.outs_logger, &d, "%s", "");
 			return STF_INTERNAL_ERROR;
 		}
 		break;
@@ -217,10 +219,10 @@ static stf_status isakmp_add_attr(pb_stream *strattr,
 
 	case INTERNAL_IP4_SUBNET:
 	{
-		ip_address client_addr = selector_prefix(&c->spd.this.client);
-		diag_t d = pbs_out_address(&attrval, &client_addr, "IP4_subnet");
+		ip_address client_addr = selector_prefix(c->spd.this.client);
+		diag_t d = pbs_out_address(&attrval, client_addr, "IP4_subnet");
 		if (d != NULL) {
-			log_diag(RC_LOG_SERIOUS, attrval.outs_logger, &d, "%s", "");
+			llog_diag(RC_LOG_SERIOUS, attrval.outs_logger, &d, "%s", "");
 			return STF_INTERNAL_ERROR;
 		}
 	}
@@ -247,7 +249,7 @@ static stf_status isakmp_add_attr(pb_stream *strattr,
 
 		while (ipstr != NULL) {
 			ip_address dnsip;
-			err_t e = ttoaddr_num(ipstr, 0, AF_INET, &dnsip);
+			err_t e = ttoaddress_num(shunk1(ipstr), &ipv4_info, &dnsip);
 
 			if (e != NULL) {
 				log_state(RC_LOG_SERIOUS, st,
@@ -255,9 +257,9 @@ static stf_status isakmp_add_attr(pb_stream *strattr,
 				return STF_INTERNAL_ERROR;
 			}
 			/* emit attribute's value */
-			diag_t d = pbs_out_address(&attrval, &dnsip, "IP4_dns");
+			diag_t d = pbs_out_address(&attrval, dnsip, "IP4_dns");
 			if (d != NULL) {
-				log_diag(RC_LOG_SERIOUS, attrval.outs_logger, &d, "%s", "");
+				llog_diag(RC_LOG_SERIOUS, attrval.outs_logger, &d, "%s", "");
 				return STF_INTERNAL_ERROR;
 			}
 
@@ -300,8 +302,8 @@ static stf_status isakmp_add_attr(pb_stream *strattr,
 	case CISCO_SPLIT_INC:
 	{
 		/* XXX: bitstomask(c->spd.this.client.maskbits), */
-		ip_address mask = subnet_mask(&c->spd.this.client);
-		ip_address addr = subnet_prefix(&c->spd.this.client);
+		ip_address mask = selector_prefix_mask(c->spd.this.client);
+		ip_address addr = selector_prefix(c->spd.this.client);
 		struct CISCO_split_item i = {
 			.cs_addr = { htonl(ntohl_address(&addr)), },
 			.cs_mask = { htonl(ntohl_address(&mask)), },
@@ -311,10 +313,13 @@ static stf_status isakmp_add_attr(pb_stream *strattr,
 		break;
 	}
 	default:
+	{
+		esb_buf b;
 		log_state(RC_LOG, st,
 			  "attempt to send unsupported mode cfg attribute %s.",
-			  enum_show(&modecfg_attr_names, attr_type));
+			  enum_show(&modecfg_attr_names, attr_type, &b));
 		break;
+	}
 	}
 
 	if (!ok)
@@ -390,12 +395,12 @@ static stf_status modecfg_resp(struct state *st,
 				log_state(RC_LOG, st, "lease_an_address failure %s", e);
 				return STF_INTERNAL_ERROR;
 			}
-			ia = selector_prefix(&c->spd.that.client);
+			ia = selector_prefix(c->spd.that.client);
 			address_buf iab;
 			dbg("a lease %s", str_address(&ia, &iab));
 		} else {
-			pexpect(subnet_is_specified(&c->spd.that.client));
-			ia = selector_prefix(&c->spd.that.client);
+			pexpect(!selector_is_unset(&c->spd.that.client));
+			ia = selector_prefix(c->spd.that.client);
 			address_buf iab;
 			dbg("a client %s", str_address(&ia, &iab));
 		}
@@ -410,7 +415,7 @@ static stf_status modecfg_resp(struct state *st,
 		attr_type = 0;
 		while (resp != LEMPTY) {
 			if (resp & 1) {
-				stf_status ret = isakmp_add_attr(&strattr, attr_type, &ia, st);
+				stf_status ret = isakmp_add_attr(&strattr, attr_type, ia, st);
 				if (ret != STF_OK)
 					return ret;
 			}
@@ -431,24 +436,24 @@ static stf_status modecfg_resp(struct state *st,
 		 */
 		if (c->modecfg_domains != NULL) {
 			dbg("We are sending '%s' as domain", strtok(c->modecfg_domains, ", "));
-			isakmp_add_attr(&strattr, MODECFG_DOMAIN, &ia, st);
+			isakmp_add_attr(&strattr, MODECFG_DOMAIN, ia, st);
 		} else {
 			dbg("we are not sending a domain");
 		}
 
 		if (c->modecfg_banner != NULL) {
 			dbg("We are sending '%s' as banner", c->modecfg_banner);
-			isakmp_add_attr(&strattr, MODECFG_BANNER, &ia, st);
+			isakmp_add_attr(&strattr, MODECFG_BANNER, ia, st);
 		} else {
 			dbg("We are not sending a banner");
 		}
 
 		if (selector_is_unset(&c->spd.this.client) ||
-		    selector_contains_all_addresses(&c->spd.this.client)) {
+		    selector_is_all(c->spd.this.client)) {
 			dbg("We are 0.0.0.0/0 so not sending CISCO_SPLIT_INC");
 		} else {
 			dbg("We are sending our subnet as CISCO_SPLIT_INC");
-			isakmp_add_attr(&strattr, CISCO_SPLIT_INC, &ia, st);
+			isakmp_add_attr(&strattr, CISCO_SPLIT_INC, ia, st);
 		}
 
 		if (!ikev1_close_message(&strattr, st))
@@ -515,7 +520,7 @@ static stf_status modecfg_send_set(struct state *st)
 		     MODECFG_SET_ITEM,
 		     &rbody,
 		     ISAKMP_CFG_SET,
-		     TRUE,
+		     true,
 		     0 /* XXX ID */);
 
 	if (stat != STF_OK)
@@ -545,7 +550,7 @@ stf_status modecfg_start_set(struct state *st)
 		/* pick a new message id */
 		st->st_v1_msgid.phase15 = generate_msgid(st);
 	}
-	st->hidden_variables.st_modecfg_vars_set = TRUE;
+	st->hidden_variables.st_modecfg_vars_set = true;
 
 	return modecfg_send_set(st);
 }
@@ -761,7 +766,7 @@ stf_status modecfg_send_request(struct state *st)
 		clear_retransmits(st);
 		start_retransmits(st);
 	}
-	st->hidden_variables.st_modecfg_started = TRUE;
+	st->hidden_variables.st_modecfg_started = true;
 
 	return STF_OK;
 }
@@ -855,52 +860,61 @@ static stf_status xauth_send_status(struct state *st, int status)
 	return STF_OK;
 }
 
+/*
+ * set user defined ip address or pool
+ */
+
 static bool add_xauth_addresspool(struct connection *c,
 				  const char *userid,
 				  const char *addresspool,
 				  struct logger *logger)
 {
-	/* set user defined ip address or pool */
-	bool ret = FALSE;
-	err_t er;
+	dbg("XAUTH: adding addresspool entry %s for the conn %s user %s",
+	    addresspool, c->name, userid);
+
+	/* allows <address>, <address>-<address> and <address>/bits */
+
 	ip_range pool_range;
-
-	if (strchr(addresspool, '-') == NULL) {
-		/* convert single ip address to addresspool */
-		char single_addresspool[128];
-
-		snprintf(single_addresspool, sizeof(single_addresspool),
-			"%s-%s",
-			addresspool, addresspool);
-		dbg("XAUTH: adding single ip addresspool entry %s for the conn %s user=%s",
-		    single_addresspool, c->name, userid);
-		er = ttorange(single_addresspool, &ipv4_info, &pool_range);
-	} else {
-		dbg("XAUTH: adding addresspool entry %s for the conn %s user %s",
-		    addresspool, c->name, userid);
-		er = ttorange(addresspool, &ipv4_info, &pool_range);
-	}
-	if (er != NULL) {
+	err_t err = ttorange(addresspool, &ipv4_info, &pool_range);
+	if (err != NULL) {
 		llog(RC_LOG, logger,
-			    "XAUTH IP address %s is not valid %s user=%s",
-			    addresspool, er, userid);
-	} else {
-		/* install new addresspool */
-
-		/* delete existing pool if it exists */
-		if (c->pool != NULL) {
-			free_that_address_lease(c);
-			unreference_addresspool(c);
-		}
-
-		c->pool = install_addresspool(&pool_range, logger);
-		if (c->pool != NULL) {
-			reference_addresspool(c);
-			ret = TRUE;
-		}
+		     "XAUTH IP addresspool %s for the conn %s user %s is not valid: %s",
+		     addresspool, c->name, userid, err);
+		return false;
 	}
 
-	return ret;
+	if (range_size(pool_range) == 0) {
+		/* should have been rejected by ttorange() */
+		llog(RC_LOG, logger,
+		     "XAUTH IP addresspool %s for the conn %s user=%s is empty!?!",
+		     addresspool, c->name, userid);
+		return false;
+	}
+
+	if (address_is_any(range_start(pool_range))) {
+		llog(RC_LOG, logger,
+		     "XAUTH IP addresspool %s for the conn %s user=%s cannot start at address zero",
+		     addresspool, c->name, userid);
+		return false;
+	}
+
+	/* install new addresspool */
+
+	/* delete existing pool if it exists */
+	if (c->pool != NULL) {
+		free_that_address_lease(c);
+		unreference_addresspool(c);
+	}
+
+	diag_t d = install_addresspool(pool_range, &c->pool);
+	if (d != NULL) {
+		llog_diag(RC_CLASH, logger, &d, "XAUTH: invalid addresspool for the conn %s user %s: ",
+			 c->name, userid);
+		return false;
+	}
+
+	reference_addresspool(c);
+	return true;
 }
 
 /** Do authentication via /etc/ipsec.d/passwd file using MD5 passwords
@@ -934,7 +948,7 @@ static bool do_file_authentication(struct state *st, const char *name,
 	char pswdpath[PATH_MAX];
 	char line[1024]; /* we hope that this is more than enough */
 	int lineno = 0;
-	bool win = FALSE;
+	bool win = false;
 
 	snprintf(pswdpath, sizeof(pswdpath), "%s/passwd", lsw_init_options()->confddir);
 
@@ -944,7 +958,7 @@ static bool do_file_authentication(struct state *st, const char *name,
 		log_state(RC_LOG, st,
 			  "XAUTH: unable to open password file (%s) for verification",
 			  pswdpath);
-		return FALSE;
+		return false;
 	}
 
 	log_state(RC_LOG, st, "XAUTH: password file (%s) open.", pswdpath);
@@ -1041,7 +1055,7 @@ static bool do_file_authentication(struct state *st, const char *name,
 					if (!add_xauth_addresspool(c, userid,
 								   addresspool,
 								   st->st_logger)) {
-						win = FALSE;
+						win = false;
 						continue;	/* try other entries */
 					}
 				}
@@ -1059,11 +1073,13 @@ static bool do_file_authentication(struct state *st, const char *name,
  * method to verify the user/password
  */
 
-static pamauth_callback_t ikev1_xauth_callback;	/* type assertion */
+#ifdef USE_PAM_AUTH
+static pam_auth_callback_fn ikev1_xauth_callback;	/* type assertion */
+#endif
 
-static void ikev1_xauth_callback(struct state *st,
-				 struct msg_digest *md UNUSED,
-				 const char *name, bool results)
+static stf_status ikev1_xauth_callback(struct state *st,
+				       struct msg_digest *md UNUSED,
+				       const char *name, bool results)
 {
 	/*
 	 * If XAUTH authentication failed, should we soft fail or hard fail?
@@ -1074,8 +1090,8 @@ static void ikev1_xauth_callback(struct state *st,
 		log_state(RC_LOG, st,
 			  "XAUTH: authentication for %s failed, but policy is set to soft fail",
 			  name);
-		st->st_xauth_soft = TRUE; /* passed to updown for notification */
-		results = TRUE;
+		st->st_xauth_soft = true; /* passed to updown for notification */
+		results = true;
 	}
 
 	if (results) {
@@ -1100,6 +1116,7 @@ static void ikev1_xauth_callback(struct state *st,
 		/* ??? result of xauth_send_status is ignored */
 		xauth_send_status(st, XAUTH_STATUS_FAIL);
 	}
+	return STF_SKIP_COMPLETE_STATE_TRANSITION;
 }
 
 /*
@@ -1157,8 +1174,8 @@ static void xauth_launch_authent(struct state *st,
 	/*
 	 * XAUTH somehow already in progress?
 	 */
-#ifdef AUTH_HAVE_PAM
-	if (st->st_pamauth != NULL)
+#ifdef USE_PAM_AUTH
+	if (st->st_pam_auth != NULL)
 		return;
 #endif
 
@@ -1175,15 +1192,13 @@ static void xauth_launch_authent(struct state *st,
 	event_delete(EVENT_v1_SEND_XAUTH, st);
 
 	switch (st->st_connection->xauthby) {
-#ifdef AUTH_HAVE_PAM
+#ifdef USE_PAM_AUTH
 	case XAUTHBY_PAM:
 		log_state(RC_LOG, st,
 			  "XAUTH: PAM authentication method requested to authenticate user '%s'",
 			  arg_name);
-		auth_fork_pam_process(st,
-				       arg_name, arg_password,
-				       "XAUTH",
-				       ikev1_xauth_callback);
+		pam_auth_fork_request(st, arg_name, arg_password,
+				      "XAUTH", ikev1_xauth_callback);
 		event_schedule(EVENT_PAM_TIMEOUT, EVENT_PAM_TIMEOUT_DELAY, st);
 		break;
 #endif
@@ -1217,10 +1232,11 @@ static void xauth_launch_authent(struct state *st,
 /* log a nice description of an unsupported attribute */
 static void log_bad_attr(const char *kind, enum_names *ed, unsigned val)
 {
+	esb_buf b;
 	dbg("Unsupported %s %s attribute %s received.",
 	    kind,
 	    (val & ISAKMP_ATTR_AF_MASK) == ISAKMP_ATTR_AF_TV ? "basic" : "long",
-	    enum_show(ed, val & ISAKMP_ATTR_RTYPE_MASK));
+	    enum_show(ed, val & ISAKMP_ATTR_RTYPE_MASK, &b));
 }
 
 /*
@@ -1244,8 +1260,8 @@ stf_status xauth_inR0(struct state *st, struct msg_digest *md)
 	static unsigned char unknown[] = "<unknown>";	/* never written to */
 	chunk_t name;
 	chunk_t password = EMPTY_CHUNK;
-	bool gotname = FALSE,
-		gotpassword = FALSE;
+	bool gotname = false,
+		gotpassword = false;
 
 	name = chunk2(unknown, sizeof(unknown) - 1);	/* to make diagnostics easier */
 
@@ -1271,7 +1287,7 @@ stf_status xauth_inR0(struct state *st, struct msg_digest *md)
 		diag_t d = pbs_in_struct(attrs, &isakmp_xauth_attribute_desc,
 					 &attr, sizeof(attr), &strattr);
 		if (d != NULL) {
-			log_diag(RC_LOG, st->st_logger, &d, "%s", "");
+			llog_diag(RC_LOG, st->st_logger, &d, "%s", "");
 			/* fail if malformed */
 			return STF_FAIL;
 		}
@@ -1280,8 +1296,9 @@ stf_status xauth_inR0(struct state *st, struct msg_digest *md)
 		case XAUTH_TYPE | ISAKMP_ATTR_AF_TV:
 			/* since we only accept XAUTH_TYPE_GENERIC we don't need to record this attribute */
 			if (attr.isaat_lv != XAUTH_TYPE_GENERIC) {
+				esb_buf b;
 				dbg("unsupported XAUTH_TYPE value %s received",
-				    enum_show(&xauth_type_names, attr.isaat_lv));
+				    enum_show(&xauth_type_names, attr.isaat_lv, &b));
 				return STF_FAIL + NO_PROPOSAL_CHOSEN;
 			}
 			break;
@@ -1298,7 +1315,7 @@ stf_status xauth_inR0(struct state *st, struct msg_digest *md)
 				return STF_FAIL + NO_PROPOSAL_CHOSEN;
 			}
 			name = chunk2(strattr.cur, sz);
-			gotname = TRUE;
+			gotname = true;
 			break;
 
 		case XAUTH_USER_PASSWORD | ISAKMP_ATTR_AF_TLV:
@@ -1319,7 +1336,7 @@ stf_status xauth_inR0(struct state *st, struct msg_digest *md)
 				return STF_FAIL + NO_PROPOSAL_CHOSEN;
 			}
 			password = chunk2(strattr.cur, sz);
-			gotpassword = TRUE;
+			gotpassword = true;
 			break;
 
 		default:
@@ -1376,7 +1393,7 @@ stf_status xauth_inR1(struct state *st, struct msg_digest *md UNUSED)
 {
 	log_state(RC_LOG, st, "XAUTH: xauth_inR1(STF_OK)");
 	/* Back to where we were */
-	st->st_oakley.doing_xauth = FALSE;
+	st->st_oakley.doing_xauth = false;
 
 	if (!st->st_connection->spd.this.modecfg_server) {
 		dbg("not server, starting new exchange");
@@ -1415,7 +1432,7 @@ stf_status xauth_inR1(struct state *st, struct msg_digest *md UNUSED)
 stf_status modecfg_inR0(struct state *st, struct msg_digest *md)
 {
 	struct pbs_out rbody;
-	ikev1_init_pbs_out_from_md_hdr(md, TRUE,
+	ikev1_init_pbs_out_from_md_hdr(md, true,
 				       &reply_stream, reply_buffer, sizeof(reply_buffer),
 				       &rbody, st->st_logger);
 
@@ -1448,7 +1465,7 @@ stf_status modecfg_inR0(struct state *st, struct msg_digest *md)
 			diag_t d = pbs_in_struct(attrs, &isakmp_xauth_attribute_desc,
 						 &attr, sizeof(attr), &strattr);
 			if (d != NULL) {
-				log_diag(RC_LOG, st->st_logger, &d, "%s", "");
+				llog_diag(RC_LOG, st->st_logger, &d, "%s", "");
 				/* reject malformed */
 				return STF_FAIL;
 			}
@@ -1473,7 +1490,7 @@ stf_status modecfg_inR0(struct state *st, struct msg_digest *md)
 			stf_status stat = modecfg_resp(st, resp,
 						       &rbody,
 						       ISAKMP_CFG_REPLY,
-						       TRUE,
+						       true,
 						       ma->isama_identifier);
 
 			if (stat != STF_OK) {
@@ -1502,7 +1519,7 @@ stf_status modecfg_inR0(struct state *st, struct msg_digest *md)
  */
 static stf_status modecfg_inI2(struct msg_digest *md, pb_stream *rbody)
 {
-	struct state *const st = md->st;
+	struct state *const st = md->v1_st;
 	struct isakmp_mode_attr *ma = &md->chain[ISAKMP_NEXT_MCFG_ATTR]->payload.mode_attribute;
 	pb_stream *attrs = &md->chain[ISAKMP_NEXT_MCFG_ATTR]->pbs;
 	uint16_t isama_id = ma->isama_identifier;
@@ -1528,7 +1545,7 @@ static stf_status modecfg_inI2(struct msg_digest *md, pb_stream *rbody)
 		diag_t d = pbs_in_struct(attrs, &isakmp_xauth_attribute_desc,
 					 &attr, sizeof(attr), &strattr);
 		if (d != NULL) {
-			log_diag(RC_LOG, st->st_logger, &d, "%s", "");
+			llog_diag(RC_LOG, st->st_logger, &d, "%s", "");
 			/* reject malformed */
 			return STF_FAIL;
 		}
@@ -1541,17 +1558,17 @@ static stf_status modecfg_inI2(struct msg_digest *md, pb_stream *rbody)
 			ip_address a;
 			diag_t d = pbs_in_address(&strattr, &a, &ipv4_info, "addr");
 			if (d != NULL) {
-				log_diag(RC_LOG, st->st_logger, &d, "%s", "");
+				llog_diag(RC_LOG, st->st_logger, &d, "%s", "");
 				return STF_FATAL;
 			}
-			c->spd.this.client = selector_from_address(&a);
+			c->spd.this.client = selector_from_address(a);
 
-			c->spd.this.has_client = TRUE;
+			c->spd.this.has_client = true;
 			subnet_buf caddr;
-			str_subnet(&c->spd.this.client, &caddr);
+			str_selector_subnet(&c->spd.this.client, &caddr);
 			log_state(RC_LOG, st, "Received IP address %s", caddr.buf);
 
-			if (!address_is_specified(&c->spd.this.host_srcip)) {
+			if (!address_is_specified(c->spd.this.host_srcip)) {
 				log_state(RC_LOG, st, "setting ip source address to %s",
 					  caddr.buf);
 				c->spd.this.host_srcip = a;
@@ -1586,7 +1603,7 @@ static stf_status modecfg_inI2(struct msg_digest *md, pb_stream *rbody)
 		stf_status stat = modecfg_resp(st, resp,
 					       rbody,
 					       ISAKMP_CFG_ACK,
-					       FALSE,
+					       false,
 					       isama_id);
 
 		if (stat != STF_OK) {
@@ -1602,7 +1619,7 @@ static stf_status modecfg_inI2(struct msg_digest *md, pb_stream *rbody)
 	 */
 	st->st_v1_msgid.phase15 = v1_MAINMODE_MSGID;
 	if (resp != LEMPTY)
-		st->hidden_variables.st_modecfg_vars_set = TRUE;
+		st->hidden_variables.st_modecfg_vars_set = true;
 
 	dbg("modecfg_inI2(STF_OK)");
 	return STF_OK;
@@ -1618,7 +1635,7 @@ static stf_status modecfg_inI2(struct msg_digest *md, pb_stream *rbody)
 stf_status modecfg_inR1(struct state *st, struct msg_digest *md)
 {
 	struct pbs_out rbody;
-	ikev1_init_pbs_out_from_md_hdr(md, TRUE,
+	ikev1_init_pbs_out_from_md_hdr(md, true,
 				       &reply_stream, reply_buffer, sizeof(reply_buffer),
 				       &rbody, st->st_logger);
 
@@ -1647,10 +1664,11 @@ stf_status modecfg_inR1(struct state *st, struct msg_digest *md)
 		while (pbs_left(attrs) >= isakmp_xauth_attribute_desc.size) {
 			struct isakmp_attribute attr;
 
+			pb_stream ignored;	/* we ignore the attribute value */
 			diag_t d = pbs_in_struct(attrs, &isakmp_xauth_attribute_desc,
-						 &attr, sizeof(attr), NULL);
+						 &attr, sizeof(attr), &ignored);
 			if (d != NULL) {
-				log_diag(RC_LOG, st->st_logger, &d, "%s", "");
+				llog_diag(RC_LOG, st->st_logger, &d, "%s", "");
 				/* reject malformed */
 				return STF_FAIL;
 			}
@@ -1687,7 +1705,7 @@ stf_status modecfg_inR1(struct state *st, struct msg_digest *md)
 			diag_t d = pbs_in_struct(attrs, &isakmp_xauth_attribute_desc,
 						 &attr, sizeof(attr), &strattr);
 			if (d != NULL) {
-				log_diag(RC_LOG, st->st_logger, &d, "%s", "");
+				llog_diag(RC_LOG, st->st_logger, &d, "%s", "");
 				/* reject malformed */
 				return STF_FAIL;
 			}
@@ -1700,19 +1718,19 @@ stf_status modecfg_inR1(struct state *st, struct msg_digest *md)
 				ip_address a;
 				diag_t d = pbs_in_address(&strattr, &a, &ipv4_info, "addr");
 				if (d != NULL) {
-					log_diag(RC_LOG, st->st_logger, &d, "%s", "");
+					llog_diag(RC_LOG, st->st_logger, &d, "%s", "");
 					return STF_FATAL;
 				}
-				c->spd.this.client = selector_from_address(&a);
+				c->spd.this.client = selector_from_address(a);
 
-				c->spd.this.has_client = TRUE;
+				c->spd.this.has_client = true;
 				subnet_buf caddr;
-				str_subnet(&c->spd.this.client, &caddr);
+				str_selector_subnet(&c->spd.this.client, &caddr);
 				log_state(RC_INFORMATIONAL, st,
 					  "Received IPv4 address: %s",
 					  caddr.buf);
 
-				if (!address_is_specified(&c->spd.this.host_srcip)) {
+				if (!address_is_specified(c->spd.this.host_srcip)) {
 					dbg("setting ip source address to %s",
 					    caddr.buf);
 					c->spd.this.host_srcip = a;
@@ -1726,7 +1744,7 @@ stf_status modecfg_inR1(struct state *st, struct msg_digest *md)
 				ip_address a;
 				diag_t d = pbs_in_address(&strattr, &a, &ipv4_info, "addr");
 				if (d != NULL) {
-					log_diag(RC_LOG, st->st_logger, &d, "%s", "");
+					llog_diag(RC_LOG, st->st_logger, &d, "%s", "");
 					return STF_FATAL;
 				}
 
@@ -1741,7 +1759,7 @@ stf_status modecfg_inR1(struct state *st, struct msg_digest *md)
 				ip_address a;
 				diag_t d = pbs_in_address(&strattr, &a, &ipv4_info, "addr");
 				if (d != NULL) {
-					log_diag(RC_LOG, st->st_logger, &d, "%s", "");
+					llog_diag(RC_LOG, st->st_logger, &d, "%s", "");
 					return STF_FATAL;
 				}
 
@@ -1781,8 +1799,8 @@ stf_status modecfg_inR1(struct state *st, struct msg_digest *md)
 				/* make sure that other side isn't an endpoint */
 				if (!c->spd.that.has_client) {
 					passert(c->spd.spd_next == NULL);
-					c->spd.that.has_client = TRUE;
-					c->spd.that.client = ipv4_info.all_addresses;
+					c->spd.that.has_client = true;
+					c->spd.that.client = ipv4_info.selector.all;
 				}
 
 				while (pbs_left(&strattr) > 0) {
@@ -1791,24 +1809,25 @@ stf_status modecfg_inR1(struct state *st, struct msg_digest *md)
 					diag_t d = pbs_in_struct(&strattr, &CISCO_split_desc,
 								 &i, sizeof(i), NULL);
 					if (d != NULL) {
-						log_diag(RC_INFORMATIONAL, st->st_logger, &d,
+						llog_diag(RC_INFORMATIONAL, st->st_logger, &d,
 							 "ignoring malformed CISCO_SPLIT_INC payload");
 						break;
 					}
 
 					ip_address base = address_from_in_addr(&i.cs_addr);
 					ip_address mask = address_from_in_addr(&i.cs_mask);
-					ip_subnet subnet;
-					err_t ugh = address_mask_to_subnet(&base, &mask, &subnet);
+					ip_subnet wire_subnet;
+					err_t ugh = address_mask_to_subnet(base, mask, &wire_subnet);
 					if (ugh != NULL) {
 						log_state(RC_INFORMATIONAL, st,
 							  "ignoring malformed CISCO_SPLIT_INC subnet: %s",
 							  ugh);
 						break;
 					}
+					ip_selector wire_selector = selector_from_subnet(wire_subnet);
 
 					subnet_buf pretty_subnet;
-					str_subnet(&subnet, &pretty_subnet);
+					str_subnet(&wire_subnet, &pretty_subnet);
 
 					log_state(RC_INFORMATIONAL, st,
 						  "Received subnet %s",
@@ -1816,7 +1835,7 @@ stf_status modecfg_inR1(struct state *st, struct msg_digest *md)
 
 					struct spd_route *sr;
 					for (sr = &c->spd; ; sr = sr->spd_next) {
-						if (samesubnet(&subnet, &sr->that.client)) {
+						if (selector_range_eq_selector_range(wire_selector, sr->that.client)) {
 							/* duplicate entry: ignore */
 							log_state(RC_INFORMATIONAL, st,
 								  "Subnet %s already has an spd_route - ignoring",
@@ -1832,9 +1851,7 @@ stf_status modecfg_inR1(struct state *st, struct msg_digest *md)
 							sr->that.id.name = EMPTY_CHUNK;
 
 							sr->this.host_addr_name = NULL;
-							sr->that.client = subnet;
-							sr->this.cert.ty = CERT_NONE;
-							sr->that.cert.ty = CERT_NONE;
+							sr->that.client = wire_selector;
 
 							sr->this.ca = EMPTY_CHUNK;
 							sr->that.ca = EMPTY_CHUNK;
@@ -1878,7 +1895,7 @@ stf_status modecfg_inR1(struct state *st, struct msg_digest *md)
 	/* we are done with this exchange, clear things so that we can start phase 2 properly */
 	st->st_v1_msgid.phase15 = v1_MAINMODE_MSGID;
 	if (resp != LEMPTY)
-		st->hidden_variables.st_modecfg_vars_set = TRUE;
+		st->hidden_variables.st_modecfg_vars_set = true;
 
 	dbg("modecfg_inR1(STF_OK)");
 	return STF_OK;
@@ -1958,7 +1975,7 @@ static stf_status xauth_client_resp(struct state *st,
 
 						if (!whack_prompt_for(st,
 							"Username",
-							TRUE,
+							true,
 							xauth_username,
 							sizeof(xauth_username)))
 						{
@@ -2023,7 +2040,7 @@ static stf_status xauth_client_resp(struct state *st,
 					 * try to ask for one through whack.
 					 * We'll discard this password after use.
 					 */
-					bool discard_pw = FALSE;
+					bool discard_pw = false;
 
 					if (st->st_xauth_password.ptr == NULL) {
 						char xauth_password[XAUTH_MAX_PASS_LENGTH];
@@ -2036,7 +2053,7 @@ static stf_status xauth_client_resp(struct state *st,
 
 						if (!whack_prompt_for(st,
 								      "Password",
-								      FALSE,
+								      false,
 								      xauth_password,
 								      sizeof(xauth_password)))
 						{
@@ -2058,32 +2075,31 @@ static stf_status xauth_client_resp(struct state *st,
 						st->st_xauth_password = clone_bytes_as_chunk(xauth_password,
 											     strlen(xauth_password),
 											     "XAUTH password");
-						discard_pw = TRUE;
+						discard_pw = true;
 					}
 
-					if (!pbs_out_hunk(st->st_xauth_password,
-							  &attrval,
-							  "XAUTH password")) {
+					if (!out_hunk(st->st_xauth_password, &attrval,
+						      "XAUTH password")) {
 						if (discard_pw) {
-							free_chunk_content(&
-								st->st_xauth_password);
+							free_chunk_content(&st->st_xauth_password);
 						}
 						return STF_INTERNAL_ERROR;
 					}
 
 					if (discard_pw) {
-						free_chunk_content(&
-							st->st_xauth_password);
+						free_chunk_content(&st->st_xauth_password);
 					}
 					close_output_pbs(&attrval);
 					break;
 
 				default:
-					log_state(RC_LOG, st, 
+				{
+					esb_buf b;
+					log_state(RC_LOG, st,
 						"trying to send XAUTH reply, sending %s instead.",
-						enum_show(&modecfg_attr_names,
-							  attr_type));
+						  enum_show(&modecfg_attr_names, attr_type, &b));
 					break;
+				}
 				}
 			}
 
@@ -2123,7 +2139,7 @@ static stf_status xauth_client_resp(struct state *st,
 stf_status xauth_inI0(struct state *st, struct msg_digest *md)
 {
 	struct pbs_out rbody;
-	ikev1_init_pbs_out_from_md_hdr(md, TRUE,
+	ikev1_init_pbs_out_from_md_hdr(md, true,
 				       &reply_stream, reply_buffer, sizeof(reply_buffer),
 				       &rbody, st->st_logger);
 
@@ -2133,9 +2149,9 @@ stf_status xauth_inI0(struct state *st, struct msg_digest *md)
 
 	int status = 0;
 	stf_status stat = STF_FAIL;
-	bool gotrequest = FALSE;
-	bool gotset = FALSE;
-	bool got_status = FALSE;
+	bool gotrequest = false;
+	bool gotset = false;
+	bool got_status = false;
 
 	if (st->hidden_variables.st_xauth_client_done)
 		return modecfg_inI2(md, &rbody);
@@ -2151,7 +2167,7 @@ stf_status xauth_inI0(struct state *st, struct msg_digest *md)
 
 	switch (ma->isama_type) {
 	default:
-		log_state(RC_LOG, st, 
+		log_state(RC_LOG, st,
 			"Expecting ISAKMP_CFG_REQUEST or ISAKMP_CFG_SET, got %s instead (ignored).",
 			enum_name(&attr_msg_type_names,
 				  ma->isama_type));
@@ -2159,11 +2175,11 @@ stf_status xauth_inI0(struct state *st, struct msg_digest *md)
 		return STF_FAIL;
 
 	case ISAKMP_CFG_SET:
-		gotset = TRUE;
+		gotset = true;
 		break;
 
 	case ISAKMP_CFG_REQUEST:
-		gotrequest = TRUE;
+		gotrequest = true;
 		break;
 	}
 
@@ -2174,14 +2190,14 @@ stf_status xauth_inI0(struct state *st, struct msg_digest *md)
 		diag_t d = pbs_in_struct(attrs, &isakmp_xauth_attribute_desc,
 					 &attr, sizeof(attr), &strattr);
 		if (d != NULL) {
-			log_diag(RC_LOG, st->st_logger, &d, "%s", "");
+			llog_diag(RC_LOG, st->st_logger, &d, "%s", "");
 			/* reject malformed */
 			return STF_FAIL;
 		}
 
 		switch (attr.isaat_af_type) {
 		case XAUTH_STATUS | ISAKMP_ATTR_AF_TV:
-			got_status = TRUE;
+			got_status = true;
 			switch (attr.isaat_lv) {
 			case XAUTH_STATUS_FAIL:
 				log_state(RC_LOG, st, "Received Cisco XAUTH status: FAIL");
@@ -2218,7 +2234,7 @@ stf_status xauth_inI0(struct state *st, struct msg_digest *md)
 
 		case XAUTH_TYPE | ISAKMP_ATTR_AF_TV:
 			if (attr.isaat_lv != XAUTH_TYPE_GENERIC) {
-				log_state(RC_LOG, st, 
+				log_state(RC_LOG, st,
 					"XAUTH: Unsupported type: %d",
 					attr.isaat_lv);
 				return STF_IGNORE;
@@ -2274,7 +2290,7 @@ stf_status xauth_inI0(struct state *st, struct msg_digest *md)
 			st->hidden_variables.st_xauth_client_done =
 				TRUE;
 			log_state(RC_LOG, st, "XAUTH: Successfully Authenticated");
-			st->st_oakley.doing_xauth = FALSE;
+			st->st_oakley.doing_xauth = false;
 
 			return STF_OK;
 		} else {
@@ -2299,13 +2315,13 @@ stf_status xauth_inI0(struct state *st, struct msg_digest *md)
 			XAUTHLELEM(XAUTH_USER_PASSWORD)))
 		{
 			if (st->st_connection->spd.this.xauth_client) {
-				log_state(RC_LOG, st, 
+				log_state(RC_LOG, st,
 					"XAUTH: No username or password request was received.");
 				return STF_IGNORE;
 			}
 		} else {
 			if (!st->st_connection->spd.this.xauth_client) {
-				log_state(RC_LOG, st, 
+				log_state(RC_LOG, st,
 					"XAUTH: Username or password request was received, but XAUTH client mode not enabled.");
 				return STF_IGNORE;
 			}
@@ -2383,13 +2399,13 @@ static stf_status xauth_client_ackstatus(struct state *st,
 stf_status xauth_inI1(struct state *st, struct msg_digest *md)
 {
 	struct pbs_out rbody;
-	ikev1_init_pbs_out_from_md_hdr(md, TRUE,
+	ikev1_init_pbs_out_from_md_hdr(md, true,
 				       &reply_stream, reply_buffer, sizeof(reply_buffer),
 				       &rbody, st->st_logger);
 
 	struct isakmp_mode_attr *ma = &md->chain[ISAKMP_NEXT_MCFG_ATTR]->payload.mode_attribute;
 	pb_stream *attrs = &md->chain[ISAKMP_NEXT_MCFG_ATTR]->pbs;
-	bool got_status = FALSE;
+	bool got_status = false;
 	unsigned int status = XAUTH_STATUS_FAIL;
 	stf_status stat;
 	lset_t xauth_resp = LEMPTY;	/* ??? value never used */
@@ -2406,7 +2422,7 @@ stf_status xauth_inI1(struct state *st, struct msg_digest *md)
 
 	switch (ma->isama_type) {
 	default:
-		log_state(RC_LOG, st, 
+		log_state(RC_LOG, st,
 			"Expecting MODE_CFG_SET, got %x instead.",
 			ma->isama_type);
 		return STF_IGNORE;
@@ -2420,7 +2436,7 @@ stf_status xauth_inI1(struct state *st, struct msg_digest *md)
 			diag_t d = pbs_in_struct(attrs, &isakmp_xauth_attribute_desc,
 						 &attr, sizeof(attr), &strattr);
 			if (d != NULL) {
-				log_diag(RC_LOG, st->st_logger, &d, "%s", "");
+				llog_diag(RC_LOG, st->st_logger, &d, "%s", "");
 				/* reject malformed */
 				return STF_FAIL;
 			}
@@ -2428,7 +2444,7 @@ stf_status xauth_inI1(struct state *st, struct msg_digest *md)
 			switch (attr.isaat_af_type) {
 			case XAUTH_STATUS | ISAKMP_ATTR_AF_TV:
 				xauth_resp |= XAUTHLELEM(XAUTH_STATUS);
-				got_status = TRUE;
+				got_status = true;
 				switch (attr.isaat_lv) {
 				case XAUTH_STATUS_FAIL:
 				case XAUTH_STATUS_OK:
@@ -2443,12 +2459,15 @@ stf_status xauth_inI1(struct state *st, struct msg_digest *md)
 				break;
 
 			default:
-				log_state(RC_LOG, st, 
+			{
+				esb_buf b;
+				log_state(RC_LOG, st,
 					"while waiting for XAUTH_STATUS, got %s %s instead.",
 					(attr.isaat_af_type & ISAKMP_ATTR_AF_MASK) == ISAKMP_ATTR_AF_TV ? "basic" : "long",
 					enum_show(&modecfg_attr_names,
-						  attr.isaat_af_type & ISAKMP_ATTR_RTYPE_MASK));
+						  attr.isaat_af_type & ISAKMP_ATTR_RTYPE_MASK, &b));
 				break;
+			}
 			}
 		}
 		break;
@@ -2457,7 +2476,7 @@ stf_status xauth_inI1(struct state *st, struct msg_digest *md)
 	/* first check if we might be done! */
 	if (!got_status || status == XAUTH_STATUS_FAIL) {
 		/* oops, something seriously wrong */
-		log_state(RC_LOG, st, 
+		log_state(RC_LOG, st,
 			"did not get status attribute in xauth_inI1, looking for new challenge.");
 		change_state(st, STATE_XAUTH_I0);
 		return xauth_inI0(st, md);
@@ -2469,9 +2488,9 @@ stf_status xauth_inI1(struct state *st, struct msg_digest *md)
 
 	/* must have gotten a status */
 	if (status && stat == STF_OK) {
-		st->hidden_variables.st_xauth_client_done = TRUE;
+		st->hidden_variables.st_xauth_client_done = true;
 		log_state(RC_LOG, st, "successfully logged in");
-		st->st_oakley.doing_xauth = FALSE;
+		st->st_oakley.doing_xauth = false;
 
 		return STF_OK;
 	}

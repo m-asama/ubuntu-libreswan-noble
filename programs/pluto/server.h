@@ -34,6 +34,7 @@ struct state;
 struct msg_digest;
 struct bufferevent;
 struct iface_endpoint;
+struct iface_dev;
 struct show;
 
 extern char *pluto_vendorid;
@@ -47,7 +48,8 @@ extern struct sockaddr_un info_addr;    /* address of control (info) socket */
 diag_t init_ctl_socket(struct logger *logger);
 extern void delete_ctl_socket(void);
 
-extern stf_status create_tcp_interface(struct state *st); /* TCP: terrible name? */
+struct iface_endpoint *create_tcp_interface(struct iface_dev *local_dev, ip_endpoint remote_endpoint,
+					    struct logger *logger); /* TCP: terrible name? */
 
 extern bool listening;  /* should we pay attention to IKE messages? */
 extern bool pluto_listen_udp;
@@ -80,13 +82,13 @@ void fire_timer_photon_torpedo(struct event **evp,
 void attach_fd_read_sensor(struct event **ev, evutil_socket_t fd,
 			   event_callback_fn cb, void *arg);
 
-extern struct pluto_event *add_fd_read_event_handler(evutil_socket_t fd,
+extern struct state_event *add_fd_read_event_handler(evutil_socket_t fd,
 						     event_callback_fn cb, void *arg,
 						     const char *name);
-extern void delete_pluto_event(struct pluto_event **evp);
+extern void delete_pluto_event(struct state_event **evp);
 
-extern void link_pluto_event_list(struct pluto_event *e);
-bool ev_before(struct pluto_event *pev, deltatime_t delay);
+extern void link_pluto_event_list(struct state_event *e);
+bool ev_before(struct state_event *pev, deltatime_t delay);
 extern void set_pluto_busy(bool busy);
 extern void set_whack_pluto_ddos(enum ddos_mode mode, struct logger *logger);
 
@@ -138,4 +140,9 @@ typedef void callback_cb(struct state *st, void *context);
 void schedule_callback(const char *name, so_serial_t serialno,
 		       callback_cb *callback, void *context);
 
-#endif /* _SERVER_H */
+void call_global_event_inline(enum global_timer type,
+			      struct logger *logger);
+
+void complete_state_transition(struct state *st, struct msg_digest *md, stf_status status);
+
+#endif /* SERVER_H */

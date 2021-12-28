@@ -3,7 +3,7 @@ west #
  ipsec start
 Redirecting to: [initsystem]
 west #
- /testing/pluto/bin/wait-until-pluto-started
+ ../../guestbin/wait-until-pluto-started
 west #
  ipsec whack --globalstatus
 config.setup.ike.ddos_threshold=25000
@@ -44,12 +44,11 @@ current.states.enumerate.STATE_MODE_CFG_R2=0
 current.states.enumerate.STATE_MODE_CFG_I1=0
 current.states.enumerate.STATE_XAUTH_I0=0
 current.states.enumerate.STATE_XAUTH_I1=0
-current.states.enumerate.STATE_PARENT_I0=0
-current.states.enumerate.STATE_PARENT_I1=0
-current.states.enumerate.STATE_PARENT_I2=0
-current.states.enumerate.STATE_PARENT_R0=0
-current.states.enumerate.STATE_PARENT_R1=0
-current.states.enumerate.STATE_V2_ESTABLISHED_IKE_SA=0
+current.states.enumerate.STATE_V2_PARENT_I0=0
+current.states.enumerate.STATE_V2_PARENT_I1=0
+current.states.enumerate.STATE_V2_PARENT_I2=0
+current.states.enumerate.STATE_V2_PARENT_R0=0
+current.states.enumerate.STATE_V2_PARENT_R1=0
 current.states.enumerate.STATE_V2_IKE_AUTH_CHILD_I0=0
 current.states.enumerate.STATE_V2_IKE_AUTH_CHILD_R0=0
 current.states.enumerate.STATE_V2_NEW_CHILD_I0=0
@@ -61,9 +60,10 @@ current.states.enumerate.STATE_V2_REKEY_CHILD_I1=0
 current.states.enumerate.STATE_V2_NEW_CHILD_R0=0
 current.states.enumerate.STATE_V2_REKEY_IKE_R0=0
 current.states.enumerate.STATE_V2_REKEY_CHILD_R0=0
+current.states.enumerate.STATE_V2_ESTABLISHED_IKE_SA=0
 current.states.enumerate.STATE_V2_ESTABLISHED_CHILD_SA=0
-current.states.enumerate.STATE_IKESA_DEL=0
-current.states.enumerate.STATE_CHILDSA_DEL=0
+current.states.enumerate.STATE_V2_IKE_SA_DELETE=0
+current.states.enumerate.STATE_V2_CHILD_SA_DELETE=0
 total.ipsec.type.all=0
 total.ipsec.type.esp=0
 total.ipsec.type.ah=0
@@ -77,6 +77,8 @@ total.ipsec.traffic.out=0
 total.ike.ikev2.established=0
 total.ike.ikev2.failed=0
 total.ike.ikev2.completed=0
+total.ike.ikev2.redirect.completed=0
+total.ike.ikev2.redirect.failed=0
 total.ike.ikev1.established=0
 total.ike.ikev1.failed=0
 total.ike.ikev1.completed=0

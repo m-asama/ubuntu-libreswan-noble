@@ -1,3 +1,16 @@
+libreswan (4.5-1) unstable; urgency=medium
+
+  * New upstream release
+  * override lintian about long lines in tests
+  * USE_FIPSCHECK=false is no longer needed
+  * d/copyright: track file movement
+  * add debian/* stanza to d/copyright
+  * standards-version: bump to 4.6.0 (no changes needed)
+  * override spurious lintian warnings
+  * drop bashisms from letsencrypt
+
+ -- Daniel Kahn Gillmor <dkg@fifthhorseman.net>  Tue, 28 Dec 2021 11:07:42 +0200
+
 libreswan (4.3-1) unstable; urgency=medium
 
   * New upstream release

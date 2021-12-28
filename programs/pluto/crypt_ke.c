@@ -72,8 +72,7 @@ static void compute_ke_and_nonce(struct logger *logger,
 				task->dh->common.fqn, task->local_secret);
 		}
 	}
-	task->nonce = alloc_chunk(DEFAULT_NONCE_SIZE, "nonce");
-	fill_rnd_chunk(task->nonce);
+	task->nonce = get_rnd_chunk(DEFAULT_NONCE_SIZE, "nonce");
 	if (DBGP(DBG_CRYPT)) {
 		DBG_dump_hunk("Generated nonce:", task->nonce);
 	}
@@ -148,9 +147,7 @@ void unpack_KE_from_helper(struct state *st, struct dh_local_secret *local_secre
 			group == st->st_oakley.ta_dh ? "match" : "differ");
 	}
 
-	free_chunk_content(g); /* happens in odd error cases */
-	*g = clone_dh_local_secret_ke(local_secret);
-
+	replace_chunk(g, clone_dh_local_secret_ke(local_secret));
 	pexpect(st->st_dh_local_secret == NULL);
 	st->st_dh_local_secret = dh_local_secret_addref(local_secret, HERE);
 }

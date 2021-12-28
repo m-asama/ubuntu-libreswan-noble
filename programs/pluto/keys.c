@@ -115,10 +115,10 @@ static int print_secrets(struct secret *secret,
 		if (ids == NULL) {
 			jam(buf, "%%any");
 		} else {
-			jam_id(buf, &ids->id, jam_sanitized_bytes);
+			jam_id_bytes(buf, &ids->id, jam_sanitized_bytes);
 			if (ids->next != NULL) {
 				jam(buf, " ");
-				jam_id(buf, &ids->next->id, jam_sanitized_bytes);
+				jam_id_bytes(buf, &ids->next->id, jam_sanitized_bytes);
 				if (ids->next->next != NULL) {
 					jam(buf, " more");
 				}
@@ -141,19 +141,29 @@ static int print_secrets(struct secret *secret,
 void list_psks(struct show *s)
 {
 	const struct lsw_conf_options *oco = lsw_init_options();
-	show_comment(s, " "); /* show_separator(s); */
+	show_blank(s);
 	show_comment(s, "List of Pre-shared secrets (from %s)",
 		     oco->secretsfile);
-	show_comment(s, " "); /* show_separator(s); */
+	show_blank(s);
 	lsw_foreach_secret(pluto_secrets, print_secrets, s);
 }
 
-err_t RSA_signature_verify_nss(const struct RSA_public_key *k,
-			       const struct crypt_mac *expected_hash,
-			       const uint8_t *sig_val, size_t sig_len,
-			       const struct hash_desc *hash_algo,
-			       struct logger *logger)
+bool authsig_using_RSA_pubkey(const struct crypt_mac *expected_hash,
+			      shunk_t signature,
+			      struct pubkey *kr,
+			      const struct hash_desc *hash_algo,
+			      diag_t *fatal_diag,
+			      struct logger *logger)
 {
+	const struct RSA_public_key *k = &kr->u.rsa;
+
+	/* decrypt the signature -- reversing RSA_sign_hash */
+	if (signature.len != kr->size) {
+		/* XXX notification: INVALID_KEY_INFORMATION */
+		*fatal_diag = NULL;
+		return false;
+	}
+
 	SECStatus retVal;
 	if (DBGP(DBG_BASE)) {
 		DBG_dump_hunk("NSS RSA: verifying that decrypted signature matches hash: ",
@@ -174,56 +184,54 @@ err_t RSA_signature_verify_nss(const struct RSA_public_key *k,
 	 * releases the allocated public key by freeing the arena,
 	 * hence only that is needed.
 	 */
-	SECKEYPublicKey *publicKey;
-	{
-		PRArenaPool *arena = PORT_NewArena(DER_DEFAULT_CHUNKSIZE);
-		if (arena == NULL) {
-			PORT_SetError(SEC_ERROR_NO_MEMORY); /* why? */
-			return "10""NSS error: Not enough memory to create arena";
-		}
-		publicKey = PORT_ArenaZAlloc(arena, sizeof(SECKEYPublicKey));
-		if (publicKey == NULL) {
-			PORT_FreeArena(arena, PR_FALSE);
-			PORT_SetError(SEC_ERROR_NO_MEMORY); /* why? */
-			return "11""NSS error: Not enough memory to create publicKey";
-		}
-		publicKey->arena = arena;
+
+	PRArenaPool *arena = PORT_NewArena(DER_DEFAULT_CHUNKSIZE);
+	if (arena == NULL) {
+		*fatal_diag = diag_nss_error("allocating RSA arena");
+		return false;
 	}
 
+	SECKEYPublicKey *publicKey = PORT_ArenaZAlloc(arena, sizeof(SECKEYPublicKey));
+	if (publicKey == NULL) {
+		*fatal_diag = diag_nss_error("allocating RSA pubkey");
+		PORT_FreeArena(arena, PR_FALSE);
+		return false;
+	}
+
+	publicKey->arena = arena;
 	publicKey->keyType = rsaKey;
 	publicKey->pkcs11Slot = NULL;
 	publicKey->pkcs11ID = CK_INVALID_HANDLE;
 
-	/* Converting n and e to form public key in SECKEYPublicKey data structure */
+	/*
+	 * Convert n and e to form the public key in the
+	 * SECKEYPublicKey data structure
+	 */
 
-	const SECItem nss_n = {
-		.type = siBuffer,
-		.data = k->n.ptr,
-		.len = k->n.len,
-	};
+	const SECItem nss_n = same_chunk_as_secitem(k->n, siBuffer);
 	retVal = SECITEM_CopyItem(publicKey->arena, &publicKey->u.rsa.modulus, &nss_n);
 	if (retVal != SECSuccess) {
+		llog_nss_error(RC_LOG, logger, "copying 'n' (modulus) to RSA public key");
 		SECKEY_DestroyPublicKey(publicKey);
-		return "12""NSS error: unable to copy modulus while forming SECKEYPublicKey structure";
+		return false;
 	}
 
-	const SECItem nss_e = {
-		.type = siBuffer,
-		.data = k->e.ptr,
-		.len = k->e.len,
-	};
-	retVal = SECITEM_CopyItem(publicKey->arena,
-				  &publicKey->u.rsa.publicExponent,
-				  &nss_e);
+	const SECItem nss_e = same_chunk_as_secitem(k->e, siBuffer);
+	retVal = SECITEM_CopyItem(publicKey->arena, &publicKey->u.rsa.publicExponent, &nss_e);
 	if (retVal != SECSuccess) {
+		llog_nss_error(RC_LOG, logger, "copying 'e' (exponent) to RSA public key");
 		SECKEY_DestroyPublicKey(publicKey);
-		return "12""NSS error: unable to copy exponent while forming SECKEYPublicKey structure";
+		return false;
 	}
+
+	/*
+	 * Convert the signature into raw form (NSS doesn't do const).
+	 */
 
 	const SECItem encrypted_signature = {
 		.type = siBuffer,
-		.data = DISCARD_CONST(unsigned char *, sig_val),
-		.len  = (unsigned int)sig_len,
+		.data = DISCARD_CONST(unsigned char *, signature.ptr),
+		.len  = signature.len,
 	};
 
 	if (hash_algo == NULL /* ikev1*/ ||
@@ -232,17 +240,18 @@ err_t RSA_signature_verify_nss(const struct RSA_public_key *k,
 			.type = siBuffer,
 		};
 		if (SECITEM_AllocItem(publicKey->arena, &decrypted_signature,
-				      sig_len) == NULL) {
+				      signature.len) == NULL) {
+			llog_nss_error(RC_LOG, logger, "allocating space for decrypted RSA signature");
 			SECKEY_DestroyPublicKey(publicKey);
-			return "12""NSS error: unable to allocate space for decrypted signature";
+			return false;
 		}
 
-		if (PK11_VerifyRecover(publicKey, &encrypted_signature,
-				       &decrypted_signature,
+		if (PK11_VerifyRecover(publicKey, &encrypted_signature, &decrypted_signature,
 				       lsw_nss_get_password_context(logger)) != SECSuccess) {
 			dbg("NSS RSA verify: decrypting signature is failed");
 			SECKEY_DestroyPublicKey(publicKey);
-			return "13""NSS error: Not able to decrypt";
+			*fatal_diag = NULL;
+			return false;
 		}
 
 		LSWDBGP(DBG_CRYPT, buf) {
@@ -256,44 +265,55 @@ err_t RSA_signature_verify_nss(const struct RSA_public_key *k,
 				  + decrypted_signature.len
 				  - expected_hash->len);
 		if (!memeq(start, expected_hash->ptr, expected_hash->len)) {
-			llog(RC_LOG_SERIOUS, logger, "RSA Signature NOT verified");
+			dbg("RSA Signature NOT verified");
 			SECKEY_DestroyPublicKey(publicKey);
-			return "14""NSS error: Not able to verify";
+			*fatal_diag = NULL;
+			return false;
 		}
-	} else {
-		/* Digital signature scheme with RSA-PSS */
-		const CK_RSA_PKCS_PSS_PARAMS *mech = hash_algo->nss.rsa_pkcs_pss_params;
-		if (mech == NULL) {
-			dbg("NSS RSA verify: hash algorithm not supported");
-			SECKEY_DestroyPublicKey(publicKey);
-			return "13""hash algorithm not supported";
-		}
-		const SECItem hash_mech_item = {
-			.type = siBuffer,
-			.data = (void*)mech, /* strip const */
-			.len = sizeof(*mech),
-		};
 
-		struct crypt_mac hash_data = *expected_hash; /* cast away const */
-		const SECItem expected_hash_item = {
-			.len = hash_data.len,
-			.data = hash_data.ptr,
-			.type = siBuffer,
-		};
+		SECKEY_DestroyPublicKey(publicKey);
+		*fatal_diag = NULL;
+		return true;
+	}
 
-		if (PK11_VerifyWithMechanism(publicKey, CKM_RSA_PKCS_PSS,
-					     &hash_mech_item, &encrypted_signature,
-					     &expected_hash_item,
-					     lsw_nss_get_password_context(logger)) != SECSuccess) {
-			dbg("NSS RSA verify: decrypting signature is failed");
-			SECKEY_DestroyPublicKey(publicKey);
-			return "13""NSS error: Not able to decrypt";
-		}
+	/*
+	 * Digital signature scheme with RSA-PSS
+	 */
+	const CK_RSA_PKCS_PSS_PARAMS *mech = hash_algo->nss.rsa_pkcs_pss_params;
+	if (!pexpect(mech != NULL)) {
+		dbg("NSS RSA verify: hash algorithm not supported");
+		SECKEY_DestroyPublicKey(publicKey);
+		/* internal error? */
+		*fatal_diag = NULL;
+		return false;
+	}
+
+	const SECItem hash_mech_item = {
+		.type = siBuffer,
+		.data = (void*)mech, /* strip const */
+		.len = sizeof(*mech),
+	};
+
+	struct crypt_mac hash_data = *expected_hash; /* cast away const */
+	const SECItem expected_hash_item = {
+		.len = hash_data.len,
+		.data = hash_data.ptr,
+		.type = siBuffer,
+	};
+
+	if (PK11_VerifyWithMechanism(publicKey, CKM_RSA_PKCS_PSS,
+				     &hash_mech_item, &encrypted_signature,
+				     &expected_hash_item,
+				     lsw_nss_get_password_context(logger)) != SECSuccess) {
+		dbg("NSS RSA verify: decrypting signature is failed");
+		SECKEY_DestroyPublicKey(publicKey);
+		*fatal_diag = NULL;
+		return false;
 	}
 
 	SECKEY_DestroyPublicKey(publicKey);
-
-	return NULL;
+	*fatal_diag = NULL;
+	return true;
 }
 
 /*
@@ -307,209 +327,252 @@ err_t RSA_signature_verify_nss(const struct RSA_public_key *k,
  * take_a_crack is a helper function.  Mostly forensic.  If only we
  * had coroutines. (XXX: generators).
  */
+
 struct tac_state {
 	const struct pubkey_type *type;
-	/* check_signature's args that take_a_crack needs */
-	struct state *st;
 	const struct crypt_mac *hash;
-	const pb_stream *sig_pbs;
+	shunk_t signature;
 	const struct hash_desc *hash_algo;
-	try_signature_fn *try_signature;
-
-	/* state carried between calls */
-	err_t best_ugh; /* most successful failure */
-	int tried_cnt;  /* number of keys tried */
-	char tried[50]; /* keyids of tried public keys */
-	struct jambuf tn;
-};
-
-static bool take_a_crack(struct tac_state *s,
-			 struct pubkey *kr,
-			 const char *story)
-{
-	s->tried_cnt++;
-	err_t ugh = (s->try_signature)(s->hash, s->sig_pbs,
-				       kr, s->st, s->hash_algo);
-
-	const keyid_t *key_id_str = pubkey_keyid(kr);
-
-	if (ugh == NULL) {
-		dbg("an %s Sig check passed with *%s [%s]",
-		    kr->type->name, str_keyid(*key_id_str), story);
-		return true;
-	} else {
-		log_state(RC_LOG_SERIOUS, s->st, "an %s Sig check failed '%s' with *%s [%s]",
-			  kr->type->name, ugh + 1, str_keyid(*key_id_str), story);
-		if (s->best_ugh == NULL || s->best_ugh[0] < ugh[0])
-			s->best_ugh = ugh;
-		if (ugh[0] > '0') {
-			jam(&s->tn, " *%s", str_keyid(*key_id_str));
-		}
-		return false;
-	}
-}
-
-static bool try_all_keys(const char *pubkey_description,
-			 struct pubkey_list **pubkey_db,
-			 const struct connection *c, realtime_t now,
-			 struct tac_state *s)
-{
-
-	id_buf thatid;
-	dbg("trying all %s public keys for %s key that matches ID: %s",
-	    pubkey_description, s->type->name, str_id(&c->spd.that.id, &thatid));
+	authsig_using_pubkey_fn *try_pubkey;
+	realtime_t now;
+	struct logger *logger;
+	const struct end *remote;
+	const char *cert_origin;
 
 	/*
-	 * XXX: danger, serves double purpose of pruning expired
-	 * public keys, hence strange trailing pp pointer.
+	 * Both accumulated across calls and used to return the final
+	 * result.
+	 *
+	 * See below.
 	 */
-	struct pubkey_list **pp = pubkey_db;
-	for (struct pubkey_list *p = *pubkey_db; p != NULL; p = *pp) {
-		struct pubkey *key = p->key;
 
-		/* passed to trusted_ca_nss() */
-		int pl;	/* value ignored */
+	int tried_cnt;			/* number of keys tried */
+	char tried[50];			/* keyids of tried public keys */
+	struct jambuf tried_jambuf;	/* jambuf for same */
+	struct pubkey *key;		/* last key tried, if any */
+	diag_t fatal_diag;		/* fatal error from KEY, if any */
+};
+
+/*
+ * Try all keys from PUBKEY_DB.
+ *
+ * Return true when searching should stop (not when it succeeded);
+ * return false when searching can continue.
+ *
+ *   Returns  FATAL_DIAG  KEY     tried_cnt
+ *    false     NULL     NULL        0      no key, try again
+ *    false     NULL     NULL       >0      no key worked, try again
+ *    true    <valid>   <valid>     N/A     fatal error caused by KEY
+ *    true      NULL    <valid>     N/A     KEY worked
+ */
+
+static bool try_all_keys(const char *cert_origin,
+			 struct pubkey_list *pubkey_db,
+			 struct tac_state *s)
+{
+	id_buf thatid;
+	dbg("trying all '%s's for %s key that matches ID: %s",
+	    cert_origin, s->type->name, str_id(&s->remote->id, &thatid));
+	s->cert_origin = cert_origin;
+
+	bool described = false;
+	for (struct pubkey_list *p = pubkey_db; p != NULL; p = p->next) {
+		struct pubkey *key = p->key;
 
 		if (key->type != s->type) {
 			id_buf printkid;
 			dbg("  skipping '%s' with type %s",
 			    str_id(&key->id, &printkid), key->type->name);
-		} else if (!same_id(&c->spd.that.id, &key->id)) {
+			continue;
+		}
+
+		int wildcards; /* value ignored */
+		if (!match_id(&key->id, &s->remote->id, &wildcards)) {
 			id_buf printkid;
 			dbg("  skipping '%s' with wrong ID",
 			    str_id(&key->id, &printkid));
-		} else if (!trusted_ca_nss(key->issuer, c->spd.that.ca, &pl)) {
+			continue;
+		}
+
+		int pl;	/* value ignored */
+		if (!trusted_ca_nss(key->issuer, s->remote->ca, &pl)) {
 			id_buf printkid;
 			dn_buf buf;
 			dbg("  skipping '%s' with untrusted CA '%s'",
 			    str_id(&key->id, &printkid),
 			    str_dn_or_null(key->issuer, "%any", &buf));
-		} else if (!is_realtime_epoch(key->until_time) &&
-			   realbefore(key->until_time, now)) {
-			/*
-			 * XXX: danger: found public key has expired;
-			 * deleting mid loop.  Why only do this for
-			 * matched keys as the test is relatively
-			 * cheap?
-			 */
-			id_buf printkid;
-			log_state(RC_LOG_SERIOUS, s->st,
-				  "cached %s public key '%s' has expired and has been deleted",
-				  s->type->name, str_id(&key->id, &printkid));
-			*pp = free_public_keyentry(p);
-			continue; /* continue with next public key */
-		} else {
-			id_buf printkid;
-			dn_buf buf;
-			dbg("  trying '%s' issued by CA '%s'",
-			    str_id(&key->id, &printkid), str_dn_or_null(key->issuer, "%any", &buf));
-
-			statetime_t try_time = statetime_start(s->st);
-			bool ok = take_a_crack(s, key, pubkey_description);
-			statetime_stop(&try_time, "%s() trying a pubkey", __func__);
-			if (ok) {
-				return true;
-			}
+			continue;
 		}
-		pp = &p->next;
+
+		/*
+		 * XXX: even though loop above filtered out these
+		 * certs, keep this check, at some point the above
+		 * loop will be deleted.
+		 */
+		if (!is_realtime_epoch(key->until_time) &&
+		    realtime_cmp(key->until_time, <, s->now)) {
+			id_buf printkid;
+			realtime_buf buf;
+			dbg("  skipping '%s' which expired on %s",
+			    str_id(&key->id, &printkid),
+			    str_realtime(key->until_time, /*utc?*/false, &buf));
+			continue;
+		}
+
+		id_buf printkid;
+		dn_buf buf;
+		const char *keyid_str = str_keyid(*pubkey_keyid(key));
+		dbg("  trying '%s' aka *%s issued by CA '%s'",
+		    str_id(&key->id, &printkid), keyid_str,
+		    str_dn_or_null(key->issuer, "%any", &buf));
+		s->tried_cnt++;
+
+		if (!described) {
+			jam(&s->tried_jambuf, " %s:", cert_origin);
+			described = true;
+		}
+		jam(&s->tried_jambuf, " *%s", keyid_str);
+
+		logtime_t try_time = logtime_start(s->logger);
+		bool passed = (s->try_pubkey)(s->hash, s->signature,
+						 key, s->hash_algo,
+						 &s->fatal_diag, s->logger);
+		logtime_stop(&try_time, "%s() trying a pubkey", __func__);
+
+		if (s->fatal_diag != NULL) {
+			/* already logged */
+			dbg("  '%s' fatal", keyid_str);
+			jam(&s->tried_jambuf, "(fatal)");
+			s->key = key; /* also return failing key */
+			return true; /* stop searching; enough is enough */
+		}
+
+		if (passed) {
+			dbg("  '%s' passed", keyid_str);
+			s->key = key;
+			return true; /* stop searching */
+		}
+
+		/* should have been logged */
+		dbg("  '%s' failed", keyid_str);
+		pexpect(s->key == NULL);
 	}
-	return false;
+
+	return false; /* keep searching */
 }
 
-stf_status check_signature_gen(struct state *st,
-			       const struct crypt_mac *hash,
-			       const pb_stream *sig_pbs,
-			       const struct hash_desc *hash_algo,
-			       const struct pubkey_type *type,
-			       try_signature_fn *try_signature)
+diag_t authsig_and_log_using_pubkey(struct ike_sa *ike,
+				    const struct crypt_mac *hash,
+				    shunk_t signature,
+				    const struct hash_desc *hash_algo,
+				    const struct pubkey_type *type,
+				    authsig_using_pubkey_fn *try_pubkey)
 {
-	const struct connection *c = st->st_connection;
+	const struct connection *c = ike->sa.st_connection;
 	struct tac_state s = {
+		/* in */
 		.type = type,
-		.st = st,
+		.logger = ike->sa.st_logger,
 		.hash = hash,
-		.sig_pbs = sig_pbs,
+		.now = realnow(),
+		.signature = signature,
 		.hash_algo = hash_algo,
-		.try_signature = try_signature,
-		.best_ugh = NULL,
+		.remote = &c->spd.that,
+		.try_pubkey = try_pubkey,
+		/* out */
 		.tried_cnt = 0,
+		.key = NULL,
+		.fatal_diag = NULL,
 	};
-	s.tn = ARRAY_AS_JAMBUF(s.tried);
+	s.tried_jambuf = ARRAY_AS_JAMBUF(s.tried);
 
 	/* try all appropriate Public keys */
-	realtime_t now = realnow();
 
-	if (DBGP(DBG_BASE)) {
-		dn_buf buf;
-		DBG_log("required %s CA is '%s'",
-			type->name,
-			str_dn_or_null(c->spd.that.ca, "%any", &buf));
-	}
+	dn_buf buf;
+	dbg("required %s CA is '%s'", type->name,
+	    str_dn_or_null(c->spd.that.ca, "%any", &buf));
 
-	pexpect(st->st_remote_certs.processed);
-	if (try_all_keys("remote certificates",
-			 &st->st_remote_certs.pubkey_db,
-			 c, now, &s) ||
-	    try_all_keys("preloaded keys",
-			 &pluto_pubkeys,
-			 c, now, &s)) {
-		log_state(RC_LOG_SERIOUS, st,
-			  "authenticated using %s with %s",
-			  type->name,
-			  (c->ike_version == IKEv1) ? "SHA-1" : hash_algo->common.fqn);
-		return STF_OK;
-	}
+	passert(ike->sa.st_remote_certs.processed);
 
 	/*
-	 * if no key was found (evidenced by best_ugh == NULL) and
-	 * that side of connection is key_from_DNS_on_demand then go
-	 * search DNS for keys for peer.
+	 * Prune the expired public keys from the pre-loaded public
+	 * key list.  But why here, and why not as a separate job?
+	 * And why blame the IKE SA as it isn't really its fault?
 	 */
-
-	/* To be re-implemented */
-
-	/* sanitize the ID suitable for logging */
-	id_buf id_str = { "" }; /* arbitrary limit on length of ID reported */
-	str_id(&st->st_connection->spd.that.id, &id_str);
-	passert(id_str.buf[0] != '\0');
-
-	if (s.best_ugh == NULL) {
-		log_state(RC_LOG_SERIOUS, st,
-			  "no %s public key known for '%s'",
-			  type->name, id_str.buf);
-		/* ??? is this the best code there is? */
-		return STF_FAIL + INVALID_KEY_INFORMATION;
+	for (struct pubkey_list **pp = &pluto_pubkeys; *pp != NULL; ) {
+		struct pubkey *key = (*pp)->key;
+		if (!is_realtime_epoch(key->until_time) &&
+		    realtime_cmp(key->until_time, <, s.now)) {
+			id_buf printkid;
+			log_state(RC_LOG_SERIOUS, &ike->sa,
+				  "cached %s public key '%s' has expired and has been deleted",
+				  key->type->name, str_id(&key->id, &printkid));
+			*pp = free_public_keyentry(*(pp));
+			continue; /* continue with next public key */
+		}
+		pp = &(*pp)->next;
 	}
 
-	if (s.best_ugh[0] == '9') {
-		log_state(RC_LOG_SERIOUS, st, "%s", s.best_ugh + 1);
-		/* XXX Could send notification back */
-		return STF_FAIL + INVALID_HASH_INFORMATION;
+	bool stop = try_all_keys("peer", ike->sa.st_remote_certs.pubkey_db, &s);
+	if (!stop) {
+		stop = try_all_keys("preloaded", pluto_pubkeys, &s);
 	}
 
-	if (s.tried_cnt == 1) {
-		log_state(RC_LOG_SERIOUS, st,
-			  "%s Signature check (on %s) failed (wrong key?); tried%s",
-			  type->name, id_str.buf, s.tried);
-	} else {
-		log_state(RC_LOG_SERIOUS, st,
-			  "%s Signature check (on %s) failed: tried%s keys but none worked.",
-			  type->name, id_str.buf, s.tried);
+	if (s.fatal_diag != NULL) {
+		passert(s.key != NULL);
+		id_buf idb;
+		return diag_diag(&s.fatal_diag, "authentication aborted: problem with '%s': ",
+				 str_id(&s.key->id, &idb));
 	}
-	dbg("all %d %s public keys for %s failed: best decrypted SIG payload into a malformed ECB (%s)",
-	    s.tried_cnt, type->name, id_str.buf, s.best_ugh+1/*skip '9'*/);
 
-	return STF_FAIL + INVALID_KEY_INFORMATION;
+	if (s.key == NULL) {
+		if (s.tried_cnt == 0) {
+			id_buf idb;
+			return diag("authentication failed: no certificate matched %s with %s and '%s'",
+				    type->name, hash_algo->common.fqn,
+				    str_id(&c->spd.that.id, &idb));
+		} else {
+			id_buf idb;
+			return diag("authentication failed: using %s with %s for '%s' tried%s",
+				    type->name, hash_algo->common.fqn,
+				    str_id(&c->spd.that.id, &idb),
+				    s.tried);
+		}
+	}
+
+	pexpect(s.key != NULL);
+	pexpect(s.tried_cnt > 0);
+	LLOG_JAMBUF(RC_LOG_SERIOUS, ike->sa.st_logger, buf) {
+		if (ike->sa.st_ike_version == IKEv2) {
+			jam(buf, "established IKE SA; ");
+		}
+		jam(buf, "authenticated using %s with %s and %s certificate ",
+		    type->name, hash_algo->common.fqn,
+		    s.cert_origin);
+		jam(buf, "'");
+		jam_id_bytes(buf, &s.key->id, jam_sanitized_bytes);
+		jam(buf, "'");
+		/* this is so that the cert verified line can be deleted */
+		if (s.key->issuer.ptr != NULL) {
+			jam(buf, " issued by CA '");
+			jam_dn(buf, s.key->issuer, jam_sanitized_bytes);
+			jam(buf, "'");
+		}
+	}
+	pubkey_delref(&ike->sa.st_peer_pubkey, HERE);
+	ike->sa.st_peer_pubkey = pubkey_addref(s.key, HERE);
+	return NULL;
 }
 
 /*
- * find the struct secret associated with the combination of
- * me and the peer.  We match the Id (if none, the IP address).
- * Failure is indicated by a NULL.
+ * Find the struct secret associated with the combination of me and
+ * the peer.  We match the Id (if none, the IP address).  Failure is
+ * indicated by a NULL.
  */
+
 static struct secret *lsw_get_secret(const struct connection *c,
 				     enum PrivateKeyKind kind,
-				     bool asym, struct logger *logger UNUSED)
+				     bool asym)
 {
 	/* under certain conditions, override that_id to %ANYADDR */
 
@@ -522,7 +585,7 @@ static struct secret *lsw_get_secret(const struct connection *c,
 	    ( remote_id_was_instantiated(c) &&
 	      !(c->policy & POLICY_AGGRESSIVE) &&
 	      (address_is_unset(&c->spd.that.host_addr) ||
-	       address_is_any(&c->spd.that.host_addr)) ) ||
+	       address_is_any(c->spd.that.host_addr)) ) ||
 
 	    /* case 2 */
 	    ( (c->policy & POLICY_PSK) &&
@@ -533,11 +596,11 @@ static struct secret *lsw_get_secret(const struct connection *c,
 		  id_is_ipaddr(&c->spd.that.id) &&
 		  /* Check if we are a road warrior instantiation, not a vnet: instantiation */
 		  (address_is_unset(&c->spd.that.host_addr) ||
-		   address_is_any(&c->spd.that.host_addr)) ) ) )
+		   address_is_any(c->spd.that.host_addr)) ) ) )
 		) {
 		/* roadwarrior: replace that with %ANYADDR */
 		rw_id.kind = address_type(&c->spd.that.host_addr)->id_ip_addr;
-		rw_id.ip_addr = address_any(address_type(&c->spd.that.host_addr));
+		rw_id.ip_addr = address_type(&c->spd.that.host_addr)->address.any;
 		id_buf old_buf, new_buf;
 		dbg("%s() switching remote roadwarrier ID from %s to %s (%%ANYADDR)",
 		    __func__, str_id(that_id, &old_buf), str_id(&rw_id, &new_buf));
@@ -575,7 +638,7 @@ struct secret *lsw_get_xauthsecret(char *xauthname)
 
 	best = lsw_find_secret_by_id(pluto_secrets,
 				     PKK_XAUTH,
-				     &xa_id, NULL, TRUE);
+				     &xa_id, NULL, true);
 
 	return best;
 }
@@ -586,24 +649,21 @@ struct secret *lsw_get_xauthsecret(char *xauthname)
  * Note: the result is not to be freed by the caller.
  * Note2: this seems to be called for connections using RSA too?
  */
-const chunk_t *get_connection_psk(const struct connection *c,
-				  struct logger *logger)
+
+const chunk_t *get_connection_psk(const struct connection *c)
 {
-	if (c->policy & POLICY_AUTH_NULL) {
-		DBGF(DBG_CRYPT, "Mutual AUTH_NULL secret - returning empty_chunk");
-		return &empty_chunk;
+	/* caller handles null_auth */
+	passert((c->policy & POLICY_AUTH_NULL) == LEMPTY);
+
+	struct secret *s = lsw_get_secret(c, PKK_PSK, false);
+	if (s == NULL) {
+		dbg("no PreShared Key Found");
+		return NULL;
 	}
 
-	struct secret *s = lsw_get_secret(c, PKK_PSK, FALSE, logger);
-	const chunk_t *psk =
-		s == NULL ? NULL : &lsw_get_pks(s)->u.preshared_secret;
-
-	if (psk != NULL) {
-		if (DBGP(DBG_CRYPT)) {
-			DBG_dump_hunk("PreShared Key", *psk);
-		}
-	} else {
-		dbg("no PreShared Key Found");
+	const chunk_t *psk = &lsw_get_pks(s)->u.preshared_secret;
+	if (DBGP(DBG_CRYPT)) {
+		DBG_dump_hunk("PreShared Key", *psk);
 	}
 	return psk;
 }
@@ -611,10 +671,9 @@ const chunk_t *get_connection_psk(const struct connection *c,
 
 /* Return ppk and store ppk_id in *ppk_id */
 
-chunk_t *get_connection_ppk(const struct connection *c, chunk_t **ppk_id,
-			    struct logger *logger)
+chunk_t *get_connection_ppk(const struct connection *c, chunk_t **ppk_id)
 {
-	struct secret *s = lsw_get_secret(c, PKK_PPK, FALSE, logger);
+	struct secret *s = lsw_get_secret(c, PKK_PPK, false);
 
 	if (s == NULL) {
 		*ppk_id = NULL;
@@ -661,8 +720,7 @@ const struct private_key_stuff *get_connection_private_key(const struct connecti
 							   struct logger *logger)
 {
 	/* is there a certificate assigned to this connection? */
-	if (c->spd.this.cert.ty == CERT_X509_SIGNATURE &&
-	    c->spd.this.cert.u.nss_cert != NULL) {
+	if (c->spd.this.cert.nss_cert != NULL) {
 		const char *nickname = cert_nickname(&c->spd.this.cert);
 
 		id_buf this_buf, that_buf;
@@ -692,7 +750,7 @@ const struct private_key_stuff *get_connection_private_key(const struct connecti
 			 */
 			llog(RC_LOG|LOG_STREAM/*not-whack-grrr*/, logger,
 				    "reloaded private key matching %s certificate '%s'",
-				    c->spd.this.leftright, nickname);
+				    c->spd.this.config->leftright, nickname);
 		}
 
 		/*
@@ -737,7 +795,7 @@ const struct private_key_stuff *get_connection_private_key(const struct connecti
 			ckaid_buf ckb;
 			llog(RC_LOG|LOG_STREAM/*not-whack-grr*/, logger,
 				    "reloaded private key matching %s CKAID %s",
-				    c->spd.this.leftright, str_ckaid(c->spd.this.ckaid, &ckb));
+				    c->spd.this.config->leftright, str_ckaid(c->spd.this.ckaid, &ckb));
 		}
 
 
@@ -752,9 +810,9 @@ const struct private_key_stuff *get_connection_private_key(const struct connecti
 
 	dbg("looking for connection %s's %s private key",
 	    c->name, type->name);
-	struct secret *s = lsw_get_secret(c, type->private_key_kind, true, logger);
+	struct secret *s = lsw_get_secret(c, type->private_key_kind, true);
 	if (s == NULL) {
-		dbg("connection %s's %s private key not found",
+		llog(RC_LOG_SERIOUS, logger, "connection %s's %s private key not found",
 		    c->name, type->name);
 		return NULL;
 	}
@@ -783,65 +841,110 @@ void free_remembered_public_keys(void)
 /*
  *  list all public keys in the chained list
  */
-void list_public_keys(struct show *s, bool utc, bool check_pub_keys)
-{
-	struct pubkey_list *p = pluto_pubkeys;
 
-	if (!check_pub_keys) {
-		/*
-		 * XXX: when there are no keys, the tests expect the
-		 * title with blank lines either side. Using the
-		 * current show_separator() would suppress that.  But
-		 * should this change, or should show_separator()
-		 * change to always wrap output in blank lines?
-		 */
-#if 0
-		show_separator(s);
-#else
-		show_comment(s, " ");
-#endif
-		show_comment(s, "List of Public Keys:");
-#if 0
-		show_separator(s);
-#else
-		show_comment(s, " ");
-#endif
+/*
+ * checks if the expiration date has been reached and warns during the
+ * warning_interval of the imminent expiry.
+ *
+ * warning interval is in days.
+ *
+ * strict == TRUE: expiry yields an error message
+ * strict == FALSE: expiry yields a warning message
+ */
+
+typedef struct {
+	/* note: 20 is a guess at the maximum digits in an intmax_t */
+	char buf[sizeof("warning (expires in %jd minutes)") + 20];
+} expiry_buf;
+
+static const char *check_expiry(realtime_t expiration_date, time_t warning_interval, expiry_buf *eb)
+{
+	if (is_realtime_epoch(expiration_date))
+		return "ok (expires never)";
+
+	time_t time_left = deltasecs(realtimediff(expiration_date, realnow()));
+
+	if (time_left < 0)
+		return "fatal (expired)";
+
+	if (time_left > warning_interval)
+		return NULL;
+
+	const char *unit;
+	if (time_left > 2 * secs_per_day) {
+		time_left /= secs_per_day;
+		unit = "day";
+	} else if (time_left > 2 * secs_per_hour) {
+		time_left /= secs_per_hour;
+		unit = "hour";
+	} else if (time_left > 2 * secs_per_minute) {
+		time_left /= secs_per_minute;
+		unit = "minute";
+	} else {
+		unit = "second";
 	}
 
-	while (p != NULL) {
-		struct pubkey *key = p->key;
-		const char *check_expiry_msg = check_expiry(key->until_time,
-							    PUBKEY_WARNING_INTERVAL,
-							    TRUE);
-		if (!check_pub_keys ||
-		    !startswith(check_expiry_msg, "ok")) {
-			SHOW_JAMBUF(RC_COMMENT, s, buf) {
-				jam_realtime(buf, key->installed_time, utc);
-				jam(buf, ", ");
-				jam(buf, "%4zd %s Key %s",
-				    8 * key->size,
-				    key->type->name,
-				    str_keyid(key->keyid));
-				jam(buf, " (%s private key), until ",
-				    (lsw_has_private_rawkey(pluto_secrets, key) ? "has" : "no"));
-				jam_realtime(buf, key->until_time, utc);
-				jam(buf, " %s", check_expiry_msg);
-			}
+	snprintf(eb->buf, sizeof(eb->buf), "warning (expires in %jd %s%s)",
+		 (intmax_t) time_left, unit,
+		 (time_left == 1) ? "" : "s");
+	return eb->buf;
+}
 
-			/* XXX could be ikev2_idtype_names */
-			id_buf idb;
-			show_comment(s, "       %s '%s'",
-				     enum_show(&ike_idtype_names,
-					       key->id.kind),
-				     str_id(&key->id, &idb));
+static void show_pubkey(struct show *s, struct pubkey *key, bool utc, const char *expiry_message)
+{
+	bool load_needed;
+	err_t load_err = preload_private_key_by_ckaid(&key->ckaid,
+						      &load_needed,
+						      show_logger(s));
+	SHOW_JAMBUF(RC_COMMENT, s, buf) {
+		jam_realtime(buf, key->installed_time, utc);
+		jam(buf, ",");
+		jam(buf, " %4zd", 8 * key->size);
+		jam(buf, " %s", key->type->name);
+		jam(buf, " Key %s", str_keyid(key->keyid));
+		jam(buf, " (%s private key),",
+		    (load_err != NULL ? "no" :
+		     load_needed ? "loaded" : "has"));
+		jam(buf, " until ");
+		jam_realtime(buf, key->until_time, utc);
+		jam(buf, " %s", expiry_message == NULL ? "ok" : expiry_message);
+	}
 
-			if (key->issuer.len > 0) {
-				dn_buf b;
-				show_comment(s, "       Issuer '%s'",
-					     str_dn(key->issuer, &b));
+	id_buf idb;
+	esb_buf b;
+	show_comment(s, "       %s '%s'",
+		     enum_show(&ike_id_type_names, key->id.kind, &b),
+		     str_id(&key->id, &idb));
+
+	if (key->issuer.len > 0) {
+		dn_buf b;
+		show_comment(s, "       Issuer '%s'",
+			     str_dn(key->issuer, &b));
+	}
+}
+
+void show_pubkeys(struct show *s, bool utc, enum keys_to_show keys_to_show)
+{
+	if (keys_to_show == SHOW_ALL_KEYS) {
+		show_blank(s);
+		show_comment(s, "List of Public Keys:");
+		show_blank(s);
+	}
+
+	for (struct pubkey_list *p = pluto_pubkeys; p != NULL; p = p->next) {
+		struct pubkey *pubkey = p->key;
+		expiry_buf eb;
+		const char *expiry_msg = check_expiry(pubkey->until_time, PUBKEY_WARNING_INTERVAL, &eb);
+		switch (keys_to_show) {
+		case SHOW_ALL_KEYS:
+			show_pubkey(s, pubkey, utc, expiry_msg);
+			break;
+		case SHOW_EXPIRED_KEYS:
+			if (expiry_msg != NULL) {
+				show_pubkey(s, pubkey, utc, expiry_msg);
 			}
+			break;
 		}
-		p = p->next;
 	}
 }
 
@@ -852,7 +955,7 @@ err_t preload_private_key_by_cert(const struct cert *cert, bool *load_needed, st
 	err_t err = find_or_load_private_key_by_cert(&pluto_secrets, cert,
 						     &pks, load_needed, logger);
 	threadtime_stop(&start, SOS_NOBODY, "%s() loading private key %s", __func__,
-			cert->u.nss_cert->nickname);
+			cert->nss_cert->nickname);
 	return err;
 }
 

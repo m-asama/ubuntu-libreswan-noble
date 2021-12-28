@@ -49,16 +49,15 @@ const struct encrypt_desc ike_alg_encrypt_aes_cbc = {
 		.mechanism = CKM_AES_CBC,
 	},
 	.enc_blocksize = AES_CBC_BLOCK_SIZE,
-	.pad_to_blocksize = TRUE,
+	.pad_to_blocksize = true,
 	.wire_iv_size =       AES_CBC_BLOCK_SIZE,
 	.keydeflen =    AES_KEY_DEF_LEN,
 	.key_bit_lengths = { 256, 192, 128, },
 	.encrypt_ops = &ike_alg_encrypt_nss_cbc_ops,
-#ifdef SADB_X_EALG_AESCBC
-	.encrypt_sadb_ealg_id = SADB_X_EALG_AESCBC,
-#endif
-#ifdef SADB_X_EALG_AES
-	.encrypt_sadb_ealg_id = SADB_X_EALG_AES,
+#if defined SADB_X_EALG_AES
+	.encrypt_sadb_ealg_id = SADB_X_EALG_AES, /* Orig, NetBSD, FreeBSD */
+#elif defined SADB_X_EALG_AESCBC
+	.encrypt_sadb_ealg_id = SADB_X_EALG_AESCBC,  /* also FreeBSD; ulgh */
 #endif
 	.encrypt_netlink_xfrm_name = "aes",
 	.encrypt_tcpdump_name = "aes",
@@ -83,7 +82,7 @@ const struct encrypt_desc ike_alg_encrypt_aes_ctr =
 		.mechanism = CKM_AES_CTR,
 	},
 	.enc_blocksize = AES_BLOCK_SIZE,
-	.pad_to_blocksize = FALSE,
+	.pad_to_blocksize = false,
 	.wire_iv_size =	8,
 	.salt_size = 4,
 	.keydeflen =    AES_KEY_DEF_LEN,
@@ -116,7 +115,7 @@ const struct encrypt_desc ike_alg_encrypt_aes_gcm_8 =
 		.mechanism = CKM_AES_GCM,
 	},
 	.enc_blocksize = AES_BLOCK_SIZE,
-	.pad_to_blocksize = FALSE,
+	.pad_to_blocksize = false,
 	.wire_iv_size =	8,
 	.salt_size = AES_GCM_SALT_BYTES,
 	.keydeflen =    AES_GCM_KEY_DEF_LEN,
@@ -156,7 +155,7 @@ const struct encrypt_desc ike_alg_encrypt_aes_gcm_12 =
 	},
 	.enc_blocksize = AES_BLOCK_SIZE,
 	.wire_iv_size = 8,
-	.pad_to_blocksize = FALSE,
+	.pad_to_blocksize = false,
 	.salt_size = AES_GCM_SALT_BYTES,
 	.keydeflen =     AEAD_AES_KEY_DEF_LEN,
 	.key_bit_lengths = { 256, 192, 128, },
@@ -196,7 +195,7 @@ const struct encrypt_desc ike_alg_encrypt_aes_gcm_16 =
 	},
 	.enc_blocksize = AES_BLOCK_SIZE,
 	.wire_iv_size = 8,
-	.pad_to_blocksize = FALSE,
+	.pad_to_blocksize = false,
 	.salt_size = AES_GCM_SALT_BYTES,
 	.keydeflen =    AEAD_AES_KEY_DEF_LEN,
 	.key_bit_lengths = { 256, 192, 128, },
@@ -224,7 +223,7 @@ const struct encrypt_desc ike_alg_encrypt_aes_gcm_16 =
  * https://tools.ietf.org/html/rfc4309#section-7.1
  */
 
-const struct encrypt_desc ike_alg_encrypt_aes_ccm_8 = 
+const struct encrypt_desc ike_alg_encrypt_aes_ccm_8 =
 {
 	.common = {
 		.fqn = "AES_CCM_8",
@@ -240,7 +239,7 @@ const struct encrypt_desc ike_alg_encrypt_aes_ccm_8 =
 	.enc_blocksize =  AES_BLOCK_SIZE,
 	.salt_size = 3,
 	.wire_iv_size =  8,
-	.pad_to_blocksize = FALSE,
+	.pad_to_blocksize = false,
 	/* Only 128, 192 and 256 are supported (24 bits KEYMAT for salt not included) */
 	.keydeflen =      AEAD_AES_KEY_DEF_LEN,
 	.key_bit_lengths = { 256, 192, 128, },
@@ -270,7 +269,7 @@ const struct encrypt_desc ike_alg_encrypt_aes_ccm_12 =
 	.enc_blocksize =  AES_BLOCK_SIZE,
 	.salt_size = 3,
 	.wire_iv_size =  8,
-	.pad_to_blocksize = FALSE,
+	.pad_to_blocksize = false,
 	/* Only 128, 192 and 256 are supported (24 bits KEYMAT for salt not included) */
 	.keydeflen =      AEAD_AES_KEY_DEF_LEN,
 	.key_bit_lengths = { 256, 192, 128, },
@@ -300,7 +299,7 @@ const struct encrypt_desc ike_alg_encrypt_aes_ccm_16 =
 	.enc_blocksize = AES_BLOCK_SIZE,
 	.salt_size = 3,
 	.wire_iv_size = 8,
-	.pad_to_blocksize = FALSE,
+	.pad_to_blocksize = false,
 	/* Only 128, 192 and 256 are supported (24 bits KEYMAT for salt not included) */
 	.keydeflen =     AEAD_AES_KEY_DEF_LEN,
 	.key_bit_lengths = { 256, 192, 128, },
@@ -408,7 +407,7 @@ const struct encrypt_desc ike_alg_encrypt_null_integ_aes_gmac = {
 	},
 	.enc_blocksize = AES_BLOCK_SIZE,
 	.wire_iv_size = 8,
-	.pad_to_blocksize = FALSE,
+	.pad_to_blocksize = false,
 	.salt_size = AES_GCM_SALT_BYTES,
 	.keydeflen = AEAD_AES_KEY_DEF_LEN,
 	.key_bit_lengths = { 256, 192, 128, },

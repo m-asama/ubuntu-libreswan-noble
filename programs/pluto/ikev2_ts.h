@@ -36,22 +36,27 @@ struct traffic_selector {
 	uint16_t startport;
 	uint16_t endport;
 	ip_range net;	/* for now, always happens to be a CIDR */
-	chunk_t sec_label; /* security label for labeled ipsec */
+	/*
+	 * shares memory with any of:
+	 * - the struct pbs_in's buffer
+	 * - end.sec_label
+	 * - st.*sec_label
+	 * - acquire's sec_label
+	 */
+	shunk_t sec_label;
 };
 
-void ikev2_print_ts(const struct traffic_selector *ts);
+void dbg_v2_ts(const struct traffic_selector *ts, const char *prefix, ...) PRINTF_LIKE(2);
 
 bool v2_process_ts_response(struct child_sa *child,
 			    struct msg_digest *md);
 
-bool v2_process_ts_request(struct child_sa *child,
-			   const struct msg_digest *md);
+bool v2_process_request_ts_payloads(struct child_sa *child,
+				    const struct msg_digest *md);
 
-struct traffic_selector ikev2_end_to_ts(const struct end *e, chunk_t sec_label);
+struct traffic_selector traffic_selector_from_end(const struct end *e, const char *what);
 
-stf_status v2_emit_ts_payloads(const struct child_sa *cst,
-			       pb_stream *outpbs,
-			       const struct connection *c);
+stf_status emit_v2TS_payloads(struct pbs_out *outpbs, const struct child_sa *cst);
 
 bool child_rekey_responder_ts_verify(struct child_sa *child, struct msg_digest *md);
 

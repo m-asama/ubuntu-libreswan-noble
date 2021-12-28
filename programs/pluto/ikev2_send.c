@@ -38,6 +38,7 @@
 #include "pluto_stats.h"
 #include "demux.h"	/* for struct msg_digest */
 #include "rnd.h"
+#include "kernel.h"	/* for get_my_cpi() */
 
 bool send_recorded_v2_message(struct ike_sa *ike,
 			      const char *where,
@@ -71,7 +72,7 @@ void record_v2_outgoing_fragment(struct pbs_out *pbs,
 				 struct v2_outgoing_fragment **frags)
 {
 	pexpect(*frags == NULL);
-	chunk_t frag = same_out_pbs_as_chunk(pbs);
+	shunk_t frag = same_pbs_out_as_shunk(pbs);
 	*frags = alloc_bytes(sizeof(struct v2_outgoing_fragment) + frag.len, what);
 	(*frags)->len = frag.len;
 	memcpy((*frags)->ptr/*array*/, frag.ptr, frag.len);
@@ -91,7 +92,7 @@ void record_v2_message(struct ike_sa *ike,
  * Send a payload.
  */
 
-bool emit_v2UNKNOWN(const char *victim, enum isakmp_xchg_types exchange_type,
+bool emit_v2UNKNOWN(const char *victim, enum isakmp_xchg_type exchange_type,
 		    struct pbs_out *outs)
 {
 	diag_t d;
@@ -99,7 +100,7 @@ bool emit_v2UNKNOWN(const char *victim, enum isakmp_xchg_types exchange_type,
 	     "IMPAIR: adding an unknown%s payload of type %d to %s %s",
 	     impair.unknown_v2_payload_critical ? " critical" : "",
 	     ikev2_unknown_payload_desc.pt,
-	     enum_short_name(&ikev2_exchange_names, exchange_type),
+	     enum_name_short(&ikev2_exchange_names, exchange_type),
 	     victim);
 	struct ikev2_generic gen = {
 		.isag_critical = build_ikev2_critical(impair.unknown_v2_payload_critical, outs->outs_logger),
@@ -107,7 +108,7 @@ bool emit_v2UNKNOWN(const char *victim, enum isakmp_xchg_types exchange_type,
 	struct pbs_out pbs;
 	d = pbs_out_struct(outs, &ikev2_unknown_payload_desc, &gen, sizeof(gen), &pbs);
 	if (d != NULL) {
-		log_diag(RC_LOG_SERIOUS, outs->outs_logger, &d, "%s", "");
+		llog_diag(RC_LOG_SERIOUS, outs->outs_logger, &d, "%s", "");
 		return false;
 	}
 	close_output_pbs(&pbs);
@@ -129,12 +130,12 @@ bool emit_v2V(const char *string, pb_stream *outs)
 	struct pbs_out pbs;
 	d = pbs_out_struct(outs, &ikev2_vendor_id_desc, &gen, sizeof(gen), &pbs);
 	if (d != NULL) {
-		log_diag(RC_LOG_SERIOUS, outs->outs_logger, &d, "%s", "");
+		llog_diag(RC_LOG_SERIOUS, outs->outs_logger, &d, "%s", "");
 		return false;
 	}
 	d = pbs_out_raw(&pbs, string, strlen(string), string);
 	if (d != NULL) {
-		log_diag(RC_LOG_SERIOUS, outs->outs_logger, &d, "%s", "");
+		llog_diag(RC_LOG_SERIOUS, outs->outs_logger, &d, "%s", "");
 		return false;
 	}
 	close_output_pbs(&pbs);
@@ -207,7 +208,7 @@ bool emit_v2Nsa_pl(v2_notification_t ntype,
 	if (spi != NULL) {
 		diag_t d = pbs_out_raw(&pls, spi, sizeof(*spi), "SPI");
 		if (d != NULL) {
-			log_diag(RC_LOG_SERIOUS, outs->outs_logger, &d, "%s", "");
+			llog_diag(RC_LOG_SERIOUS, outs->outs_logger, &d, "%s", "");
 			return false;
 		}
 	}
@@ -237,13 +238,10 @@ bool emit_v2N_bytes(v2_notification_t ntype,
 		return false;
 	}
 
-	/* for some reason pbs_out_raw() doesn't like size==0 */
-	if (size > 0) {
-		diag_t d = pbs_out_raw(&pl, bytes, size, "Notify data");
-		if (d != NULL) {
-			log_diag(RC_LOG_SERIOUS, outs->outs_logger, &d, "%s", "");
-			return false;
-		}
+	diag_t d = pbs_out_raw(&pl, bytes, size, "Notify data");
+	if (d != NULL) {
+		llog_diag(RC_LOG_SERIOUS, outs->outs_logger, &d, "%s", "");
+		return false;
 	}
 
 	close_output_pbs(&pl);
@@ -274,7 +272,7 @@ bool emit_v2N_signature_hash_algorithms(lset_t sighash_policy,
 		diag_t d = pbs_out_raw(&n_pbs, &hash_id, sizeof(hash_id), \
 				       "hash algorithm identifier "#ID);\
 		if (d != NULL) {					\
-			log_diag(RC_LOG_SERIOUS, outs->outs_logger, &d, "%s", ""); \
+			llog_diag(RC_LOG_SERIOUS, outs->outs_logger, &d, "%s", ""); \
 			return false;					\
 		}							\
 	}
@@ -300,105 +298,9 @@ bool emit_v2N_signature_hash_algorithms(lset_t sighash_policy,
  *
  * For a CREATE_CHILD_SA, things have presumably screwed up so badly
  * that the larval child state is about to be deleted.
- *
- * XXX: suspect calls to this function should be replaced by something
- * like record_v2N_spi_response_from_state() - so that the response is
- * always saved in the state and re-transmits can be handled
- * correctly.
  */
 
-struct response {
-	/* CONTAINS POINTERS; pass by ref */
-	struct pbs_out message;
-	struct pbs_out body;
-	enum payload_security security;
-	struct logger *logger;
-	v2SK_payload_t sk;
-	struct pbs_out *pbs; /* where to put message (POINTER!) */
-};
-
-static bool open_response(struct response *response,
-			  struct logger *logger,
-			  uint8_t *buf, size_t sizeof_buf,
-			  struct ike_sa *ike,
-			  struct msg_digest *md,
-			  enum payload_security security)
-{
-	*response = (struct response) {
-		.message = open_pbs_out("message response", buf, sizeof_buf, logger),
-		.logger = logger,
-		.security = security,
-	};
-
-	/*
-	 * Never send a response to a response.
-	 */
-	if (!pexpect(v2_msg_role(md) == MESSAGE_REQUEST)) {
-		/* always responding */
-		return false;
-	}
-
-	response->body = open_v2_message(&response->message, ike,
-					 md /* response */,
-					 md->hdr.isa_xchg/* same exchange type */);
-	if (!pbs_ok(&response->body)) {
-		llog(RC_LOG, response->logger,
-			    "error initializing hdr for encrypted notification");
-		return false;
-	}
-
-	switch (security) {
-	case ENCRYPTED_PAYLOAD:
-		/* never encrypt an IKE_SA_INIT exchange */
-		if (md->hdr.isa_xchg == ISAKMP_v2_IKE_SA_INIT) {
-			pexpect_fail(response->logger, HERE,
-				     "exchange type IKE_SA_INIT is invalid for encrypted notification");
-			return false;
-		}
-		/* check things are at least protected */
-		if (!pexpect(ike->sa.hidden_variables.st_skeyid_calculated)) {
-			return false;
-		}
-		response->sk = open_v2SK_payload(logger, &response->body, ike);
-		if (!pbs_ok(&response->sk.pbs)) {
-			return false;
-		}
-		response->pbs = &response->sk.pbs;
-		break;
-	case UNENCRYPTED_PAYLOAD:
-		/* unsecured payload when secured allowed? */
-		pexpect(!ike->sa.hidden_variables.st_skeyid_calculated);
-		response->pbs = &response->body;
-		break;
-	}
-	return true;
-}
-
-static bool close_response(struct response *response)
-{
-	switch (response->security) {
-	case ENCRYPTED_PAYLOAD:
-		if (!close_v2SK_payload(&response->sk)) {
-			return false;
-		}
-		close_output_pbs(&response->body);
-		close_output_pbs(&response->message);
-		stf_status ret = encrypt_v2SK_payload(&response->sk);
-		if (ret != STF_OK) {
-			llog(RC_LOG, response->logger,
-				    "error encrypting response");
-			return false;
-		}
-		break;
-	case UNENCRYPTED_PAYLOAD:
-		close_output_pbs(&response->body);
-		close_output_pbs(&response->message);
-		break;
-	}
-	return true;
-}
-
-static bool emit_v2N_spi_response(struct response *response,
+static bool emit_v2N_spi_response(struct v2_payload *response,
 				  struct ike_sa *ike,
 				  struct msg_digest *md,
 				  enum ikev2_sec_proto_id protoid,
@@ -406,10 +308,10 @@ static bool emit_v2N_spi_response(struct response *response,
 				  v2_notification_t ntype,
 				  const chunk_t *ndata /* optional */)
 {
-	const char *const notify_name = enum_short_name(&ikev2_notify_names, ntype);
+	const char *const notify_name = enum_name_short(&ikev2_notify_names, ntype);
 
-	enum isakmp_xchg_types exchange_type = md->hdr.isa_xchg;
-	const char *const exchange_name = enum_short_name(&ikev2_exchange_names, exchange_type);
+	enum isakmp_xchg_type exchange_type = md->hdr.isa_xchg;
+	const char *const exchange_name = enum_name_short(&ikev2_exchange_names, exchange_type);
 
 	/*
 	 * XXX: this will prefix with cur_state.  For this code path
@@ -417,11 +319,11 @@ static bool emit_v2N_spi_response(struct response *response,
 	 */
 	endpoint_buf b;
 	llog(RC_NOTIFICATION+ntype, response->logger,
-		    "responding to %s message (ID %u) from %s with %s notification %s",
-		    exchange_name, md->hdr.isa_msgid,
-		    str_sensitive_endpoint(&ike->sa.st_remote_endpoint, &b),
-		    response->security == ENCRYPTED_PAYLOAD ? "encrypted" : "unencrypted",
-		    notify_name);
+	     "responding to %s message (ID %u) from %s with %s notification %s",
+	     exchange_name, md->hdr.isa_msgid,
+	     str_endpoint_sensitive(&ike->sa.st_remote_endpoint, &b),
+	     response->security == ENCRYPTED_PAYLOAD ? "encrypted" : "unencrypted",
+	     notify_name);
 
 	/* actual data */
 
@@ -457,7 +359,7 @@ static bool emit_v2N_spi_response(struct response *response,
 
 	pb_stream n_pbs;
 	if (!emit_v2Nsa_pl(ntype, protoid, spi, response->pbs, &n_pbs) ||
-	    (ndata != NULL && !pbs_out_hunk(*ndata, &n_pbs, "Notify data"))) {
+	    (ndata != NULL && !out_hunk(*ndata, &n_pbs, "Notify data"))) {
 		return false;
 	}
 
@@ -475,20 +377,30 @@ void record_v2N_spi_response(struct logger *logger,
 			     enum payload_security security)
 {
 	uint8_t buf[MIN_OUTPUT_UDP_SIZE];
-	struct response response;
-	if (!open_response(&response, logger, buf, sizeof(buf),
-			   ike, md, security)) {
+	struct v2_payload response;
+
+	/*
+	 * Never send a response to a response.
+	 */
+	if (!pexpect(v2_msg_role(md) == MESSAGE_REQUEST)) {
+		/* always responding */
 		return;
 	}
+
+	if (!open_v2_payload("v2N response", ike, logger,
+			     md/*response*/, md->hdr.isa_xchg/*same exchange type*/,
+			     buf, sizeof(buf), &response, security)) {
+		return;
+	}
+
 	if (!emit_v2N_spi_response(&response, ike, md,
 				   protoid, spi, ntype, ndata)) {
 		return;
 	}
-	if (!close_response(&response)) {
+
+	if (!close_and_record_v2_payload(&response)) {
 		return;
 	}
-	record_v2_message(ike, &response.message, "v2N response",
-			  MESSAGE_RESPONSE);
 	pstat(ikev2_sent_notifies_e, ntype);
 }
 
@@ -510,15 +422,15 @@ void record_v2N_response(struct logger *logger,
  */
 void send_v2N_response_from_md(struct msg_digest *md,
 			       v2_notification_t ntype,
-			       const chunk_t *ndata)
+			       const shunk_t *ndata)
 {
 	passert(md != NULL); /* always a response */
 
-	const char *const notify_name = enum_short_name(&ikev2_notify_names, ntype);
+	const char *const notify_name = enum_name_short(&ikev2_notify_names, ntype);
 	passert(notify_name != NULL); /* must be known */
 
-	enum isakmp_xchg_types exchange_type = md->hdr.isa_xchg;
-	const char *exchange_name = enum_short_name(&ikev2_exchange_names, exchange_type);
+	enum isakmp_xchg_type exchange_type = md->hdr.isa_xchg;
+	const char *exchange_name = enum_name_short(&ikev2_exchange_names, exchange_type);
 	if (exchange_name == NULL) {
 		/* when responding to crud, name may not be known */
 		exchange_name = "UNKNOWN";
@@ -561,7 +473,7 @@ void send_v2N_response_from_md(struct msg_digest *md,
 	}
 
 	/* build and add v2N payload to the packet */
-	chunk_t nhunk = ndata == NULL ? empty_chunk : *ndata;
+	shunk_t nhunk = ndata == NULL ? empty_shunk : *ndata;
 	if (!emit_v2N_hunk(ntype, nhunk, &rbody)) {
 		pexpect_fail(md->md_logger, HERE,
 			     "error building unencrypted %s %s notification with message ID %u",
@@ -596,39 +508,26 @@ stf_status record_v2_informational_request(const char *name,
 					   payload_emitter_fn *emit_payloads)
 {
 	/*
-	 * Buffer in which to marshal our informational message.  We
-	 * don't use reply_buffer/reply_stream because it might be in
-	 * use.
+	 * Buffer in which to marshal our informational message.
 	 */
 	uint8_t buffer[MIN_OUTPUT_UDP_SIZE];	/* ??? large enough for any informational? */
-	struct pbs_out packet = open_pbs_out(name, buffer, sizeof(buffer), sender->st_logger);
-	if (!pbs_ok(&packet)) {
+
+	struct v2_payload request;
+	if (!open_v2_payload(name, ike, sender->st_logger,
+			     NULL/*request*/, ISAKMP_v2_INFORMATIONAL,
+			     buffer, sizeof(buffer), &request,
+			     ENCRYPTED_PAYLOAD)) {
 		return STF_INTERNAL_ERROR;
 	}
 
-	pb_stream message = open_v2_message(&packet, ike,
-					    NULL /* request */,
-					    ISAKMP_v2_INFORMATIONAL);
-	if (!pbs_ok(&message)) {
+	if (emit_payloads != NULL && !emit_payloads(sender, &request.sk.pbs)) {
 		return STF_INTERNAL_ERROR;
 	}
 
-	v2SK_payload_t sk = open_v2SK_payload(sender->st_logger, &message, ike);
-	if (!pbs_ok(&sk.pbs) ||
-	    (emit_payloads != NULL && !emit_payloads(sender, &sk.pbs)) ||
-	    !close_v2SK_payload(&sk)) {
+	if (!close_and_record_v2_payload(&request)) {
 		return STF_INTERNAL_ERROR;
 	}
-	close_output_pbs(&message);
-	close_output_pbs(&packet);
 
-	stf_status ret = encrypt_v2SK_payload(&sk);
-	if (ret != STF_OK) {
-		return ret;
-	}
-
-	ike->sa.st_pend_liveness = TRUE; /* we should only do this when dpd/liveness is active? */
-	record_v2_message(ike, &packet, name, MESSAGE_REQUEST);
 	return STF_OK;
 }
 

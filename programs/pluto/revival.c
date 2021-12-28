@@ -40,6 +40,7 @@
 #include "revival.h"
 #include "state_db.h"
 #include "pluto_shutdown.h"		/* for exiting_pluto */
+#include "ipsec_doi.h"
 
 /*
  * Revival mechanism: keep track of connections
@@ -52,6 +53,9 @@
  * XXX: This functionality totally overlaps both "initiate" and
  * "pending" and should be merged (however, this simple code might
  * prove to be a better starting point).
+ *
+ * XXX: during shutdown delete_all_connections() should flush any
+ * outstanding revivals; hence no need to free revivals.
  */
 
 struct revival {
@@ -106,6 +110,23 @@ void add_revival_if_needed(struct state *st)
 {
 	struct connection *c = st->st_connection;
 
+	if (exiting_pluto) {
+		dbg("skilling revival: pluto is going down");
+		return;
+	}
+
+	if (IS_CHILD_SA_ESTABLISHED(st) &&
+	    c->newest_ipsec_sa == st->st_serialno &&
+	    (c->policy & POLICY_UP)) {
+		struct ike_sa *ike = ike_sa(st, HERE);
+		log_state(RC_LOG_SERIOUS, &ike->sa,
+			  "received Delete SA payload: replace CHILD SA #%lu now",
+			  st->st_serialno);
+		st->st_replace_margin = deltatime(0);
+		ipsecdoi_replace(st, 1);
+		return;
+	}
+
 	if (!IS_IKE_SA(st)) {
 		dbg("skipping revival: not an IKE SA");
 		return;
@@ -121,8 +142,8 @@ void add_revival_if_needed(struct state *st)
 		return;
 	}
 
-	if (exiting_pluto) {
-		dbg("skilling revival: pluto is going down");
+	if (c->ike_version == IKEv2 && c->config->sec_label.len > 0) {
+		dbg("skipped revival: childless IKE SA");
 		return;
 	}
 
@@ -165,7 +186,7 @@ void add_revival_if_needed(struct state *st)
 	    c->name, pri_co(c->serialno), delay);
 	c->temp_vars.revive_delay = min(delay + REVIVE_CONN_DELAY,
 						REVIVE_CONN_DELAY_MAX);
-	if (IS_IKE_SA_ESTABLISHED(st) &&
+	if ((IS_IKE_SA_ESTABLISHED(st) || IS_V1_ISAKMP_SA_ESTABLISHED(st)) &&
 	    c->kind == CK_INSTANCE &&
 	    LIN(POLICY_UP, c->policy)) {
 		/*
@@ -176,7 +197,7 @@ void add_revival_if_needed(struct state *st)
 		 * established and nat has been detected.
 		 */
 		dbg("updating connection for remote port %d", st->st_remote_endpoint.hport);
-		dbg("%s() %s.host_port: %u->%u (that)", __func__, c->spd.that.leftright,
+		dbg("%s() %s.host_port: %u->%u (that)", __func__, c->spd.that.config->leftright,
 		    c->spd.that.host_port, st->st_remote_endpoint.hport);
 		c->spd.that.host_port = st->st_remote_endpoint.hport;
 		/* need to force the encap port */
@@ -206,10 +227,6 @@ static void revive_conns(struct logger *logger)
 	/*
 	 * XXX: Revive all listed connections regardless of their
 	 * DELAY.  See note above in add_revival().
-	 *
-	 * XXX: since this is called from the event loop, the global
-	 * whack_log_fd is invalid so specifying RC isn't exactly
-	 * useful.
 	 */
 	dbg("revive_conns() called");
 	while (revivals != NULL) {
@@ -238,11 +255,4 @@ static void revive_conns(struct logger *logger)
 void init_revival(void)
 {
 	init_oneshot_timer(EVENT_REVIVE_CONNS, revive_conns);
-}
-
-void free_revivals(void)
-{
-	while (revivals != NULL) {
-		free_revival(&revivals);
-	}
 }

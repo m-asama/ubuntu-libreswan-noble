@@ -56,16 +56,25 @@ endif
 
 OBJS += unpack.o
 OBJS += impair_message.o
+# exchanges
+OBJS += ikev2_ike_sa_init.o
+OBJS += ikev2_ike_intermediate.o
+OBJS += ikev2_ike_auth.o
+OBJS += ikev2_create_child_sa.o
+OBJS += ikev2_informational.o
+# payloads
 OBJS += ikev2_notify.o
+OBJS += ikev2_cp.o
+OBJS += ikev2_ts.o
+OBJS += ikev2_peer_id.o
+OBJS += ikev2_mobike.o
 OBJS += ikev2_send.o
 OBJS += ikev2_message.o
 OBJS += ikev2_cookie.o
-OBJS += ikev2_ts.o
 OBJS += ikev2_msgid.o
 OBJS += ikev2_auth.o
 OBJS += ikev2_auth_helper.o
 OBJS += ikev2_delete.o
-OBJS += ikev2_rekey.o
 OBJS += ikev2_liveness.o
 
 OBJS += state_db.o
@@ -121,10 +130,9 @@ OBJS += pam_conv.o
 endif
 USERLAND_LDFLAGS += $(AUTHPAM_LDFLAGS)
 
-
 # LABELED IPSEC support - requires SElinux
+OBJS += labeled_ipsec.o
 ifeq ($(USE_LABELED_IPSEC),true)
-OBJS += security_selinux.o
 USERLAND_LDFLAGS += -lselinux
 endif
 
@@ -186,6 +194,7 @@ OBJS += pending.o crypto.o defs.o
 OBJS += ike_spi.o
 OBJS += foodgroups.o log.o state.o plutomain.o plutoalg.o
 OBJS += revival.o
+OBJS += orient.o
 OBJS += server.o
 OBJS += server_fork.o
 OBJS += server_pool.o
@@ -193,15 +202,17 @@ OBJS += iface.o
 OBJS += iface_udp.o
 OBJS += iface_tcp.o
 OBJS += hash_table.o list_entry.o
-OBJS += timer.o hostpair.o
-OBJS += retry.o
+OBJS += timer.o
+OBJS += host_pair.o ikev1_host_pair.o ikev2_host_pair.o
+OBJS += ikev1_retry.o
+OBJS += ikev2_retry.o
 OBJS += ipsec_doi.o
 ifeq ($(USE_DNSSEC),true)
-OBJS += ikev2_ipseckey.o
+OBJS += ikev2_ipseckey.o ikev2_ipseckey_dnsr.o
 endif
 ifeq ($(USE_IKEv1),true)
 OBJS += ikev1.o ikev1_aggr.o ikev1_main.o ikev1_quick.o ikev1_dpd.o ikev1_spdb_struct.o ikev1_msgid.o
-OBJS += ikev1_states.o ikev1_hash.o ikev1_message.o
+OBJS += ikev1_states.o ikev1_hash.o ikev1_message.o ikev1_nat.o
 OBJS += crypt_dh_v1.o
 endif
 OBJS += ikev2.o ikev2_parent.o ikev2_child.o ikev2_spdb_struct.o
@@ -210,13 +221,16 @@ OBJS += ikev2_ecdsa.o ikev2_rsa.o ikev2_psk.o ikev2_ppk.o ikev2_crypto.o
 OBJS += ikev2_redirect.o
 OBJS += cert_decode_helper.o
 OBJS += kernel.o
+OBJS += kernel_ops.o
 OBJS += rcv_whack.o pluto_stats.o
 OBJS += demux.o msgdigest.o keys.o
 OBJS += crypt_ke.o crypt_dh.o
 OBJS += crypt_dh_v2.o
 OBJS += rnd.o
 OBJS += ikev1_spdb.o
-OBJS += vendor.o nat_traversal.o
+OBJS += vendor.o
+OBJS += nat_traversal.o
+OBJS += ikev2_nat.o
 OBJS += virtual_ip.o
 OBJS += packet.o pluto_constants.o
 OBJS += pem.o nss_cert_verify.o

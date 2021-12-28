@@ -38,7 +38,7 @@ struct show;
 extern bool can_do_IPcomp;  /* can system actually perform IPCOMP? */
 
 /*
- * Declare eroute things early enough for uses.
+ * Declare policy things early enough for uses.
  * Some of these things, while they seem like they are KLIPS-only, the
  * definitions are in fact needed by all kernel interfaces at this time.
  *
@@ -48,39 +48,139 @@ extern bool can_do_IPcomp;  /* can system actually perform IPCOMP? */
  * limited to appropriate source and destination addresses.
  */
 
-#define IPSEC_PROTO_ANY 255
-
-enum pluto_sadb_operations {
-	ERO_ADD=1,
-	ERO_REPLACE=2,
-	ERO_DELETE=3,
-	ERO_ADD_INBOUND=4,
-	ERO_REPLACE_INBOUND=5,
-	ERO_DEL_INBOUND=6
+enum kernel_policy_bits {
+	/* two bits */
+	KERNEL_POLICY_OP_ADD = 1,
+	KERNEL_POLICY_OP_DELETE = 2,
+	KERNEL_POLICY_OP_REPLACE = 3,
+	KERNEL_POLICY_OP_MASK = 3,
+	/* one bit */
+	KERNEL_POLICY_DIR_IN = 0,
+	KERNEL_POLICY_DIR_OUT = 4,
+	KERNEL_POLICY_DIR_MASK = 4,
 };
 
-#define IPSEC_PROTO_ANY         255
+enum kernel_policy_op {
+	KP_ADD_OUTBOUND =     (KERNEL_POLICY_OP_ADD    |KERNEL_POLICY_DIR_OUT),
+	KP_ADD_INBOUND =      (KERNEL_POLICY_OP_ADD    |KERNEL_POLICY_DIR_IN),
+	KP_DELETE_OUTBOUND =  (KERNEL_POLICY_OP_DELETE |KERNEL_POLICY_DIR_OUT),
+	KP_DELETE_INBOUND =   (KERNEL_POLICY_OP_DELETE |KERNEL_POLICY_DIR_IN),
+	KP_REPLACE_OUTBOUND = (KERNEL_POLICY_OP_REPLACE|KERNEL_POLICY_DIR_OUT),
+	KP_REPLACE_INBOUND =  (KERNEL_POLICY_OP_REPLACE|KERNEL_POLICY_DIR_IN),
+};
 
-/* KLIPS has:
- * #define ERO_DELETE	SADB_X_DELFLOW
- * #define ERO_ADD	SADB_X_ADDFLOW
- * #define ERO_REPLACE	(SADB_X_ADDFLOW | (SADB_X_SAFLAGS_REPLACEFLOW << ERO_FLAG_SHIFT))
- * #define ERO_ADD_INBOUND	(SADB_X_ADDFLOW | (SADB_X_SAFLAGS_INFLOW << ERO_FLAG_SHIFT))
- * #define ERO_DEL_INBOUND	(SADB_X_DELFLOW | (SADB_X_SAFLAGS_INFLOW << ERO_FLAG_SHIFT))
+extern const struct enum_names kernel_policy_op_names;
+
+/*
+ * The protocol used to encapsulate.
+ *
+ * Since ip-xfrm(8) lists esp, ah, comp, route2, hao and setkey(8)
+ * lists ah, esp, ipcomp.
+ *
+ * XXX: The numbers end up being fed into the kernel so need to match
+ * IETF equivalents.
+ *
+ * XXX: eroute_type includes ET_INT and ET_IPIP but in this context
+ * the're not valid.  Hence the separate enum to enforce their
+ * exclusion.  Suspect eroute_type can be chopped.
  */
 
-struct pfkey_proto_info {
-	int proto;
-	int mode;
+enum encap_proto {
+	ENCAP_PROTO_UNSPEC = 0,
+	ENCAP_PROTO_ESP = 50,		/* (50)  encryption/auth */
+	ENCAP_PROTO_AH = 51,		/* (51)  authentication */
+	ENCAP_PROTO_IPCOMP= 108,	/* (108) compression */
+};
+
+/*
+ * Encapsulation mode.
+ *
+ * Contrary to the RFCs and ENCAPSULATION_MODE_*, the kernel only has
+ * to handle two modes.  Hence an ENUM that only defines those values.
+ */
+
+enum encap_mode {
+	ENCAP_MODE_TRANSPORT,
+	ENCAP_MODE_TUNNEL,
+};
+
+#define encap_mode_name(E)						\
+	({								\
+		enum encap_mode e_ = E;					\
+		(e_ == ENCAP_MODE_TUNNEL ? "tunnel" :			\
+		 e_ == ENCAP_MODE_TRANSPORT ? "transport" :		\
+		 "unknown");						\
+	})
+
+/*
+ * Direction of packet flow.
+ */
+
+enum encap_direction {
+	ENCAP_DIRECTION_OUTBOUND,
+	ENCAP_DIRECTION_INBOUND,
+};
+
+#define encap_direction_name(E)					\
+	({							\
+		enum encap_flow e_ = E;				\
+		(e_ == ENCAP_DIRECTION_INBOUND ? "inbound" :	\
+		 e_ == ENCAP_DIRECTION_OUTBOUND ? "outbound" :	\
+		 "unknown");					\
+	})
+
+/*
+ * Encapsulation.
+ *
+ * This determine how a packet matching a policy should be
+ * encapsulated (processed).  The rules are ordered inner-most to
+ * outer-most (there's an implied -1 rule matching the actual packet).
+ *
+ * setkey(8) uses the term "rule" when refering to the tupple
+ * protocol/mode/src-dst/level while ip-xfrm(8) uses TMPL to describe
+ * something far more complex.
+ *
+ * XXX: this may well need to eventually include things like the
+ * addresses; spi; ...?
+ */
+
+struct encap_rule {
+	enum encap_proto proto;
 	reqid_t reqid;
 };
 
-extern const struct pfkey_proto_info null_proto_info[2];
+struct kernel_encap {
+	const struct ip_protocol *inner_proto;	/*IPIP or ESP|AH */
+	enum encap_mode mode;
+	int outer; /* -1 when no rules; XXX: good idea? */
+	struct encap_rule rule[4]; /* AH+ESP+COMP+0 */
+};
 
-struct sadb_msg;
+extern const struct kernel_encap esp_transport_kernel_encap;
+#define esp_transport_proto_info &esp_transport_kernel_encap /* XXX: TBD */
 
 /*
- * replaces SADB_X_SATYPE_* for non-KLIPS code. Assumes normal SADB_SATYPE values
+ * How a packet flows through the kernel.
+ *
+ * In transport mode the kernel code expects both the CLIENT and
+ * HOST_ADDR to be for public interfaces, however for L2TP they are
+ * not (the client found in the spd might be for an address behind the
+ * nat).
+ *
+ * XXX: host_addr should be an endpoint?  By this point everything has
+ * been resolved?
+ */
+
+struct kernel_route {
+	struct route_end {
+		ip_selector client;
+		ip_address host_addr;
+	} src, dst;
+};
+
+/*
+ * Replaces SADB_X_SATYPE_* for non-KLIPS code. Assumes normal
+ * SADB_SATYPE values
  *
  * XXX: Seems largely redundant.  Only place that eroute and
  * ip_protocol have different "values" is when netkey is inserting a
@@ -115,7 +215,7 @@ struct kernel_end {
 	 * This is not the subnet you're looking for: the transport
 	 * selector or packet filter.
 	 */
-	const ip_subnet *client;
+	const ip_selector *client;
 	/*
 	 * XXX: for mobike? does this need a port or is the port
 	 * optional or unchanging? perhaps the port is assumed to be
@@ -128,9 +228,19 @@ struct kernel_sa {
 	struct kernel_end src;
 	struct kernel_end dst;
 
+	/*
+	 * Is the stack using tunnel mode; and if it is does this SA
+	 * need the tunnel-mode bit?
+	 *
+	 * In tunnel mode, only the inner-most SA (level==0) should
+	 * have the tunnel-mode bit set.  And in transport mode, all
+	 * SAs get selectors.
+	 */
+	bool tunnel;
+	unsigned level;		/* inner-most is 0 */
+
 	bool inbound;
-	int  xfrm_dir;			/* xfrm has 3, in,out & fwd */
-	bool add_selector;
+	int xfrm_dir;			/* xfrm has 3, in,out & fwd */
 	bool esn;
 	bool decap_dscp;
 	bool nopmtudisc;
@@ -142,20 +252,11 @@ struct kernel_sa {
 	unsigned replay_window;
 	reqid_t reqid;
 
-	unsigned authalg; /* use INTEG */
-
 	const struct integ_desc *integ;
 	unsigned authkeylen;
 	unsigned char *authkey;
 
-	/*
-	 * This field contains the compression algorithm ID (or 0).
-	 *
-	 * XXX: For the moment, when ESP, it also contains the
-	 * encryption algorithm's IKEv1 ID.  This is a just-in-case
-	 * some code is still relying on that value.
-	 */
-	unsigned compalg;
+	enum ipsec_ipcomp_algo ipcomp_algo;
 
 	const struct encrypt_desc *encrypt;
 	unsigned enckeylen;
@@ -165,10 +266,9 @@ struct kernel_sa {
 	IPsecSAref_t ref;
 	IPsecSAref_t ref_peer;
 
-	int mode;		/* transport or tunnel */
 	const struct ip_encap *encap_type;		/* ESP in TCP or UDP; or NULL */
 	ip_address *natt_oa;
-	const char *text_said;
+	const char *story;
 	chunk_t sec_label;
 
 	const char *nic_offload_dev;
@@ -186,12 +286,6 @@ struct raw_iface {
 
 extern char *pluto_listen;	/* from --listen flag */
 
-
-/* KAME has a different name for AES */
-#if !defined(SADB_X_EALG_AESCBC) && defined(SADB_X_EALG_AES)
-#define SADB_X_EALG_AESCBC SADB_X_EALG_AES
-#endif
-
 struct kernel_ops {
 	enum kernel_interface type;
 	const char *kern_name;
@@ -206,36 +300,29 @@ struct kernel_ops {
 	void (*pfkey_register)(void);
 	void (*process_queue)(void);
 	void (*process_msg)(int, struct logger *);
-	bool (*raw_eroute)(const ip_address *this_host,
-			   const ip_subnet *this_client,
+	bool (*raw_policy)(enum kernel_policy_op op,
+			   const ip_address *this_host,
+			   const ip_selector *this_client,
 			   const ip_address *that_host,
-			   const ip_subnet *that_client,
+			   const ip_selector *that_client,
 			   ipsec_spi_t cur_spi,
 			   ipsec_spi_t new_spi,
-			   const struct ip_protocol *sa_proto,
 			   unsigned int transport_proto,
 			   enum eroute_type satype,
-			   const struct pfkey_proto_info *proto_info,
+			   const struct kernel_encap *encap,
 			   deltatime_t use_lifetime,
 			   uint32_t sa_priority,
 			   const struct sa_marks *sa_marks,
 			   const uint32_t xfrm_if_id,
-			   enum pluto_sadb_operations op,
-			   const char *text_said,
-			   const chunk_t *sec_label,
+			   const shunk_t sec_label,
 			   struct logger *logger);
-	bool (*shunt_eroute)(const struct connection *c,
+	bool (*shunt_policy)(enum kernel_policy_op op,
+			     const struct connection *c,
 			     const struct spd_route *sr,
 			     enum routing_t rt_kind,
-			     enum pluto_sadb_operations op,
 			     const char *opname,
 			     struct logger *logger);
-	bool (*sag_eroute)(const struct state *st, const struct spd_route *sr,
-			   enum pluto_sadb_operations op, const char *opname);
 	bool (*eroute_idle)(struct state *st, deltatime_t idle_max);	/* may mutate *st */
-	void (*remove_orphaned_holds)(int transportproto,
-				      const ip_subnet *ours,
-				      const ip_subnet *peers);
 	bool (*add_sa)(const struct kernel_sa *sa,
 		       bool replace,
 		       struct logger *logger);
@@ -252,9 +339,8 @@ struct kernel_ops {
 			       const struct ip_protocol *proto,
 			       bool tunnel_mode,
 			       reqid_t reqid,
-			       ipsec_spi_t min,
-			       ipsec_spi_t max,
-			       const char *text_said,
+			       uintmax_t min, uintmax_t max,
+			       const char *story,	/* often SAID string */
 			       struct logger *logger);
 	void (*process_raw_ifaces)(struct raw_iface *rifaces, struct logger *logger);
 	bool (*exceptsocket)(int socketfd, int family, struct logger *logger);
@@ -332,8 +418,8 @@ struct eroute_info {
 extern void show_shunt_status(struct show *);
 extern unsigned shunt_count(void);
 
-struct bare_shunt **bare_shunt_ptr(const ip_subnet *ours,
-				   const ip_subnet *peers,
+struct bare_shunt **bare_shunt_ptr(const ip_selector *ours,
+				   const ip_selector *peers,
 				   int transport_proto,
 				   const char *why);
 
@@ -344,16 +430,6 @@ struct bare_shunt **bare_shunt_ptr(const ip_subnet *ours,
 # define EM_MAXRELSPIS 4        /* AH ESP IPCOMP IPIP */
 #endif
 
-/*
- * Note: "why" must be in stable storage (not auto, not heap)
- * because we use it indefinitely without copying or pfreeing.
- * Simple rule: use a string literal.
- */
-struct xfrm_user_sec_ctx_ike; /* forward declaration of tag */
-extern void record_and_initiate_opportunistic(const ip_endpoint *our_client,
-					      const ip_endpoint *peer_client,
-					      const chunk_t sec_label,
-					      const char *why);
 extern void init_kernel(struct logger *logger);
 
 struct connection;      /* forward declaration of tag */
@@ -364,16 +440,8 @@ extern void migration_down(struct connection *c,  struct state *st);
 
 extern bool delete_bare_shunt(const ip_address *src, const ip_address *dst,
 			      int transport_proto, ipsec_spi_t shunt_spi,
-			      bool skip_xfrm_raw_eroute_delete,
+			      bool skip_xfrm_policy_delete,
 			      const char *why, struct logger *logger);
-
-extern bool replace_bare_shunt(const ip_address *src, const ip_address *dst,
-			       policy_prio_t policy_prio,
-			       ipsec_spi_t cur_shunt_spi,   /* in host order! */
-			       ipsec_spi_t new_shunt_spi,   /* in host order! */
-			       int transport_proto,
-			       const char *why,
-			       struct logger *logger);
 
 extern bool assign_holdpass(const struct connection *c,
 			struct spd_route *sr,
@@ -385,7 +453,7 @@ extern bool orphan_holdpass(const struct connection *c, struct spd_route *sr,
 			    int transport_proto, ipsec_spi_t failure_shunt,
 			    struct logger *logger);
 
-extern ipsec_spi_t shunt_policy_spi(const struct connection *c, bool prospective);
+extern enum policy_spi shunt_policy_spi(const struct connection *c, bool prospective);
 
 struct state;   /* forward declaration of tag */
 extern ipsec_spi_t get_ipsec_spi(ipsec_spi_t avoid,
@@ -399,11 +467,6 @@ extern ipsec_spi_t get_my_cpi(const struct spd_route *sr, bool tunnel_mode,
 extern bool install_inbound_ipsec_sa(struct state *st);
 extern bool install_ipsec_sa(struct state *st, bool inbound_also);
 extern void delete_ipsec_sa(struct state *st);
-extern bool route_and_eroute(struct connection *c,
-			     struct spd_route *sr,
-			     struct state *st,
-			     /* st or c */
-			     struct logger *logger);
 
 extern bool was_eroute_idle(struct state *st, deltatime_t idle_max);
 extern bool get_sa_info(struct state *st, bool inbound, deltatime_t *ago /* OUTPUT */);
@@ -414,17 +477,6 @@ extern bool del_spi(ipsec_spi_t spi,
 		    const ip_address *dest,
 		    struct logger *logger);
 
-extern bool eroute_connection(const struct spd_route *sr,
-			      ipsec_spi_t cur_spi,
-			      ipsec_spi_t new_spi,
-			      const struct ip_protocol *proto,
-			      enum eroute_type esatype,
-			      const struct pfkey_proto_info *proto_info,
-			      uint32_t sa_priority,
-			      const struct sa_marks *sa_marks,
-			      const uint32_t xfrm_if_id,
-			      unsigned int op, const char *opname,
-			      struct logger *logger);
 static inline bool compatible_overlapping_connections(const struct connection *a,
 						      const struct connection *b)
 {
@@ -442,32 +494,20 @@ void shutdown_kernel(struct logger *logger);
  * because we use it indefinitely without copying or pfreeing.
  * Simple rule: use a string literal.
  */
-extern void add_bare_shunt(const ip_subnet *ours, const ip_subnet *peers,
-		int transport_proto, ipsec_spi_t shunt_spi,
-		const char *why);
+extern void add_bare_shunt(const ip_selector *ours, const ip_selector *peers,
+			   int transport_proto, ipsec_spi_t shunt_spi,
+			   const char *why, struct logger *logger);
 
-// TEMPORARY
-extern bool raw_eroute(const ip_address *this_host,
-		       const ip_subnet *this_client,
-		       const ip_address *that_host,
-		       const ip_subnet *that_client,
-		       ipsec_spi_t cur_spi,
-		       ipsec_spi_t new_spi,
-		       const struct ip_protocol *sa_proto,
-		       unsigned int transport_proto,
-		       enum eroute_type esatype,
-		       const struct pfkey_proto_info *proto_info,
-		       deltatime_t use_lifetime,
-		       uint32_t sa_priority,
-		       const struct sa_marks *sa_marks,
-		       const uint32_t xfrm_if_id,
-		       enum pluto_sadb_operations op,
-		       const char *opname,
-		       const chunk_t *sec_label,
-		       struct logger *logger);
+bool install_se_connection_policies(struct connection *c, struct logger *logger);
+
+bool shunt_policy(enum kernel_policy_op op,
+		  const struct connection *c,
+		  const struct spd_route *sr,
+		  enum routing_t rt_kind,
+		  const char *what,
+		  struct logger *logger);
 
 extern deltatime_t bare_shunt_interval;
-extern void set_text_said(char *text_said, const ip_address *dst,
-			  ipsec_spi_t spi, const struct ip_protocol *sa_proto);
+
 #define _KERNEL_H_
 #endif /* _KERNEL_H_ */

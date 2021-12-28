@@ -79,14 +79,14 @@ err_t atoid(const char *src, struct id *id)
 		 * to ASN.1 DN
 		 * discard optional @ character in front of DN
 		 */
-		chunk_t name; /* shunk_t */
+		chunk_t name = empty_chunk;
 		err_t ugh = atodn((*src == '@') ? src + 1 : src, &name);
 		if (ugh != NULL) {
 			return ugh;
 		}
 		*id = (struct id) {
 			.kind = ID_DER_ASN1_DN,
-			.name = clone_hunk(name, "asn1"),
+			.name = name,
 		};
 		return NULL;
 	}
@@ -111,7 +111,7 @@ err_t atoid(const char *src, struct id *id)
 			&ipv4_info :
 			&ipv6_info;
 		ip_address addr;
-		err_t ugh = domain_to_address(shunk1(src), afi, &addr);
+		err_t ugh = ttoaddress_dns(shunk1(src), afi, &addr);
 		if (ugh != NULL) {
 			return ugh;
 		}
@@ -202,7 +202,7 @@ err_t atoid(const char *src, struct id *id)
 	return NULL;
 }
 
-void jam_id(struct jambuf *buf, const struct id *id, jam_bytes_fn *jam_bytes)
+void jam_id_bytes(struct jambuf *buf, const struct id *id, jam_bytes_fn *jam_bytes)
 {
 	switch (id->kind) {
 	case ID_FROMCERT:
@@ -217,7 +217,7 @@ void jam_id(struct jambuf *buf, const struct id *id, jam_bytes_fn *jam_bytes)
 	case ID_IPV4_ADDR:
 	case ID_IPV6_ADDR:
 		if (address_is_unset(&id->ip_addr) /*short-circuit*/||
-		    address_is_any(&id->ip_addr)) {
+		    address_is_any(id->ip_addr)) {
 			jam(buf, "%%any");
 		} else {
 			jam_address(buf, &id->ip_addr);
@@ -243,11 +243,11 @@ void jam_id(struct jambuf *buf, const struct id *id, jam_bytes_fn *jam_bytes)
 	}
 }
 
-const char *str_id(const struct id *id, id_buf *dst)
+const char *str_id_bytes(const struct id *id, jam_bytes_fn *jam_bytes, id_buf *dst)
 {
 	struct jambuf buf = ARRAY_AS_JAMBUF(dst->buf);
 	/* JAM_ID() only emits printable ASCII */
-	jam_id(&buf, id, jam_raw_bytes);
+	jam_id_bytes(&buf, id, jam_bytes);
 	return dst->buf;
 }
 
@@ -282,23 +282,29 @@ void free_id_content(struct id *id)
 	}
 }
 
-/* is this a "match anything" id */
+/*
+ * Is this a "match anything" id
+ * MUST only be called on our configured ID's, not our received ID's,
+ * because we would bad_case() on a bogus value
+ * (our enum and the IKE IANA values are matching)
+ */
 bool any_id(const struct id *a)
 {
 	switch (a->kind) {
 	case ID_NONE:
-		return TRUE; /* wildcard */
+		return true; /* wildcard */
 
 	case ID_IPV4_ADDR:
 	case ID_IPV6_ADDR:
-		return (address_is_unset(&a->ip_addr) || address_is_any(&a->ip_addr));
+		return (address_is_unset(&a->ip_addr) || address_is_any(a->ip_addr));
 
 	case ID_FQDN:
 	case ID_USER_FQDN:
 	case ID_DER_ASN1_DN:
+	case ID_DER_ASN1_GN:
 	case ID_KEY_ID:
 	case ID_NULL:
-		return FALSE;
+		return false;
 
 	default:
 		bad_case(a->kind);
@@ -310,23 +316,23 @@ bool same_id(const struct id *a, const struct id *b)
 {
 	if (b->kind == ID_NONE || a->kind == ID_NONE) {
 		dbg("id type with ID_NONE means wildcard match");
-		return TRUE; /* it's the wildcard */
+		return true; /* it's the wildcard */
 	}
 
 	if (a->kind != b->kind) {
-		return FALSE;
+		return false;
 	}
 
 	switch (a->kind) {
 	case ID_NONE:
-		return TRUE; /* repeat of above for completeness */
+		return true; /* repeat of above for completeness */
 
 	case ID_NULL:
 		if (a->kind == b->kind) {
 			dbg("ID_NULL: id kind matches");
-			return TRUE;
+			return true;
 		}
-		return FALSE;
+		return false;
 
 	case ID_IPV4_ADDR:
 	case ID_IPV6_ADDR:
@@ -377,9 +383,10 @@ bool match_id(const struct id *a, const struct id *b, int *wildcards)
 
 	if (b->kind == ID_NONE) {
 		*wildcards = MAX_WILDCARDS;
-		match = TRUE;
+		match = true;
 	} else if (a->kind != b->kind) {
-		match = FALSE;
+		/* should this allow SAN match of cert with right ID_DER_ASN1_DN? */
+		match = false;
 	} else if (a->kind == ID_DER_ASN1_DN) {
 		match = match_dn_any_order_wild(a->name, b->name, wildcards);
 	} else {
@@ -428,7 +435,7 @@ void duplicate_id(struct id *dst, const struct id *src)
 static bool match_rdn(const CERTRDN *const rdn_a, const CERTRDN *const rdn_b, bool *const has_wild)
 {
 	if (rdn_a == NULL || rdn_b == NULL)
-		return FALSE;
+		return false;
 
 	int matched = 0;
 	int ava_num = 0;
@@ -452,7 +459,7 @@ static bool match_rdn(const CERTRDN *const rdn_a, const CERTRDN *const rdn_b, bo
 					if (has_wild != NULL &&
 					    val_b->len == 1 &&
 					    val_b->data[0] == '*') {
-						*has_wild = TRUE;
+						*has_wild = true;
 						matched++;
 						SECITEM_FreeItem(val_b, PR_TRUE);
 						break;
@@ -516,7 +523,7 @@ static bool match_dn_unordered(const chunk_t a, const chunk_t b, int *const wild
 		CERTRDN *const *rdns_a;
 		for (rdns_a = a_name->rdns; *rdns_a != NULL; rdns_a++) {
 			CERTRDN *const rdn_a = *rdns_a;
-			bool has_wild = FALSE;
+			bool has_wild = false;
 
 			if (match_rdn(rdn_a, rdn_b,
 				      wildcards != NULL ? &has_wild : NULL)) {

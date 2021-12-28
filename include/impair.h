@@ -150,6 +150,9 @@ struct impair {
 	unsigned add_unknown_v2_payload_to_sk;
 	bool unknown_v2_payload_critical;
 
+	bool omit_v2_ike_auth_child;
+	bool ignore_v2_ike_auth_child;
+
 	/*
 	 * add more here
 	 */
@@ -164,7 +167,7 @@ extern struct impair impair;
 
 struct whack_impair {
 	unsigned what;
-	unsigned how;
+	unsigned biased_value;
 };
 
 enum impair_status {
@@ -180,10 +183,9 @@ enum impair_action {
 	CALL_IMPAIR_UPDATE,
 	CALL_INITIATE_v2_DELETE,
 	CALL_INITIATE_v2_LIVENESS,
-	CALL_INITIATE_v2_REKEY,
 	CALL_SEND_KEEPALIVE,
-	CALL_GLOBAL_EVENT,
-	CALL_STATE_EVENT,
+	CALL_GLOBAL_EVENT_HANDLER,
+	CALL_STATE_EVENT_HANDLER,
 	CALL_IMPAIR_DROP_INCOMING,
 	CALL_IMPAIR_DROP_OUTGOING,
 #if 0

@@ -38,13 +38,13 @@ const struct encrypt_desc ike_alg_encrypt_3des_cbc =
 		.mechanism = CKM_DES3_CBC,
 	},
 	.enc_blocksize =    DES_CBC_BLOCK_SIZE,
-	.pad_to_blocksize = TRUE,
+	.pad_to_blocksize = true,
 	.wire_iv_size =           DES_CBC_BLOCK_SIZE,
-	.keylen_omitted = TRUE,
+	.keylen_omitted = true,
 	.keydeflen =        DES_CBC_BLOCK_SIZE * 3 * BITS_PER_BYTE,
 	.key_bit_lengths = { DES_CBC_BLOCK_SIZE * 3 * BITS_PER_BYTE, },
 	.encrypt_ops = &ike_alg_encrypt_nss_cbc_ops,
-#ifdef  SADB_EALG_3DESCBC
+#ifdef SADB_EALG_3DESCBC
 	.encrypt_sadb_ealg_id = SADB_EALG_3DESCBC,
 #endif
 	.encrypt_netlink_xfrm_name = "des3_ede",

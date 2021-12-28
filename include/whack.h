@@ -76,7 +76,6 @@ struct whack_end {
 	char *leftright;	/* either "left" or "right" */
 
 	char *id;		/* id string (if any) -- decoded by pluto */
-	char *sec_label;	/* sec_label string (if any) -- decoded by pluto */
 	char *ca;		/* distinguished name string (if any) -- parsed by pluto */
 	char *groups;		/* access control groups (if any) -- parsed by pluto */
 
@@ -151,7 +150,7 @@ struct whack_message {
 
 	bool whack_process_status; /* non-basic */
 
-	bool whack_leave_state; /* dont send delete or  clean kernel state on shutdown */
+	bool whack_leave_state; /* non-basic: dont send delete or  clean kernel state on shutdown */
 	/* name is used in connection and initiate */
 	size_t name_len; /* string 1 */
 	char *name;
@@ -180,8 +179,8 @@ struct whack_message {
 	unsigned long sa_rekey_fuzz;
 	unsigned long sa_keying_tries;
 	unsigned long sa_replay_window;
-	deltatime_t r_timeout; /* in secs */
-	deltatime_t r_interval; /* in msec */
+	deltatime_t retransmit_timeout;
+	deltatime_t retransmit_interval;
 	enum yna_options nic_offload;
 	uint32_t xfrm_if_id;
 
@@ -203,9 +202,9 @@ struct whack_message {
 	/* Allow TCP as fallback, only do TCP or only do UDP */
 	enum tcp_options iketcp;
 
-	/* Option to allow per-conn setting of sending of NAT-T keepalives - default is enabled  */
+	/* Option to allow per-conn setting of sending of NAT-T keepalives - default is enabled */
 	bool nat_keepalive;
-	/* Option to tweak sending NATT drafts, rfc or both  */
+	/* Option to tweak sending NATT drafts, rfc or both */
 	enum ikev1_natt_policy ikev1_natt;
 
 	/* Option to allow sending INITIAL-CONTACT payload - default is disabled */
@@ -243,7 +242,7 @@ struct whack_message {
 	reqid_t sa_reqid;
 	int nflog_group;
 
-	char *sec_label;
+	char *sec_label;	/* sec_label string (if any) -- decoded by pluto */
 
 	/*  note that each end contains string 2/5.id, string 3/6 cert,
 	 *  and string 4/7 updown
@@ -332,7 +331,8 @@ struct whack_message {
 
 	/* for WHACK_LIST */
 	bool whack_utc;
-	bool whack_check_pub_keys;
+	bool whack_checkpubkeys;	/* --checkpubkeys */
+	bool whack_listpubkeys;		/* --listpubkeys */
 	lset_t whack_list;
 
 	/* for WHACK_REREAD */

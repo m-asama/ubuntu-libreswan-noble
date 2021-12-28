@@ -17,7 +17,7 @@ extern diag_t unbound_event_init(struct event_base *eb, bool do_dnssec,
 				 const char *rootfile, const char *trusted,
 				 struct logger *logger);
 
-extern bool unbound_resolve(char *src, size_t srclen, int af,
+extern bool unbound_resolve(char *src, const struct ip_info *afi,
 			    ip_address *ipaddr, struct logger *logger);
 
 extern struct ub_ctx *get_unbound_ctx(void);
@@ -35,7 +35,7 @@ extern struct ub_ctx *get_unbound_ctx(void);
 enum lswub_resolve_event_secure_kind {
 	UB_EVENT_INSECURE	= 0,
 	UB_EVENT_BOGUS		= 1,
-	UB_EVNET_SECURE		= 2,
+	UB_EVENT_SECURE		= 2,
 };
 
 #endif

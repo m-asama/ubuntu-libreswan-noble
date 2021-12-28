@@ -24,6 +24,8 @@
 struct msg_digest;
 struct dh_desc;
 struct ike_sa;
+struct child_sa;
+enum payload_security;
 
 struct v2_incoming_fragment {
 	chunk_t text;		/* cipher or plain - decrypt in place */
@@ -58,11 +60,6 @@ struct v2_outgoing_fragment {
  * authenticated)?
  */
 
-enum payload_security {
-	ENCRYPTED_PAYLOAD = 1,
-	UNENCRYPTED_PAYLOAD,
-};
-
 void record_v2N_response(struct logger *logger,
 			 struct ike_sa *ike,
 			 struct msg_digest *md,
@@ -84,7 +81,7 @@ bool send_recorded_v2_message(struct ike_sa *ike, const char *where,
 
 void send_v2N_response_from_md(struct msg_digest *md,
 			       v2_notification_t type,
-			       const chunk_t *data);
+			       const shunk_t *data);
 
 typedef bool payload_emitter_fn(struct state *st, pb_stream *pbs);
 
@@ -112,7 +109,7 @@ void free_v2_outgoing_fragments(struct v2_outgoing_fragment **frags);
  * for the sub-payload).
  */
 
-bool emit_v2UNKNOWN(const char *victim, enum isakmp_xchg_types exchange_type,
+bool emit_v2UNKNOWN(const char *victim, enum isakmp_xchg_type exchange_type,
 		    struct pbs_out *outs);
 
 /* emit a v2 Notification payload, with optional SA and optional sub-payload */

@@ -92,7 +92,7 @@ static bool v2_out_attr_variable(struct pbs_out *pbs,
 	if (!pexpect(out_struct(&attr, &ikev2_trans_attr_desc, pbs, NULL))) {
 		return false;
 	}
-	if (!pexpect(pbs_out_hunk(chunk, pbs, "attribute value"))) {
+	if (!pexpect(out_hunk(chunk, pbs, "attribute value"))) {
 		return false;
 	}
 	return true;
@@ -280,7 +280,7 @@ static void jam_transform(struct jambuf *buf, enum ikev2_trans_type type,
 
 static const char *trans_type_name(enum ikev2_trans_type type)
 {
-	return enum_short_name(&ikev2_trans_type_names, type);
+	return enum_name_short(&ikev2_trans_type_names, type);
 }
 
 static void jam_trans_types(struct jambuf *buf, lset_t types)
@@ -299,7 +299,7 @@ static void jam_type_transform(struct jambuf *buf, enum ikev2_trans_type type,
 
 static const char *protoid_name(enum ikev2_sec_proto_id protoid)
 {
-	return enum_short_name(&ikev2_proposal_protocol_id_names, protoid);
+	return enum_name_short(&ikev2_proposal_protocol_id_names, protoid);
 }
 
 /* <TRANSFORM> { "+" <TRANSFORM> }+ */
@@ -333,13 +333,9 @@ static void jam_v2_proposal(struct jambuf *buf, int propnum,
 		}
 	}
 	if (proposal->remote_spi.size > 0) {
-		pexpect(proposal->remote_spi.size <= sizeof(proposal->remote_spi.size));
+		passert(proposal->remote_spi.size <= sizeof(proposal->remote_spi.bytes));
 		jam_string(buf, " SPI=");
-		size_t i;
-		for (i = 0; i < proposal->remote_spi.size &&
-			    i < sizeof(proposal->remote_spi.size); i++) {
-			jam(buf, "%02x", proposal->remote_spi.bytes[i]);
-		}
+		jam_hex_bytes(buf, proposal->remote_spi.bytes, proposal->remote_spi.size);
 	}
 }
 
@@ -486,14 +482,14 @@ static int process_transforms(pb_stream *prop_pbs, struct jambuf *remote_jam_buf
 					 &remote_trans, sizeof(remote_trans),
 					 &trans_pbs);
 		if (d != NULL) {
-			log_diag(RC_LOG, logger, &d,
+			llog_diag(RC_LOG, logger, &d,
 				 "remote proposal %u transform %d is corrupt",
 				 remote_propnum, remote_transform_nr);
 			jam_string(remote_jam_buf, "[corrupt-transform]");
 			return -(STF_FAIL + v2N_INVALID_SYNTAX); /* bail */
 		}
 
-		/* ignore unknown transform types.  */
+		/* ignore unknown transform types. */
 		if (remote_trans.isat_type == 0) {
 			return -(STF_FAIL + v2N_INVALID_SYNTAX);
 		}
@@ -504,7 +500,7 @@ static int process_transforms(pb_stream *prop_pbs, struct jambuf *remote_jam_buf
 
 		struct ikev2_transform remote_transform = {
 			.id = remote_trans.isat_transid,
-			.valid = TRUE,
+			.valid = true,
 		};
 
 		/* followed by attributes */
@@ -514,7 +510,7 @@ static int process_transforms(pb_stream *prop_pbs, struct jambuf *remote_jam_buf
 			diag_t d = pbs_in_struct(&trans_pbs, &ikev2_trans_attr_desc,
 						 &attr, sizeof(attr), &attr_pbs);
 			if (d != NULL) {
-				log_diag(RC_LOG, logger, &d,
+				llog_diag(RC_LOG, logger, &d,
 					 "remote proposal %u transform %d contains corrupt attribute",
 					 remote_propnum, remote_transform_nr);
 				jam_string(remote_jam_buf, "[corrupt-attribute]");
@@ -911,7 +907,7 @@ static int ikev2_process_proposals(pb_stream *sa_payload,
 					 &remote_proposal, sizeof(remote_proposal),
 					 &proposal_pbs);
 		if (d != NULL) {
-			log_diag(RC_LOG, logger, &d, "proposal %d corrupt", next_propnum);
+			llog_diag(RC_LOG, logger, &d, "proposal %d corrupt", next_propnum);
 			jam_string(remote_jam_buf, " [corrupt-proposal]");
 			matching_local_propnum = -(STF_FAIL + v2N_INVALID_SYNTAX);
 			break;
@@ -935,7 +931,7 @@ static int ikev2_process_proposals(pb_stream *sa_payload,
 		 * accepted.
 		 */
 		if (expect_accepted) {
-			/* There can be only one accepted proposal.  */
+			/* There can be only one accepted proposal. */
 			if (remote_proposal.isap_lp != v2_PROPOSAL_LAST) {
 				llog(RC_LOG, logger, "Error: more than one accepted proposal received.");
 				jam_string(remote_jam_buf, "[too-many-accepted-proposals]");
@@ -996,7 +992,7 @@ static int ikev2_process_proposals(pb_stream *sa_payload,
 		 * size, in octets, of the SPI of the corresponding
 		 * protocol (8 for IKE, 4 for ESP and AH).
 		 */
-		/* Read any SPI.  */
+		/* Read any SPI. */
 		struct ikev2_spi remote_spi = {
 			.size = (expect_spi ? proto_spi_size(remote_proposal.isap_protoid) : 0),
 		};
@@ -1012,7 +1008,7 @@ static int ikev2_process_proposals(pb_stream *sa_payload,
 		if (remote_spi.size > 0) {
 			diag_t d = pbs_in_raw(&proposal_pbs, remote_spi.bytes, remote_spi.size, "remote SPI");
 			if (d != NULL) {
-				log_diag(RC_LOG, logger, &d, "proposal %d contains corrupt SPI",
+				llog_diag(RC_LOG, logger, &d, "proposal %d contains corrupt SPI",
 					 remote_proposal.isap_propnum);
 				matching_local_propnum = -(STF_FAIL + v2N_INVALID_SYNTAX);
 				jam_string(remote_jam_buf, "[corrupt-spi]");
@@ -1057,7 +1053,7 @@ static int ikev2_process_proposals(pb_stream *sa_payload,
 				/* second or further match */
 				jam_string(remote_jam_buf, "[better-match]");
 			}
-			/* capture the new best proposal  */
+			/* capture the new best proposal */
 			matching_local_propnum = match;
 			/* blat best with a new value */
 			*best_proposal = (struct ikev2_proposal) {
@@ -1245,7 +1241,7 @@ static bool emit_transform_header(struct pbs_out *proposal_pbs,
 	diag_t d = pbs_out_struct(proposal_pbs, &ikev2_trans_desc,
 				  &trans, sizeof(trans), transform_pbs);
 	if (d != NULL) {
-		log_diag(RC_LOG_SERIOUS, proposal_pbs->outs_logger, &d,
+		llog_diag(RC_LOG_SERIOUS, proposal_pbs->outs_logger, &d,
 			 "out_struct() of transform failed: ");
 		return false;
 	}
@@ -1271,7 +1267,7 @@ static bool emit_transform_attributes(struct pbs_out *transform_pbs,
 				return false;
 			}
 		}
-	} else  {
+	} else {
 		switch (impair_key_length_attribute) {
 		case IMPAIR_EMIT_NO:
 			PASSERT_FAIL("%s", "should have been handled");
@@ -1374,13 +1370,13 @@ static int walk_transforms(pb_stream *proposal_pbs, int nr_trans,
 		const struct ikev2_transform *transform;
 		FOR_EACH_TRANSFORM(transform, transforms) {
 
-			struct esb_buf esb_type;
+			esb_buf esb_type;
 			const char *transform_type_name =
-				enum_show_shortb(&ikev2_trans_type_names, transform_type, &esb_type);
-			struct esb_buf esb_id;
+				enum_show_short(&ikev2_trans_type_names, transform_type, &esb_type);
+			esb_buf esb_id;
 			const char *transform_id_name =
-				enum_enum_show_shortb(&v2_transform_ID_enums,
-						      transform_type, transform->id, &esb_id);
+				enum_enum_show_short(&v2_transform_ID_enums,
+						     transform_type, transform->id, &esb_id);
 
 			enum impair_v2_transform impairment;
 			unsigned none;
@@ -1474,11 +1470,11 @@ static int walk_transforms(pb_stream *proposal_pbs, int nr_trans,
 			unsigned type_id = add_impaired_transform - 1; /* unbias */
 			enum ikev2_trans_type transform_type = (type_id >> 16) & 0xff;
 			unsigned transform_id = (type_id & 0xffff);
-			struct esb_buf typeb, idb;
+			esb_buf typeb, idb;
 			llog(RC_LOG, logger, "IMPAIR: adding transform type %s (0x%x) id %s (0x%x)",
-				    enum_show_shortb(&ikev2_trans_type_names, transform_type, &typeb),
+				    enum_show_short(&ikev2_trans_type_names, transform_type, &typeb),
 				    transform_type,
-				    enum_enum_showb(&v2_transform_ID_enums, transform_type, transform_id, &idb),
+				    enum_enum_show(&v2_transform_ID_enums, transform_type, transform_id, &idb),
 				    transform_id);
 			if (!emit_transform_header(proposal_pbs, transform_type, transform_id,
 						   is_last_transform,
@@ -1494,10 +1490,11 @@ static int walk_transforms(pb_stream *proposal_pbs, int nr_trans,
 static bool emit_proposal(struct pbs_out *sa_pbs,
 			  const struct ikev2_proposal *proposal,
 			  unsigned propnum,
-			  const chunk_t *local_spi,
+			  shunk_t local_spi,
 			  enum ikev2_last_proposal last_proposal,
 			  bool allow_single_transform_none)
 {
+	diag_t d;
 	int numtrans = walk_transforms(NULL, -1, proposal, propnum,
 				       allow_single_transform_none, sa_pbs->outs_logger);
 	if (numtrans < 0) {
@@ -1508,7 +1505,7 @@ static bool emit_proposal(struct pbs_out *sa_pbs,
 		.isap_lp = last_proposal,
 		.isap_propnum = propnum,
 		.isap_protoid = proposal->protoid,
-		.isap_spisize = (local_spi != NULL ? local_spi->len : 0),
+		.isap_spisize = local_spi.len,
 		.isap_numtrans = numtrans,
 	};
 
@@ -1517,11 +1514,13 @@ static bool emit_proposal(struct pbs_out *sa_pbs,
 		return false;
 	}
 
-	if (local_spi != NULL) {
-		pexpect(local_spi->len > 0);
-		pexpect(local_spi->len == proto_spi_size(proposal->protoid));
-		if (!pbs_out_hunk(*local_spi, &proposal_pbs, "our spi"))
-			return FALSE;
+	if (local_spi.len > 0) {
+		pexpect(local_spi.len == proto_spi_size(proposal->protoid));
+		d = pbs_out_hunk(&proposal_pbs, local_spi, "our spi");
+		if (d != NULL) {
+			llog_diag(RC_LOG_SERIOUS, sa_pbs->outs_logger, &d, "%s", "");
+			return false;
+		}
 	}
 
 	if (walk_transforms(&proposal_pbs, numtrans, proposal, propnum,
@@ -1535,7 +1534,7 @@ static bool emit_proposal(struct pbs_out *sa_pbs,
 
 bool ikev2_emit_sa_proposals(struct pbs_out *pbs,
 			     const struct ikev2_proposals *proposals,
-			     const chunk_t *local_spi)
+			     const shunk_t local_spi)
 {
 	dbg("Emitting ikev2_proposals ...");
 
@@ -1545,7 +1544,7 @@ bool ikev2_emit_sa_proposals(struct pbs_out *pbs,
 	};
 	pb_stream sa_pbs;
 	if (!out_struct(&sa, &ikev2_sa_desc, pbs, &sa_pbs))
-		return FALSE;
+		return false;
 
 	int propnum;
 	const struct ikev2_proposal *proposal;
@@ -1559,17 +1558,17 @@ bool ikev2_emit_sa_proposals(struct pbs_out *pbs,
 				    ? v2_PROPOSAL_NON_LAST
 				    : v2_PROPOSAL_LAST),
 				   false/*allow-single-transform=none*/)) {
-			return FALSE;
+			return false;
 		}
 	}
 
 	close_output_pbs(&sa_pbs);
-	return TRUE;
+	return true;
 }
 
 bool ikev2_emit_sa_proposal(pb_stream *pbs,
 			    const struct ikev2_proposal *proposal,
-			    const chunk_t *local_spi)
+			    shunk_t local_spi)
 {
 	dbg("emitting ikev2_proposal ...");
 	passert(pbs != NULL);
@@ -1580,7 +1579,7 @@ bool ikev2_emit_sa_proposal(pb_stream *pbs,
 	};
 	pb_stream sa_pbs;
 	if (!out_struct(&sa, &ikev2_sa_desc, pbs, &sa_pbs)) {
-		return FALSE;
+		return false;
 	}
 
 	/*
@@ -1590,11 +1589,11 @@ bool ikev2_emit_sa_proposal(pb_stream *pbs,
 	if (!emit_proposal(&sa_pbs, proposal, proposal->propnum,
 			   local_spi, v2_PROPOSAL_LAST,
 			   true/*allow-single-transform=NONE*/)) {
-		return FALSE;
+		return false;
 	}
 
 	close_output_pbs(&sa_pbs);
-	return TRUE;
+	return true;
 }
 
 bool ikev2_proposal_to_trans_attrs(const struct ikev2_proposal *proposal,
@@ -1629,11 +1628,11 @@ bool ikev2_proposal_to_trans_attrs(const struct ikev2_proposal *proposal,
 				const struct encrypt_desc *encrypt =
 					ikev2_get_encrypt_desc(transform->id);
 				if (encrypt == NULL) {
-					struct esb_buf buf;
+					esb_buf buf;
 					pexpect_fail(logger, HERE,
 						     "accepted IKEv2 proposal contains unexpected ENCRYPT %s",
-						     enum_showb(&ikev2_trans_type_encr_names,
-								transform->id, &buf));
+						     enum_show(&ikev2_trans_type_encr_names,
+							       transform->id, &buf));
 					return false;
 				}
 				ta.ta_encrypt = encrypt;
@@ -1651,11 +1650,11 @@ bool ikev2_proposal_to_trans_attrs(const struct ikev2_proposal *proposal,
 					 * the lookup should always
 					 * succeed.
 					 */
-					struct esb_buf buf;
+					esb_buf buf;
 					pexpect_fail(logger, HERE,
 						     "accepted IKEv2 proposal contains unexpected PRF %s",
-						     enum_showb(&ikev2_trans_type_prf_names,
-								transform->id, &buf));
+						     enum_show(&ikev2_trans_type_prf_names,
+							       transform->id, &buf));
 					return false;
 				}
 				ta.ta_prf = prf;
@@ -1671,11 +1670,11 @@ bool ikev2_proposal_to_trans_attrs(const struct ikev2_proposal *proposal,
 					 * the lookup should always
 					 * succeed.
 					 */
-					struct esb_buf buf;
+					esb_buf buf;
 					pexpect_fail(logger, HERE,
 						     "accepted IKEv2 proposal contains unexpected INTEG %s",
-						     enum_showb(&ikev2_trans_type_integ_names,
-								transform->id, &buf));
+						     enum_show(&ikev2_trans_type_integ_names,
+							       transform->id, &buf));
 					return false;
 				}
 				ta.ta_integ = integ;
@@ -1692,11 +1691,11 @@ bool ikev2_proposal_to_trans_attrs(const struct ikev2_proposal *proposal,
 					 * finding the DH group is
 					 * likely really bad.
 					 */
-					struct esb_buf buf;
+					esb_buf buf;
 					pexpect_fail(logger, HERE,
 						     "accepted IKEv2 proposal contains unexpected DH %s",
-						     enum_showb(&oakley_group_names,
-								transform->id, &buf));
+						     enum_show(&oakley_group_names,
+							       transform->id, &buf));
 					return false;
 				}
 				ta.ta_dh = group;
@@ -1705,13 +1704,13 @@ bool ikev2_proposal_to_trans_attrs(const struct ikev2_proposal *proposal,
 			case IKEv2_TRANS_TYPE_ESN:
 				switch (transform->id) {
 				case IKEv2_ESN_ENABLED:
-					ta.esn_enabled = TRUE;
+					ta.esn_enabled = true;
 					break;
 				case IKEv2_ESN_DISABLED:
-					ta.esn_enabled = FALSE;
+					ta.esn_enabled = false;
 					break;
 				default:
-					ta.esn_enabled = FALSE;
+					ta.esn_enabled = false;
 					pexpect_fail(logger, HERE,
 						     "accepted IKEv2 proposal contains unexpected ESN %d",
 						     transform->id);
@@ -1728,7 +1727,7 @@ bool ikev2_proposal_to_trans_attrs(const struct ikev2_proposal *proposal,
 	}
 
 	*ta_out = ta;
-	return TRUE;
+	return true;
 }
 
 bool ikev2_proposal_to_proto_info(const struct ikev2_proposal *proposal,
@@ -1738,7 +1737,9 @@ bool ikev2_proposal_to_proto_info(const struct ikev2_proposal *proposal,
 	/*
 	 * Start with ZERO for everything.
 	 */
-	pexpect(sizeof(proto_info->attrs.spi) == proposal->remote_spi.size);
+	if (!pexpect(sizeof(proto_info->attrs.spi) == proposal->remote_spi.size))
+		return false;
+
 	memcpy(&proto_info->attrs.spi, proposal->remote_spi.bytes,
 	       sizeof(proto_info->attrs.spi));
 
@@ -1747,17 +1748,17 @@ bool ikev2_proposal_to_proto_info(const struct ikev2_proposal *proposal,
 	 */
 	struct trans_attrs ta;
 	if (!ikev2_proposal_to_trans_attrs(proposal, &ta, logger)) {
-		return FALSE;
+		return false;
 	}
 
 	proto_info->attrs.transattrs = ta;
-	proto_info->present = TRUE;
+	proto_info->present = true;
 	proto_info->our_lastused = mononow();
 	proto_info->peer_lastused = mononow();
 
 	proto_info->attrs.mode = ENCAPSULATION_MODE_TUNNEL;
 
-	return TRUE;
+	return true;
 }
 
 void free_ikev2_proposals(struct ikev2_proposals **proposals)
@@ -1801,7 +1802,7 @@ static void append_transform(struct ikev2_proposal *proposal,
 	*transform = (struct ikev2_transform) {
 		.id = id,
 		.attr_keylen = attr_keylen,
-		.valid = TRUE,
+		.valid = true,
 	};
 }
 
@@ -1815,7 +1816,7 @@ static bool append_encrypt_transform(struct ikev2_proposal *proposal,
 				     unsigned keylen,
 				     struct logger *logger)
 {
-	const char *protocol = enum_short_name(&ikev2_proposal_protocol_id_names, proposal->protoid);
+	const char *protocol = enum_name_short(&ikev2_proposal_protocol_id_names, proposal->protoid);
 	if (proposal->protoid == 0 || protocol == NULL) {
 		pexpect_fail(logger, HERE, "%s", "IKEv2 ENCRYPT transform protocol unknown");
 		return false;
@@ -1914,7 +1915,7 @@ static bool append_encrypt_transform(struct ikev2_proposal *proposal,
 			break;
 		}
 	}
-	return TRUE;
+	return true;
 }
 
 static struct ikev2_proposal *ikev2_proposal_from_proposal_info(const struct proposal *proposal,
@@ -2234,39 +2235,6 @@ struct ikev2_proposals *get_v2_create_child_proposals(struct connection *c, cons
 				      logger);
 }
 
-struct ipsec_proto_info *ikev2_child_sa_proto_info(struct child_sa *child, lset_t policy)
-{
-	/* ??? this code won't support AH + ESP */
-	switch (policy & (POLICY_ENCRYPT | POLICY_AUTHENTICATE)) {
-	case POLICY_ENCRYPT:
-		return &child->sa.st_esp;
-	case POLICY_AUTHENTICATE:
-		return &child->sa.st_ah;
-	default:
-		bad_case(policy);
-	}
-}
-
-ipsec_spi_t ikev2_child_sa_spi(const struct spd_route *spd_route, lset_t policy,
-			       struct logger *logger)
-{
-	const struct ip_protocol *ipprotoid;
-	switch (policy & (POLICY_ENCRYPT | POLICY_AUTHENTICATE)) {
-	case POLICY_ENCRYPT:
-		ipprotoid = &ip_protocol_esp;
-		break;
-	case POLICY_AUTHENTICATE:
-		ipprotoid = &ip_protocol_ah;
-		break;
-	default:
-		bad_case(policy);
-	}
-	return get_ipsec_spi(0 /* avoid this # */,
-			     ipprotoid, spd_route,
-			     true /* tunnel */,
-			     logger);
-}
-
 /*
  * Return the first valid DH proposal that is supported.
  */
@@ -2316,12 +2284,12 @@ bool ikev2_proposals_include_modp(const struct ikev2_proposals *proposals,
 		const struct ikev2_transform *transform;
 		FOR_EACH_TRANSFORM(transform, transforms) {
 			if (transform->id == modp) {
-				return TRUE;
+				return true;
 			}
 		}
 	}
 	dbg("no first MODP (DH) transform found");
-	return FALSE;
+	return false;
 }
 
 void ikev2_copy_cookie_from_sa(const struct ikev2_proposal *accepted_ike_proposal,

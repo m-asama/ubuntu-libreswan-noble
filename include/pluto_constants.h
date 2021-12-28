@@ -174,6 +174,8 @@ enum natt_method {
  * timers).
  */
 
+extern const struct enum_names global_timer_names;
+
 enum global_timer {
 	EVENT_REINIT_SECRET,		/* Refresh cookie secret */
 	EVENT_SHUNT_SCAN,		/* scan shunt eroutes known to kernel */
@@ -194,6 +196,12 @@ enum global_timer {
 	EVENT_PROCESS_KERNEL_QUEUE,	/* non-netkey */
 };
 
+/*
+ * State based events and timers.
+ */
+
+extern const struct enum_names event_type_names;
+
 enum event_type {
 	EVENT_NULL,			/* non-event */
 
@@ -201,29 +209,30 @@ enum event_type {
 
 	/* events associated with states */
 
-	EVENT_SO_DISCARD,		/* v1/v2 discard unfinished state object */
 	EVENT_RETRANSMIT,		/* v1/v2 retransmit IKE packet */
 
-	/*
-	 * For IKEv2 'replace' is really either a re-key a full
-	 * replace, or expire.  IKEv1 should be the same but isn't.
-	 */
-	EVENT_SA_REKEY,			/* v2 SA rekey event */
-	EVENT_SA_REPLACE,		/* v1/v2 SA replacement event */
-	EVENT_SA_EXPIRE,		/* v1/v2 SA expiration event */
-
-	EVENT_v1_SEND_XAUTH,		/* v1 send xauth request */
-	EVENT_v1_SA_REPLACE_IF_USED,	/* v1 SA replacement event */
 	EVENT_DPD,			/* v1 dead peer detection */
 	EVENT_DPD_TIMEOUT,		/* v1 dead peer detection timeout */
 	EVENT_CRYPTO_TIMEOUT,		/* v1/v2 after some time, give up on crypto helper */
 	EVENT_PAM_TIMEOUT,		/* v1/v2 give up on PAM helper */
 
+	/*
+	 * For IKEv2 'replace' is really either a re-key a full
+	 * replace, or expire.  IKEv1 should be the same but isn't.
+	 */
+	EVENT_SA_DISCARD,		/* v1/v2 discard unfinished state object */
+	EVENT_SA_REPLACE,		/* v1/v2 SA replacement event */
+	EVENT_SA_EXPIRE,		/* v1/v2 SA expiration event */
+
+	EVENT_v1_SEND_XAUTH,		/* v1 send xauth request */
+	EVENT_v1_REPLACE_IF_USED,	/* v1 replacement event */
+
+	EVENT_v2_REKEY,			/* SA rekey event */
+	EVENT_v2_REAUTH,		/* SA re-authenticate event */
 	EVENT_v2_LIVENESS,		/* for dead peer detection */
-	EVENT_v2_RELEASE_WHACK,		/* release the whack fd */
-	EVENT_v2_INITIATE_CHILD,	/* initiate a IPsec child */
 	EVENT_v2_ADDR_CHANGE,		/* process IP address deletion */
 	EVENT_v2_REDIRECT,		/* initiate new IKE exchange on new address */
+
 	EVENT_RETAIN,			/* don't change the previous event */
 };
 
@@ -315,8 +324,8 @@ typedef enum {
 	 * that directly directly call complete*() (or other scary
 	 * stuff) can signal the common code that the normal sequence
 	 * of: call state transition function; call complete() should
-	 * be bypassed.  For instance, the IKEv1 crypto continuation
-	 * functions.
+	 * be bypassed.  For instance, the IKEv1 crypto and PAM
+	 * continuation functions.
 	 */
 	STF_SKIP_COMPLETE_STATE_TRANSITION,
 	/*                         TRANSITION  DELETE   RESPOND  LOG */
@@ -324,8 +333,8 @@ typedef enum {
 	STF_SUSPEND,            /*   suspend     no       no     tbd? */
 	STF_OK,                 /*    yes        no     message? tbd? */
 	STF_INTERNAL_ERROR,     /*     no        no      never   tbd? */
-	STF_V2_DELETE_EXCHANGE_INITIATOR_IKE_SA,
-                                /*   forced    maybe     maybe  'success' */
+	STF_V2_DELETE_IKE_AUTH_INITIATOR,
+				/*   forced    maybe     maybe  'success' */
 	STF_FATAL,		/*     no      always    never   fail */
 	STF_FAIL,       	/*     no      maybe?    maybe?  fail */
 	STF_ROOF = STF_FAIL + 65536 /* see RFC and above */
@@ -361,9 +370,6 @@ typedef enum {
 #define IKE_V2_OVERLAPPING_WINDOW_SIZE	1 /* our default for rfc 7296 # 2.3 */
 
 #define PPK_ID_MAXLEN 64 /* fairly arbitrary */
-
-/* could overflow size uint32_t */
-#define IPV6_MIN_POOL_PREFIX_LEN 96
 
 /*
  * debugging settings: a set of selections for reporting These would
@@ -506,21 +512,22 @@ enum state_kind {
 	/*
 	 * IKEv2 states.
 	 *
-	 * Note that message reliably sending is done by initiator
+	 * Note: that message reliably sending is done by initiator
 	 * only, unlike with IKEv1.
+	 *
+	 * Note: order matters.  Larval states come before
+	 * ESTABLISHED_*_SA.
 	 */
 	STATE_IKEv2_FLOOR,
 
 	/* IKE SA */
 
-	STATE_PARENT_I0 = STATE_IKEv2_FLOOR,	/* waiting for KE to finish */
-	STATE_PARENT_I1,        /* IKE_SA_INIT: sent initial message, waiting for reply */
-	STATE_PARENT_I2,        /* IKE_AUTH: sent auth message, waiting for reply */
+	STATE_V2_PARENT_I0 = STATE_IKEv2_FLOOR,	/* waiting for KE to finish */
+	STATE_V2_PARENT_I1,        /* IKE_SA_INIT: sent initial message, waiting for reply */
+	STATE_V2_PARENT_I2,        /* IKE_AUTH: sent auth message, waiting for reply */
 
-	STATE_PARENT_R0,	/* just starting */
-	STATE_PARENT_R1,	/* IKE_SA_INIT: sent response */
-
-	STATE_V2_ESTABLISHED_IKE_SA,
+	STATE_V2_PARENT_R0,	/* just starting */
+	STATE_V2_PARENT_R1,	/* IKE_SA_INIT: sent response */
 
 	/* IKE exchange can also create a child */
 
@@ -541,14 +548,17 @@ enum state_kind {
 	/* IKEv2 CREATE_CHILD_SA Responder states */
 
 	STATE_V2_NEW_CHILD_R0,		/* larval: sent nothing yet. */
-	STATE_V2_REKEY_IKE_R0,		/* larval: sent nothing yet terminal state STATE_PARENT_R2 */
+	STATE_V2_REKEY_IKE_R0,		/* larval: sent nothing yet terminal state STATE_V2_PARENT_R2 */
 	STATE_V2_REKEY_CHILD_R0,	/* larval: sent nothing yet. */
 
-	STATE_V2_ESTABLISHED_CHILD_SA,	/* IPsec SA final state - CREATE_CHILD & AUTH */
+	/* IKEv2's established states */
+
+	STATE_V2_ESTABLISHED_IKE_SA,
+	STATE_V2_ESTABLISHED_CHILD_SA,
 
 	/* IKEv2 Delete States */
-	STATE_IKESA_DEL,
-	STATE_CHILDSA_DEL,
+	STATE_V2_IKE_SA_DELETE,
+	STATE_V2_CHILD_SA_DELETE,
 
 	STATE_IKEv2_ROOF	/* not a state! */
 };
@@ -614,74 +624,70 @@ extern struct keywords message_role_names;
 enum sa_role {
 	SA_INITIATOR = 1,
 	SA_RESPONDER = 2,
-#define SA_ROLE_ROOF 3
 };
 
 extern struct keywords sa_role_names;
 
 #ifdef USE_IKEv1
-#define PHASE1_INITIATOR_STATES  (LELEM(STATE_MAIN_I1) | \
-				  LELEM(STATE_MAIN_I2) | \
-				  LELEM(STATE_MAIN_I3) | \
-				  LELEM(STATE_MAIN_I4) | \
-				  LELEM(STATE_AGGR_I1) | \
-				  LELEM(STATE_AGGR_I2) | \
-				  LELEM(STATE_XAUTH_I0) | \
-				  LELEM(STATE_XAUTH_I1) | \
-				  LELEM(STATE_MODE_CFG_I1))
+#define V1_PHASE1_INITIATOR_STATES  (LELEM(STATE_MAIN_I1) | \
+				     LELEM(STATE_MAIN_I2) | \
+				     LELEM(STATE_MAIN_I3) | \
+				     LELEM(STATE_MAIN_I4) | \
+				     LELEM(STATE_AGGR_I1) | \
+				     LELEM(STATE_AGGR_I2) | \
+				     LELEM(STATE_XAUTH_I0) |	\
+				     LELEM(STATE_XAUTH_I1) |	\
+				     LELEM(STATE_MODE_CFG_I1))
 
+#define IS_V1_PHASE1_INIT(ST) ((LELEM((ST)->kind) & V1_PHASE1_INITIATOR_STATES) != LEMPTY)
 
-#define IS_PHASE1_INIT(ST) ((LELEM((ST)->kind) & PHASE1_INITIATOR_STATES) != LEMPTY)
+#define IS_V1_PHASE1(ST) (STATE_MAIN_R0 <= (ST) && (ST) <= STATE_AGGR_R2)
 
-#define IS_PHASE1(ST) (STATE_MAIN_R0 <= (ST) && (ST) <= STATE_AGGR_R2)
+#define IS_V1_PHASE15(ST) (STATE_XAUTH_R0 <= (ST) && (ST) <= STATE_XAUTH_I1)
 
-#define IS_PHASE15(ST) (STATE_XAUTH_R0 <= (ST) && (ST) <= STATE_XAUTH_I1)
+#define IS_V1_QUICK(ST) (STATE_QUICK_R0 <= (ST) && (ST) <= STATE_QUICK_R2)
 
-#define IS_QUICK(ST) (STATE_QUICK_R0 <= (ST) && (ST) <= STATE_QUICK_R2)
+#define V1_ISAKMP_ENCRYPTED_STATES  (LRANGE(STATE_MAIN_R2, STATE_MAIN_I4) | \
+				     LRANGE(STATE_AGGR_R1, STATE_AGGR_R2) | \
+				     LRANGE(STATE_QUICK_R0, STATE_QUICK_R2) | \
+				     LELEM(STATE_INFO_PROTECTED) |	\
+				     LRANGE(STATE_XAUTH_R0, STATE_XAUTH_I1))
 
-#define ISAKMP_ENCRYPTED_STATES  (LRANGE(STATE_MAIN_R2, STATE_MAIN_I4) | \
-				  LRANGE(STATE_AGGR_R1, STATE_AGGR_R2) | \
-				  LRANGE(STATE_QUICK_R0, STATE_QUICK_R2) | \
-				  LELEM(STATE_INFO_PROTECTED) | \
-				  LRANGE(STATE_XAUTH_R0, STATE_XAUTH_I1))
-
-#define IS_ISAKMP_ENCRYPTED(ST) ((LELEM(ST) & ISAKMP_ENCRYPTED_STATES) != LEMPTY)
+#define IS_V1_ISAKMP_ENCRYPTED(ST) ((LELEM(ST) & V1_ISAKMP_ENCRYPTED_STATES) != LEMPTY)
 
 /* ??? Is this really authenticate?  Even in xauth case? In STATE_INFO case? */
-#define IS_ISAKMP_AUTHENTICATED(ST) (STATE_MAIN_R3 <= ((ST)->kind) && \
-				     STATE_AGGR_R0 != ((ST)->kind) && \
-				     STATE_AGGR_I1 != ((ST)->kind))
+#define IS_V1_ISAKMP_AUTHENTICATED(ST) (STATE_MAIN_R3 <= ((ST)->kind) && \
+					STATE_AGGR_R0 != ((ST)->kind) && \
+					STATE_AGGR_I1 != ((ST)->kind))
+
+#define V1_ISAKMP_SA_ESTABLISHED_STATES  (LELEM(STATE_MAIN_R3) | \
+					  LELEM(STATE_MAIN_I4) | \
+					  LELEM(STATE_AGGR_I2) | \
+					  LELEM(STATE_AGGR_R2) | \
+					  LELEM(STATE_XAUTH_R0) |	\
+					  LELEM(STATE_XAUTH_R1) |	\
+					  LELEM(STATE_MODE_CFG_R0) |	\
+					  LELEM(STATE_MODE_CFG_R1) |	\
+					  LELEM(STATE_MODE_CFG_R2) |	\
+					  LELEM(STATE_MODE_CFG_I1) |	\
+					  LELEM(STATE_XAUTH_I0) |	\
+					  LELEM(STATE_XAUTH_I1))
+
+#define IS_V1_ISAKMP_SA_ESTABLISHED(ST)					\
+	((LELEM((ST)->st_state->kind) & V1_ISAKMP_SA_ESTABLISHED_STATES) != LEMPTY)
+
+#define IS_V1_ISAKMP_SA(ST) ((ST)->st_ike_version == IKEv1 && (ST)->st_clonedfrom == SOS_NOBODY)
+
+#define IS_V1_MODE_CFG_ESTABLISHED(ST) (((ST)->kind) == STATE_MODE_CFG_R2)
+
+#else /* no IKEV1 */
+/* saves a bunch of ugly ifdefs elsewhere */
+#define IS_V1_ISAKMP_SA_ESTABLISHED(ST) false
 #endif
 
-#define IKEV2_ISAKMP_INITIATOR_STATES (LELEM(STATE_PARENT_I0) |	\
-				       LELEM(STATE_PARENT_I1) |	\
-				       LELEM(STATE_PARENT_I2))
-
-#ifdef USE_IKEv1
-#define ISAKMP_SA_ESTABLISHED_STATES  (LELEM(STATE_MAIN_R3) | \
-				       LELEM(STATE_MAIN_I4) | \
-				       LELEM(STATE_AGGR_I2) | \
-				       LELEM(STATE_AGGR_R2) | \
-				       LELEM(STATE_XAUTH_R0) | \
-				       LELEM(STATE_XAUTH_R1) | \
-				       LELEM(STATE_MODE_CFG_R0) | \
-				       LELEM(STATE_MODE_CFG_R1) | \
-				       LELEM(STATE_MODE_CFG_R2) | \
-				       LELEM(STATE_MODE_CFG_I1) | \
-				       LELEM(STATE_XAUTH_I0) | \
-				       LELEM(STATE_XAUTH_I1) | \
-				       LELEM(STATE_V2_ESTABLISHED_IKE_SA))
-#else
-#define ISAKMP_SA_ESTABLISHED_STATES  (LELEM(STATE_V2_ESTABLISHED_IKE_SA))
-#endif
-
-#define IS_ISAKMP_SA_ESTABLISHED(ST) ((LELEM((ST)->kind) & ISAKMP_SA_ESTABLISHED_STATES) != LEMPTY)
-
-#define IPSECSA_PENDING_STATES (LELEM(STATE_V2_NEW_CHILD_I1) |		\
-				LELEM(STATE_V2_NEW_CHILD_I0) |		\
-				LELEM(STATE_V2_NEW_CHILD_R0) |		\
-				/* due to a quirk in initiator duplication next one is also needed */ \
-				LELEM(STATE_PARENT_I2))
+#define IKEV2_ISAKMP_INITIATOR_STATES (LELEM(STATE_V2_PARENT_I0) |	\
+				       LELEM(STATE_V2_PARENT_I1) |	\
+				       LELEM(STATE_V2_PARENT_I2))
 
 /* IKEv1 or IKEv2 */
 #ifdef USE_IKEv1
@@ -695,37 +701,17 @@ extern struct keywords sa_role_names;
 				     ((ST)->st_state->kind) == STATE_V2_ESTABLISHED_CHILD_SA)
 #endif
 
-#define IS_MODE_CFG_ESTABLISHED(ST) (((ST)->kind) == STATE_MODE_CFG_R2)
-
-/* Only relevant to IKEv2 */
-
-/* adding for just a R2 or I3 check. Will need to be changed when parent/child discerning is fixed */
-
-#define IS_V2_ESTABLISHED(ST) (((ST)->kind) == STATE_V2_ESTABLISHED_IKE_SA || \
-			       ((ST)->kind) == STATE_V2_ESTABLISHED_CHILD_SA)
-
-#ifdef USE_IKEv1
-#define IS_IKE_SA_ESTABLISHED(ST) \
-	( IS_ISAKMP_SA_ESTABLISHED((ST)->st_state) ||	\
-		(IS_PARENT_SA_ESTABLISHED(ST) && \
-		 ((ST)->st_clonedfrom == SOS_NOBODY)))
-#else
-#define IS_IKE_SA_ESTABLISHED(ST) \
-		(IS_PARENT_SA_ESTABLISHED(ST) && \
-		 ((ST)->st_clonedfrom == SOS_NOBODY))
-#endif
-
 /*
  * ??? Issue here is that our child SA appears as a
- * STATE_PARENT_I3/STATE_PARENT_R2 state which it should not.
+ * STATE_V2_PARENT_I3/STATE_PARENT_R2 state which it should not.
  * So we fall back to checking if it is cloned, and therefore really a child.
  */
-#define IS_CHILD_SA_ESTABLISHED(ST)				  \
-	((ST)->st_state->kind == STATE_V2_ESTABLISHED_CHILD_SA && \
-	 IS_CHILD_SA(ST))
 
-#define IS_PARENT_SA_ESTABLISHED(ST) (((ST)->st_state->kind == STATE_V2_ESTABLISHED_IKE_SA) && \
-				      !IS_CHILD_SA(ST))
+#define IS_CHILD_SA_ESTABLISHED(ST)				\
+	((ST)->st_state->kind == STATE_V2_ESTABLISHED_CHILD_SA)
+
+#define IS_IKE_SA_ESTABLISHED(ST)				\
+	((ST)->st_state->kind == STATE_V2_ESTABLISHED_IKE_SA)
 
 #define IS_CHILD_SA(st)  ((st)->st_clonedfrom != SOS_NOBODY)
 #define IS_IKE_SA(st)	 ((st)->st_clonedfrom == SOS_NOBODY)
@@ -784,7 +770,7 @@ enum ikev1_natt_policy {
 enum four_options {
 	fo_never   = 0,         /* do not propose, do not permit */
 	fo_permit  = 1,         /* do not propose, but permit peer to propose */
-	fo_propose = 2,         /* propose, and permit, but do not insist  */
+	fo_propose = 2,         /* propose, and permit, but do not insist */
 	fo_insist  = 3          /* propose, and only accept if peer agrees */
 };
 
@@ -848,6 +834,15 @@ size_t jam_policy(struct jambuf *buf, lset_t policy);
  * Changes to sa_policy_bits must be reflected in #defines below it and
  * in sa_policy_bit_names.
  */
+
+enum shunt_policy {
+	SHUNT_DEFAULT, /* TRAP or NONE */
+	SHUNT_PASS,
+	SHUNT_DROP,
+	SHUNT_REJECT,
+	SHUNT_POLICY_ROOF,
+};
+
 enum sa_policy_bits {
 	/*
 	 * XXX: Do not re-order or re-number the following pair.  Bad
@@ -887,10 +882,10 @@ enum sa_policy_bits {
 #define POLICY_SHUNT_SHIFT	POLICY_SHUNT0_IX
 #define POLICY_SHUNT_MASK	LRANGE(POLICY_SHUNT0_IX, POLICY_SHUNT1_IX)
 
-#define POLICY_SHUNT_TRAP	(0 * LELEM(POLICY_SHUNT0_IX))	/* default: negotiate */
-#define POLICY_SHUNT_PASS	(1 * LELEM(POLICY_SHUNT0_IX))
-#define POLICY_SHUNT_DROP	(2 * LELEM(POLICY_SHUNT0_IX))
-#define POLICY_SHUNT_REJECT	(3 * LELEM(POLICY_SHUNT0_IX))
+#define POLICY_SHUNT_TRAP	(SHUNT_DEFAULT * LELEM(POLICY_SHUNT0_IX))	/* default: negotiate */
+#define POLICY_SHUNT_PASS	(SHUNT_PASS * LELEM(POLICY_SHUNT0_IX))
+#define POLICY_SHUNT_DROP	(SHUNT_DROP * LELEM(POLICY_SHUNT0_IX))
+#define POLICY_SHUNT_REJECT	(SHUNT_REJECT * LELEM(POLICY_SHUNT0_IX))
 
 	/* fail attributes: what to do with failed negotiation (2 bits) */
 	POLICY_FAIL0_IX,
@@ -899,10 +894,10 @@ enum sa_policy_bits {
 #define POLICY_FAIL_SHIFT	POLICY_FAIL0_IX
 #define POLICY_FAIL_MASK	LRANGE(POLICY_FAIL0_IX, POLICY_FAIL1_IX)
 
-#define POLICY_FAIL_NONE	(0 * LELEM(POLICY_FAIL0_IX)) /* default */
-#define POLICY_FAIL_PASS	(1 * LELEM(POLICY_FAIL0_IX))
-#define POLICY_FAIL_DROP	(2 * LELEM(POLICY_FAIL0_IX))
-#define POLICY_FAIL_REJECT	(3 * LELEM(POLICY_FAIL0_IX))
+#define POLICY_FAIL_NONE	(SHUNT_DEFAULT * LELEM(POLICY_FAIL0_IX)) /* default */
+#define POLICY_FAIL_PASS	(SHUNT_PASS * LELEM(POLICY_FAIL0_IX))
+#define POLICY_FAIL_DROP	(SHUNT_DROP * LELEM(POLICY_FAIL0_IX))
+#define POLICY_FAIL_REJECT	(SHUNT_REJECT * LELEM(POLICY_FAIL0_IX))
 
 	/* connection policy
 	 * Other policies could vary per state object.  These live in connection.
@@ -1003,7 +998,7 @@ enum sa_policy_bits {
  */
 
 #define NEGOTIATE_AUTH_HASH_SHA1		LELEM(IKEv2_HASH_ALGORITHM_SHA1)	/* rfc7427 does responder support SHA1? */
-#define NEGOTIATE_AUTH_HASH_SHA2_256		LELEM(IKEv2_HASH_ALGORITHM_SHA2_256)	/* rfc7427 does responder support SHA2-256?  */
+#define NEGOTIATE_AUTH_HASH_SHA2_256		LELEM(IKEv2_HASH_ALGORITHM_SHA2_256)	/* rfc7427 does responder support SHA2-256? */
 #define NEGOTIATE_AUTH_HASH_SHA2_384		LELEM(IKEv2_HASH_ALGORITHM_SHA2_384)	/* rfc7427 does responder support SHA2-384? */
 #define NEGOTIATE_AUTH_HASH_SHA2_512		LELEM(IKEv2_HASH_ALGORITHM_SHA2_512)	/* rfc7427 does responder support SHA2-512? */
 #define NEGOTIATE_AUTH_HASH_IDENTITY		LELEM(IKEv2_HASH_ALGORITHM_IDENTITY)	/* rfc4307-bis does responder support IDENTITY? */

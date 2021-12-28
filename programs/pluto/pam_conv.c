@@ -129,7 +129,8 @@ bool do_pam_authentication(struct pam_thread_arg *arg, struct logger *logger)
 	pam_handle_t *pamh = NULL;
 	const char *what;
 
-	/* This do-while structure is designed to allow a logical cascade
+	/*
+	 * This do-while structure is designed to allow a logical cascade
 	 * without excessive indentation.  No actual looping happens.
 	 * Failure is handled by "break".
 	 */
@@ -170,7 +171,7 @@ bool do_pam_authentication(struct pam_thread_arg *arg, struct logger *logger)
 
 		/* success! */
 		pam_end(pamh, PAM_SUCCESS);
-		return TRUE;
+		return true;
 	} while (FALSE);
 
 	/* common failure code */
@@ -180,5 +181,5 @@ bool do_pam_authentication(struct pam_thread_arg *arg, struct logger *logger)
 		    arg->st_serialno, arg->c_name, arg->c_instance_serial,
 		    arg->name);
 	pam_end(pamh, retval);
-	return FALSE;
+	return false;
 }

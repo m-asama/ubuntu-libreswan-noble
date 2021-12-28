@@ -22,7 +22,7 @@
 
 static struct hash_table state_hash_tables[];
 
-static void jam_state(struct jambuf *buf, const void *data)
+static void jam_state_serialno(struct jambuf *buf, const void *data)
 {
 	if (data == NULL) {
 		jam(buf, "#0");
@@ -64,7 +64,7 @@ static bool state_plausable(struct state *st,
 
 static const struct list_info state_serialno_list_info = {
 	.name = "serialno list",
-	.jam = jam_state,
+	.jam = jam_state_serialno,
 };
 
 struct list_head state_serialno_list_head = INIT_LIST_HEAD(&state_serialno_list_head,
@@ -368,6 +368,76 @@ struct state *state_by_ike_spis(enum ike_version ike_version,
 }
 
 /*
+ * See also {next,prev}_connection()
+ */
+
+static struct list_head *query_head(struct state_query *query)
+{
+	/* select list head */
+	struct list_head *bucket;
+	if (query->ike_spis != NULL) {
+		hash_t hash = ike_spis_hasher(query->ike_spis);
+		bucket = hash_table_bucket(&state_hash_tables[STATE_IKE_SPIS_HASH_TABLE], hash);
+	} else if (query->ike != NULL) {
+		hash_t hash = ike_spis_hasher(&query->ike->sa.st_ike_spis);
+		bucket = hash_table_bucket(&state_hash_tables[STATE_IKE_SPIS_HASH_TABLE], hash);
+	} else {
+		/* else other queries? */
+		dbg("FOR_EACH_STATE_... in "PRI_WHERE, pri_where(query->where));
+		bucket = &state_serialno_list_head;
+	}
+	return bucket;
+}
+
+static bool query_matches(struct state *st, struct state_query *query)
+{
+	if (query->ike_version != 0 &&
+	    st->st_ike_version != query->ike_version) {
+		return false;
+	}
+	if (query->ike_spis != NULL &&
+	    !ike_spis_eq(&st->st_ike_spis, query->ike_spis)) {
+		return false;
+	}
+	if (query->ike != NULL &&
+	    query->ike->sa.st_serialno != st->st_clonedfrom) {
+		return false;
+	}
+	return true;
+}
+
+bool old2new_state(struct state_query *query)
+{
+#define ADV newer /* old-to-new */
+	if (query->internal == NULL) {
+		/*
+		 * Advance to first entry of the circular list (if the
+		 * list is entry it ends up back on HEAD which has no
+		 * data).
+		 */
+		query->internal = query_head(query)->head.ADV;
+	}
+	query->st = NULL;
+	/* Walk list until an entry matches */
+	for (struct list_entry *entry = query->internal;
+	     entry->data != NULL /* head has DATA == NULL */;
+	     entry = entry->ADV) {
+		struct state *st = (struct state *) entry->data;
+		if (query_matches(st, query)) {
+			/* save state; but step off current entry */
+			query->internal = entry->ADV;
+			dbg("found "PRI_SO" for "PRI_WHERE,
+			    pri_so(st->st_serialno), pri_where(query->where));
+			query->st = st;
+			return true;
+		}
+	}
+	dbg("no match for "PRI_WHERE, pri_where(query->where));
+	return false;
+#undef ADV
+}
+
+/*
  * Maintain the contents of the hash tables.
  *
  * Unlike serialno, the IKE SPI[ir] keys can change over time.
@@ -379,7 +449,7 @@ static struct hash_table state_hash_tables[] = {
 	[STATE_SERIALNO_HASH_TABLE] = {
 		.info = {
 			.name = "st_serialno table",
-			.jam = jam_state,
+			.jam = jam_state_serialno,
 		},
 		.hasher = state_serialno_hasher,
 		.entry = state_serialno_entry,
@@ -389,7 +459,7 @@ static struct hash_table state_hash_tables[] = {
 	[STATE_CONNECTION_HASH_TABLE] = {
 		.info = {
 			.name = "st_connection table",
-			.jam = jam_state,
+			.jam = jam_state_serialno,
 		},
 		.hasher = state_connection_hasher,
 		.entry = state_connection_entry,
@@ -399,7 +469,7 @@ static struct hash_table state_hash_tables[] = {
 	[STATE_REQID_HASH_TABLE] = {
 		.info = {
 			.name = "st_reqid table",
-			.jam = jam_state,
+			.jam = jam_state_serialno,
 		},
 		.hasher = state_reqid_hasher,
 		.entry = state_reqid_entry,

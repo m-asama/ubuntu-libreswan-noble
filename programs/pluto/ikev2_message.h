@@ -26,14 +26,16 @@ struct ike_sa;
 struct state;
 struct end;
 
-pb_stream open_v2_message(pb_stream *reply,
+pb_stream open_v2_message(struct pbs_out *reply,
 			  struct ike_sa *ike, struct msg_digest *md,
-			  enum isakmp_xchg_types exchange_type);
+			  enum isakmp_xchg_type exchange_type);
 
-typedef struct {
+struct v2SK_payload {
+	/* public */
 	struct logger *logger;
 	struct ike_sa *ike;
-	pb_stream pbs; /* within SK */
+	struct pbs_out pbs; /* within SK */
+	/* private */
 	/* pointers into SK header+contents */
 	chunk_t payload; /* header+iv+cleartext+padding+integrity */
 	/* chunk_t header; */
@@ -41,17 +43,17 @@ typedef struct {
 	chunk_t cleartext;
 	/* chunk_t padding; */
 	chunk_t integrity;
-} v2SK_payload_t;
+};
 
-v2SK_payload_t open_v2SK_payload(struct logger *logger,
-				 pb_stream *container,
-				 struct ike_sa *st);
-bool close_v2SK_payload(v2SK_payload_t *sk);
+struct v2SK_payload open_v2SK_payload(struct logger *logger,
+				      struct pbs_out *container,
+				      struct ike_sa *st);
+bool close_v2SK_payload(struct v2SK_payload *sk);
 
-stf_status encrypt_v2SK_payload(v2SK_payload_t *sk);
+stf_status encrypt_v2SK_payload(struct v2SK_payload *sk);
 
 stf_status record_v2SK_message(struct pbs_out *msg,
-			       v2SK_payload_t *sk,
+			       struct v2SK_payload *sk,
 			       const char *what,
 			       enum message_role message);
 
@@ -63,5 +65,34 @@ bool ikev2_decrypt_msg(struct ike_sa *ike, struct msg_digest *md);
 
 struct ikev2_id build_v2_id_payload(const struct end *end, shunk_t *body,
 				    const char *what, struct logger *logger);
+
+/*
+ * Make sending small messages easy.
+ */
+
+enum payload_security {
+	ENCRYPTED_PAYLOAD = 1,
+	UNENCRYPTED_PAYLOAD,
+};
+
+struct v2_payload {
+	/* CONTAINS POINTERS to SELF; pass by ref */
+	struct logger *logger;
+	struct pbs_out *pbs; /* where to put message (POINTER!) */
+	enum payload_security security;
+	struct ike_sa *ike;
+	struct pbs_out message;
+	struct pbs_out body;
+	enum message_role role;
+	const char *story;
+	struct v2SK_payload sk; /* optional */
+};
+
+bool open_v2_payload(const char *story,
+		     struct ike_sa *ike, struct logger *logger,
+		     struct msg_digest *request_md, enum isakmp_xchg_type exchange_type,
+		     uint8_t *buffer, size_t sizeof_buffer, struct v2_payload *payload,
+		     enum payload_security security);
+bool close_and_record_v2_payload(struct v2_payload *payload);
 
 #endif

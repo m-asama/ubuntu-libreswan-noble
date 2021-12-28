@@ -15,7 +15,7 @@
     FINALNSSDIR=%{_sysconfdir}/ipsec.d \\\
     INITSYSTEM=systemd \\\
     PREFIX=%{_prefix} \\\
-    PYTHON_BINARY=python2 \\\
+    PYTHON_BINARY=%{__python2} \\\
     SHELL_BINARY=/bin/sh \\\
     USE_DNSSEC=%{USE_DNSSEC} \\\
     USE_FIPSCHECK=true \\\
@@ -35,7 +35,7 @@
 
 Name: libreswan
 Summary: Internet Key Exchange (IKEv1 and IKEv2) implementation for IPsec
-Version: 4.3
+Version: 4.5
 Release: %{?prever:0.}1%{?prever:.%{prever}}%{?dist}
 License: GPLv2
 Url: https://libreswan.org/
@@ -77,16 +77,14 @@ Requires: unbound-libs >= 1.6.0
 %else
 %global USE_DNSSEC false
 %endif
+Requires: coreutils
 Requires: fipscheck%{_isa}
 Requires: iproute
+Requires: logrotate
 Requires: nss >= %{nss_version}
 Requires: nss-softokn
 Requires: nss-tools
-Requires(post): bash
-Requires(post): coreutils
-Requires(post): systemd
-Requires(postun): systemd
-Requires(preun): systemd
+%{?systemd_requires}
 
 Conflicts: openswan < %{version}-%{release}
 Obsoletes: openswan < %{version}-%{release}
@@ -124,7 +122,7 @@ make %{?_smp_mflags} \
 %if 0%{with_efence}
     USE_EFENCE=true \
 %endif
-    WERROR_CFLAGS="-Werror -Wno-missing-field-initializers -Wno-error=address" \
+    WERROR_CFLAGS="-Werror -Wno-error=address -Wno-missing-braces -Wno-missing-field-initializers" \
     USERLINK="%{?__global_ldflags}" \
     %{libreswan_config} \
     programs
@@ -150,9 +148,9 @@ rm -rf %{buildroot}%{_libexecdir}/ipsec/*check
 install -d -m 0755 %{buildroot}%{_rundir}/pluto
 install -d %{buildroot}%{_sbindir}
 
-install -d %{buildroot}%{_sysconfdir}/sysctl.d
+install -d %{buildroot}%{_sysctldir}
 install -m 0644 packaging/rhel/libreswan-sysctl.conf \
-    %{buildroot}%{_sysconfdir}/sysctl.d/50-libreswan.conf
+    %{buildroot}%{_sysctldir}/50-libreswan.conf
 
 mkdir -p %{buildroot}%{_libdir}/fipscheck
 install -d %{buildroot}%{_sysconfdir}/prelink.conf.d/
@@ -200,6 +198,7 @@ certutil -N -d sql:$tmpdir --empty-password
 
 %post
 %systemd_post ipsec.service
+%sysctl_apply 50-libreswan.conf
 prelink -u %{_libexecdir}/ipsec/* 2>/dev/null || :
 
 %preun
@@ -216,7 +215,7 @@ prelink -u %{_libexecdir}/ipsec/* 2>/dev/null || :
 %attr(0700,root,root) %dir %{_sysconfdir}/ipsec.d
 %attr(0700,root,root) %dir %{_sysconfdir}/ipsec.d/policies
 %attr(0644,root,root) %config(noreplace) %{_sysconfdir}/ipsec.d/policies/*
-%attr(0644,root,root) %config(noreplace) %{_sysconfdir}/sysctl.d/50-libreswan.conf
+%attr(0644,root,root) %config(noreplace) %{_sysctldir}/50-libreswan.conf
 %attr(0755,root,root) %dir %{_rundir}/pluto
 %attr(0644,root,root) %{_tmpfilesdir}/libreswan.conf
 %attr(0644,root,root) %{_unitdir}/ipsec.service
@@ -231,5 +230,5 @@ prelink -u %{_libexecdir}/ipsec/* 2>/dev/null || :
 %{_sysconfdir}/prelink.conf.d/libreswan-fips.conf
 
 %changelog
-* Sun Feb 21 2021 Team Libreswan <team@libreswan.org> - 4.3-1
+* Fri Aug 20 2021 Team Libreswan <team@libreswan.org> - 4.5-1
 - Automated build from release tar ball

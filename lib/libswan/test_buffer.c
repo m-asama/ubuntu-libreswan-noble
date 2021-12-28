@@ -85,7 +85,7 @@ bool verify_bytes(const char *desc,
 		uint8_t e = ((const uint8_t*)expected)[i];
 		uint8_t a = ((const uint8_t*)actual)[i];
 		if (e != a) {
-			/* Caller should issue the real log message.  */
+			/* Caller should issue the real log message. */
 			DBGF(DBG_CRYPT, "verify_chunk_data: %s: bytes at %zd differ, expected %02x found %02x",
 			     desc, i, e, a);
 			return false;
@@ -102,7 +102,7 @@ bool verify_symkey(const char *desc, chunk_t expected, PK11SymKey *actual,
 	if (expected.len != sizeof_symkey(actual)) {
 		DBGF(DBG_CRYPT, "%s: expected length %zd but got %zd",
 		     desc, expected.len, sizeof_symkey(actual));
-		return FALSE;
+		return false;
 	}
 	chunk_t chunk = chunk_from_symkey(desc, actual, logger);
 	bool ok = verify_hunk(desc, expected, chunk);

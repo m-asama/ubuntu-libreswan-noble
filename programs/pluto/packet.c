@@ -22,6 +22,7 @@
 #include <stddef.h>
 #include <netinet/in.h>
 #include <string.h>
+#include <sys/socket.h>		/* for AF_INET/AF_INET6 */
 
 #include "constants.h"
 #include "lswalloc.h"
@@ -80,7 +81,7 @@ static field_desc isa_fields[] = {
 	{ ft_raw, IKE_SA_SPI_SIZE, "responder SPI", NULL },
 	{ ft_mnpc, 8 / BITS_PER_BYTE, "next payload type", &payload_names_ikev1orv2 },
 	{ ft_loose_enum, 8 / BITS_PER_BYTE, "ISAKMP version", &version_names },
-	{ ft_enum, 8 / BITS_PER_BYTE, "exchange type", &exchange_names_ikev1orv2 },
+	{ ft_enum, 8 / BITS_PER_BYTE, "exchange type", &isakmp_xchg_type_names },
 	{ ft_lset, 8 / BITS_PER_BYTE, "flags", &isakmp_flag_names },
 	{ ft_nat, 32 / BITS_PER_BYTE, "Message ID", NULL },
 	{ ft_len, 32 / BITS_PER_BYTE, "length", NULL },
@@ -366,7 +367,7 @@ static field_desc isat_fields_ipcomp[] = {
 	{ ft_zig, 8 / BITS_PER_BYTE, "reserved", NULL },
 	{ ft_len, 16 / BITS_PER_BYTE, "length", NULL },
 	{ ft_nat, 8 / BITS_PER_BYTE, "IPCOMP transform number", NULL },
-	{ ft_enum, 8 / BITS_PER_BYTE, "IPCOMP transform ID", &ipcomp_transformid_names },
+	{ ft_enum, 8 / BITS_PER_BYTE, "IPCOMP transform ID", &ipsec_ipcomp_algo_names },
 	{ ft_zig, 16 / BITS_PER_BYTE, "reserved", NULL },
 	{ ft_end, 0, NULL, NULL }
 };
@@ -419,7 +420,7 @@ static field_desc isaid_fields[] = {
 	{ ft_pnpc, 8 / BITS_PER_BYTE, "next payload type", &payload_names_ikev1orv2 },
 	{ ft_zig, 8 / BITS_PER_BYTE, "reserved", NULL },
 	{ ft_len, 16 / BITS_PER_BYTE, "length", NULL },
-	{ ft_enum, 8 / BITS_PER_BYTE, "ID type", &ike_idtype_names }, /* ??? depends on DOI? */
+	{ ft_enum, 8 / BITS_PER_BYTE, "ID type", &ikev1_ike_id_type_names }, /* ??? depends on DOI? */
 	{ ft_nat, 8 / BITS_PER_BYTE, "DOI specific A", NULL },          /* ??? depends on DOI? */
 	{ ft_nat, 16 / BITS_PER_BYTE, "DOI specific B", NULL },         /* ??? depends on DOI? */
 	{ ft_end, 0, NULL, NULL }
@@ -451,7 +452,7 @@ static field_desc isaiid_fields[] = {
 	{ ft_pnpc, 8 / BITS_PER_BYTE, "next payload type", &payload_names_ikev1orv2 },
 	{ ft_zig, 8 / BITS_PER_BYTE, "reserved", NULL },
 	{ ft_len, 16 / BITS_PER_BYTE, "length", NULL },
-	{ ft_enum, 8 / BITS_PER_BYTE, "ID type", &ike_idtype_names },
+	{ ft_enum, 8 / BITS_PER_BYTE, "ID type", &ikev1_ike_id_type_names },
 	{ ft_loose_enum, 8 / BITS_PER_BYTE, "Protocol ID", &ip_protocol_id_names, },
 	{ ft_nat, 16 / BITS_PER_BYTE, "port", NULL },
 	{ ft_end, 0, NULL, NULL }
@@ -784,7 +785,7 @@ static field_desc isanat_oa_fields[] = {
 	{ ft_pnpc, 8 / BITS_PER_BYTE, "next payload type", &ikev1_payload_names },
 	{ ft_zig, 8 / BITS_PER_BYTE, "reserved", NULL },
 	{ ft_len, 16 / BITS_PER_BYTE, "length", NULL },
-	{ ft_enum, 8 / BITS_PER_BYTE, "ID type", &ike_idtype_names },
+	{ ft_enum, 8 / BITS_PER_BYTE, "ID type", &ikev1_ike_id_type_names },
 	{ ft_zig, 24 / BITS_PER_BYTE, "reserved", NULL },
 	{ ft_end, 0, NULL, NULL }
 };
@@ -1068,7 +1069,7 @@ static field_desc ikev2id_fields[] = {
 	{ ft_pnpc, 8 / BITS_PER_BYTE, "next payload type", &ikev2_payload_names },
 	{ ft_lset, 8 / BITS_PER_BYTE, "flags", &payload_flag_names },
 	{ ft_len, 16 / BITS_PER_BYTE, "length", NULL },
-	{ ft_enum, 8 / BITS_PER_BYTE, "ID type", &ikev2_idtype_names },
+	{ ft_enum, 8 / BITS_PER_BYTE, "ID type", &ikev2_ike_id_type_names },
 	{ ft_raw, 24 / BITS_PER_BYTE, "reserved", NULL },
 	{ ft_end,  0, NULL, NULL },
 };
@@ -1614,7 +1615,7 @@ struct_desc suggested_group_desc = {
  */
 static field_desc ikev2notify_ipcomp_fields[] = {
 	{ ft_nat, 16 / BITS_PER_BYTE, "IPcomp SPI (CPI)", NULL },
-	{ ft_enum, 8 / BITS_PER_BYTE, "IKEv2 Notification IPCOMP Transform IDs", &ipcomp_transformid_names },
+	{ ft_enum, 8 / BITS_PER_BYTE, "IKEv2 Notification IPCOMP Transform IDs", &ipsec_ipcomp_algo_names },
 	{ ft_end,  0, NULL, NULL }
 };
 
@@ -1630,7 +1631,7 @@ struct_desc ikev2notify_ipcomp_data_desc = {
  *
  * See struct sec_ctx in state.h
  */
-#include "labeled_ipsec.h"	/* for struct sec_ctx */
+#include "ikev1_labeled_ipsec.h"	/* for struct sec_ctx */
 
 static field_desc sec_ctx_fields[] = {
 	{ ft_nat,  8 / BITS_PER_BYTE, "DOI", NULL },
@@ -1671,7 +1672,7 @@ struct_desc *v1_payload_desc(unsigned p)
 		&isakmp_notification_desc,      /* 11 ISAKMP_NEXT_N (Notification) */
 		&isakmp_delete_desc,            /* 12 ISAKMP_NEXT_D (Delete) */
 		&isakmp_vendor_id_desc,         /* 13 ISAKMP_NEXT_VID (Vendor ID) */
-		&isakmp_attr_desc,              /* 14 ISAKMP_NEXT_MCFG_ATTR (ModeCfg)  */
+		&isakmp_attr_desc,              /* 14 ISAKMP_NEXT_MCFG_ATTR (ModeCfg) */
 		NULL,                           /* 15 */
 		NULL,                           /* 16 */
 		NULL,                           /* 17 */
@@ -1746,30 +1747,31 @@ struct pbs_out open_pbs_out(const char *name, uint8_t *buffer, size_t sizeof_buf
 	return outs;
 }
 
-pb_stream same_chunk_as_in_pbs(chunk_t chunk, const char *name)
+pb_stream same_chunk_as_pbs_in(chunk_t chunk, const char *name)
 {
 	pb_stream pbs;
 	init_pbs(&pbs, chunk.ptr, chunk.len, name);
 	return pbs;
 }
 
-chunk_t same_out_pbs_as_chunk(pb_stream *pbs)
+shunk_t same_pbs_out_as_shunk(pb_stream *pbs)
 {
-	chunk_t chunk = {
-		.ptr = pbs->start,
-		.len = pbs_offset(pbs),
-	};
-	return chunk;
+	return shunk2(pbs->start, pbs_offset(pbs));
 }
 
-chunk_t clone_out_pbs_as_chunk(pb_stream *pbs, const char *name)
+chunk_t clone_pbs_out_as_chunk(pb_stream *pbs, const char *name)
 {
-	return clone_hunk(same_out_pbs_as_chunk(pbs), name);
+	return clone_hunk(same_pbs_out_as_shunk(pbs), name);
 }
 
-shunk_t pbs_in_as_shunk(const struct pbs_in *pbs)
+shunk_t same_pbs_in_as_shunk(const struct pbs_in *pbs)
 {
 	return shunk2(pbs->start, pbs_room(pbs));
+}
+
+chunk_t clone_pbs_in_as_chunk(const struct pbs_in *pbs, const char *name)
+{
+	return clone_hunk(shunk2(pbs->start, pbs_room(pbs)), name);
 }
 
 shunk_t pbs_in_left_as_shunk(const pb_stream *pbs)
@@ -1821,7 +1823,7 @@ static void DBG_print_nat(const field_desc *fp, uintmax_t nat)
 static void DBG_print_struct(const char *label, const void *struct_ptr,
 		      struct_desc *sd, bool len_meaningful)
 {
-	bool immediate = FALSE;
+	bool immediate = false;
 	const uint8_t *inp = struct_ptr;
 	field_desc *fp;
 	uintmax_t last_enum = 0;
@@ -1884,10 +1886,13 @@ static void DBG_print_struct(const char *label, const void *struct_ptr,
 				 * try to deal with fp->desc
 				 * containing a selection of
 				 * AF+<value> and <value> entries.
+				 *
+				 * NB and NAME must have same scope.
 				 */
+				esb_buf nb;
 				const char *name = enum_name(fp->desc, last_enum);
 				if (name == NULL) {
-					name = enum_show(fp->desc, n);
+					name = enum_show(fp->desc, n, &nb);
 				}
 				DBG_log("   %s: %s%s (0x%jx)",
 					fp->name,
@@ -1901,19 +1906,20 @@ static void DBG_print_struct(const char *label, const void *struct_ptr,
 			case ft_mnpc:
 			case ft_pnpc:
 			case ft_lss:
+			{
 				last_enum = n;
+				esb_buf nb;
 				DBG_log("   %s: %s (0x%jx)",
 					fp->name,
-					enum_show(fp->desc, n),
+					enum_show(fp->desc, n, &nb),
 					n);
 				break;
+			}
 
 			case ft_loose_enum_enum:
 			{
-				struct esb_buf buf;
-				const char *name = enum_enum_showb(fp->desc,
-								   last_enum,
-								   n, &buf);
+				esb_buf buf;
+				const char *name = enum_enum_show(fp->desc, last_enum, n, &buf);
 				DBG_log("   %s: %s (0x%jx)",
 					fp->name, name, n);
 				break;
@@ -2005,6 +2011,7 @@ diag_t pbs_in_struct(struct pbs_in *ins, struct_desc *sd,
 
 	passert(dest_size >= sd->size);
 	uint8_t *roof = cur + sd->size; /* may be changed by a length field */
+	bool length_field_found = false;
 	uint8_t *dest = dest_start;
 	uint8_t *dest_end = dest + dest_size;
 	bool immediate = false;
@@ -2072,6 +2079,8 @@ diag_t pbs_in_struct(struct pbs_in *ins, struct_desc *sd,
 			case ft_len:    /* length of this struct and any following crud */
 			case ft_lv:     /* length/value field of attribute */
 			{
+				passert(!length_field_found && obj_pbs != NULL);
+				length_field_found = true;
 				size_t len = fp->field_type ==
 					ft_len ? n :
 					immediate ? sd->size :
@@ -2174,6 +2183,7 @@ diag_t pbs_in_struct(struct pbs_in *ins, struct_desc *sd,
 
 	passert(cur == ins->cur + sd->size);
 	if (obj_pbs != NULL) {
+		passert(length_field_found);
 		init_pbs(obj_pbs, ins->cur,
 			 roof - ins->cur, sd->name);
 		obj_pbs->container = ins;
@@ -2242,20 +2252,20 @@ static void update_last_substructure(pb_stream *outs,
 	 * last.  Check/set its last substructure field to its type.
 	 */
 	if (outs->last_substructure.loc != NULL) {
-		struct esb_buf locb;
-		struct esb_buf nsstb;
+		esb_buf locb;
+		esb_buf nsstb;
 		dbg("last substructure: checking '%s'.'%s'.'%s' containing %s (0x%x) is %s (0x%x)",
 		    /* '%s'.'%s'.'%s' */
 		    outs->desc->name,
 		    outs->last_substructure.sd->name,
 		    outs->last_substructure.fp->name,
 		    /* containing ... */
-		    enum_showb(outs->last_substructure.fp->desc,
-			       outs->last_substructure.loc[0], &locb),
+		    enum_show(outs->last_substructure.fp->desc,
+			      outs->last_substructure.loc[0], &locb),
 		    outs->last_substructure.loc[0],
 		    /* is ... */
-		    enum_showb(outs->last_substructure.fp->desc,
-			       outs->desc->nsst, &nsstb),
+		    enum_show(outs->last_substructure.fp->desc,
+			      outs->desc->nsst, &nsstb),
 		    outs->desc->nsst);
 		pexpect(outs->last_substructure.loc[0] == outs->desc->nsst);
 	}
@@ -2302,11 +2312,11 @@ static void start_next_payload_chain(struct pbs_out *outs,
 	outs->next_payload_chain.fp = fp;
 	uint8_t n = *inp;
 	if (n != ISAKMP_NEXT_NONE) {
-		struct esb_buf npb;
+		esb_buf npb;
 		pexpect_fail(outs->outs_logger, HERE,
 			     "next payload chain: ignoring supplied '%s'.'%s' value %d:%s",
 			     sd->name, fp->name, n,
-			     enum_showb(fp->desc, n, &npb));
+			     enum_show(fp->desc, n, &npb));
 		n = ISAKMP_NEXT_NONE;
 	}
 	*cur = n;
@@ -2325,9 +2335,9 @@ static void update_next_payload_chain(pb_stream *outs,
 	 * just the "Identification Payload".
 	 */
 	if (outs->container == NULL) {
-		struct esb_buf npb;
+		esb_buf npb;
 		dbg("next payload chain: no previous for current %s (%d:%s); assumed to be fake",
-		    sd->name, sd->pt, enum_showb(fp->desc, sd->pt, &npb));
+		    sd->name, sd->pt, enum_show(fp->desc, sd->pt, &npb));
 		return;
 	}
 
@@ -2366,26 +2376,26 @@ static void update_next_payload_chain(pb_stream *outs,
 		 * This works because v2SKF messages never have more
 		 * than one payload.
 		 */
-		struct esb_buf npb;
+		esb_buf npb;
 		dbg("next payload chain: using supplied v2SKF '%s'.'%s' value %d:%s",
 		     sd->name, fp->name, n,
-		     enum_showb(fp->desc, n, &npb));
+		     enum_show(fp->desc, n, &npb));
 	} else if (n != ISAKMP_NEXT_NONE) {
-		struct esb_buf npb;
+		esb_buf npb;
 		pexpect_fail(outs->outs_logger, HERE,
 			     "next payload chain: ignoring supplied '%s'.'%s' value %d:%s",
 			     sd->name, fp->name, n,
-			     enum_showb(fp->desc, n, &npb));
+			     enum_show(fp->desc, n, &npb));
 		n = ISAKMP_NEXT_NONE;
 	}
 	*cur = n;
 
 	/* update previous struct's next payload type field */
-	struct esb_buf npb;
+	esb_buf npb;
 	dbg("next payload chain: setting previous '%s'.'%s' to current %s (%d:%s)",
 	     message->next_payload_chain.sd->name,
 	     message->next_payload_chain.fp->name,
-	     sd->name, sd->pt, enum_showb(fp->desc, sd->pt, &npb));
+	     sd->name, sd->pt, enum_show(fp->desc, sd->pt, &npb));
 	*message->next_payload_chain.loc = sd->pt;
 
 	/* save new */
@@ -2432,7 +2442,7 @@ diag_t pbs_out_struct(struct pbs_out *outs, struct_desc *sd,
 	}
 
 
-	bool immediate = FALSE;
+	bool immediate = false;
 
 	/* new child stream for portion of payload after this struct */
 	struct pbs_out obj = {
@@ -2644,7 +2654,7 @@ bool out_struct(const void *struct_ptr, struct_desc *sd,
 {
 	diag_t d = pbs_out_struct(outs, sd, struct_ptr, 0, obj_pbs);
 	if (d != NULL) {
-		log_diag(RC_LOG_SERIOUS, outs->outs_logger, &d, "%s", "");
+		llog_diag(RC_LOG_SERIOUS, outs->outs_logger, &d, "%s", "");
 		return false;
 	}
 
@@ -2673,17 +2683,30 @@ bool ikev1_out_generic_raw(struct_desc *sd,
 	}
 	diag_t d = pbs_out_raw(&pbs, bytes, len, name);
 	if (d != NULL) {
-		log_diag(RC_LOG_SERIOUS, outs->outs_logger, &d, "%s", "");
+		llog_diag(RC_LOG_SERIOUS, outs->outs_logger, &d, "%s", "");
 		return false;
 	}
 
 	close_output_pbs(&pbs);
-	return TRUE;
+	return true;
 }
 
 static diag_t space_for(size_t len, pb_stream *outs, const char *fmt, ...) PRINTF_LIKE(3) MUST_USE_RESULT;
 static diag_t space_for(size_t len, pb_stream *outs, const char *fmt, ...)
 {
+	/* nothing to do, or at least one byte spare */
+	if (len == 0 || pbs_left(outs) > len) {
+		LSWDBGP(DBG_BASE, buf) {
+			jam_string(buf, "emitting ");
+			va_list ap;
+			va_start(ap, fmt);
+			jam_va_list(buf, fmt, ap);
+			va_end(ap);
+			jam(buf, " into %s", outs->name);
+		}
+		return NULL;
+	}
+
 	if (pbs_left(outs) == 0) {
 		/* should this be a DBGLOG? */
 		diag_t d;
@@ -2696,31 +2719,22 @@ static diag_t space_for(size_t len, pb_stream *outs, const char *fmt, ...)
 			d = diag(PRI_SHUNK, pri_shunk(jambuf_as_shunk(buf)));
 		}
 		return d;
-	} else if (pbs_left(outs) <= len) {
-		/* overflow at at left==1; left==0 for already overflowed */
-		diag_t d;
-		JAMBUF(buf) {
-			jam(buf, "%s is full; unable to emit ", outs->name);
-			va_list ap;
-			va_start(ap, fmt);
-			jam_va_list(buf, fmt, ap);
-			va_end(ap);
-			d = diag(PRI_SHUNK, pri_shunk(jambuf_as_shunk(buf)));
-		}
-		/* overflow the buffer */
-		outs->cur += pbs_left(outs);
-		return d;
-	} else {
-		LSWDBGP(DBG_BASE, buf) {
-			jam_string(buf, "emitting ");
-			va_list ap;
-			va_start(ap, fmt);
-			jam_va_list(buf, fmt, ap);
-			va_end(ap);
-			jam(buf, " into %s", outs->name);
-		}
-		return NULL;
 	}
+
+	/* never exactly fill - reserve space for a trailing byte */
+	pexpect(pbs_left(outs) <= len);
+	diag_t d;
+	JAMBUF(buf) {
+		jam(buf, "%s is full; unable to emit ", outs->name);
+		va_list ap;
+		va_start(ap, fmt);
+		jam_va_list(buf, fmt, ap);
+		va_end(ap);
+			d = diag(PRI_SHUNK, pri_shunk(jambuf_as_shunk(buf)));
+	}
+	/* overflow the buffer */
+	outs->cur += pbs_left(outs);
+	return d;
 }
 
 diag_t pbs_out_raw(struct pbs_out *outs, const void *bytes, size_t len, const char *name)
@@ -2864,8 +2878,8 @@ diag_t pbs_in_address(struct pbs_in *input_pbs,
 	}
 }
 
-diag_t pbs_out_address(struct pbs_out *out_pbs, const ip_address *address, const char *what)
+diag_t pbs_out_address(struct pbs_out *out_pbs, const ip_address address, const char *what)
 {
-	shunk_t as = address_as_shunk(address);
-	return pbs_out_raw(out_pbs, as.ptr, as.len, what);
+	shunk_t as = address_as_shunk(&address);
+	return pbs_out_hunk(out_pbs, as, what);
 }

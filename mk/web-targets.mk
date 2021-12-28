@@ -55,18 +55,27 @@ endif
 #
 # Force the creation and/or update of the web pages
 #
-# Since $(WEB_SUMMARYDIR) (aka $(LSW_WEBDIR)) is created (via a
-# dependency) before invoking the sub-$(MAKE), the sub-$(MAKE) will
-# always see a configuration where web pages are enabled.
-#
-# Order matters: the results directory is created first so that so
-# that the web-summarydir will pick up its contents.
 
-web web-page: | $(WEB_SUMMARYDIR)
-	$(MAKE) web-resultsdir web-summarydir
+.PHONY: web web-page
+web web-page:
+	$(MAKE) WEB_ENABLED=true web-summarydir web-resultsdir web-publish
 
-$(WEB_SUMMARYDIR):
-	mkdir $(WEB_SUMMARYDIR)
+ifdef WEB_ENABLED
+
+.PHONY: web-publish
+web-publish: | $(WEB_RESULTSDIR)
+	$(WEB_UTILSDIR)/kvmresults.py \
+		--exit-ok \
+		--quick \
+		--test-kind '' \
+		--test-status '' \
+		--publish-summary $(WEB_RESULTSDIR)/summary.json \
+		--publish-status $(WEB_SUMMARYDIR)/status.json \
+		--publish-results $(WEB_RESULTSDIR) \
+		--publish-hash $(WEB_HASH) \
+		testing/pluto
+
+endif
 
 #
 # Build or update the web pages ready for a new test run
@@ -76,11 +85,11 @@ $(WEB_SUMMARYDIR):
 # directory, do a full update so that all the previous runs are
 # included.
 
-.PHONY: web-test-prep web-test-post web-page web
+.PHONY: web-test-prep web-test-post
 web-test-prep:
 web-test-post:
 ifdef WEB_ENABLED
-web-test-prep: web-results-html web-summarydir web-testsdir
+web-test-prep: web-resultsdir web-summarydir web-testsdir
 web-test-post: web-tests-json
 endif
 
@@ -104,12 +113,56 @@ web-site:
 .PHONY: web-summarydir
 web-summarydir:
 
+ifdef WEB_ENABLED
+
+web-summarydir: $(WEB_SUMMARYDIR)/commits.json
+web-summarydir: $(WEB_SUMMARYDIR)/index.html
+web-summarydir: $(WEB_SUMMARYDIR)/lsw-summary-graph.css
+web-summarydir: $(WEB_SUMMARYDIR)/lsw-table.css
+web-summarydir: $(WEB_SUMMARYDIR)/summaries.json
+web-summarydir: $(WEB_SUMMARYDIR)/summary.css
+web-summarydir: $(WEB_SUMMARYDIR)/tsconfig.json
+web-summarydir: | $(WEB_SUMMARYDIR)/status.json
+
+$(WEB_SUMMARYDIR)/index.html: $(WEB_SOURCEDIR)/summary.html | $(WEB_SUMMARYDIR)
+	cp $(WEB_SOURCEDIR)/summary.html $(WEB_SUMMARYDIR)/index.html
+
+$(WEB_SUMMARYDIR)/%.css: $(WEB_SOURCEDIR)/%.css
+	cp $< $@
+
+$(WEB_SUMMARYDIR):
+	mkdir $(WEB_SUMMARYDIR)
+
+endif
+
 #
 # Create or update a test run's results page.
 #
 
 .PHONY: web-resultsdir
 web-resultsdir:
+
+ifdef WEB_ENABLED
+
+web-resultsdir: $(WEB_RESULTSDIR)/index.html
+web-resultsdir: $(WEB_RESULTSDIR)/lsw-summary-graph.css
+web-resultsdir: $(WEB_RESULTSDIR)/lsw-table.css
+web-resultsdir: $(WEB_RESULTSDIR)/results.css
+web-resultsdir: $(WEB_RESULTSDIR)/tsconfig.json
+
+web-results-json: $(WEB_RESULTSDIR)/results.json
+web-results-json: $(WEB_RESULTSDIR)/summary.json
+
+$(WEB_RESULTSDIR)/index.html: $(WEB_SOURCEDIR)/results.html | $(WEB_RESULTSDIR)
+	cp $(WEB_SOURCEDIR)/results.html $(WEB_RESULTSDIR)/index.html
+
+$(WEB_RESULTSDIR)/%.css: $(WEB_SOURCEDIR)/%.css
+	cp $< $@
+
+$(WEB_RESULTSDIR): | $(WEB_SUMMARYDIR)
+	mkdir $(WEB_RESULTSDIR)
+
+endif
 
 #
 # Create the tests directory
@@ -128,25 +181,6 @@ web-tests-json:
 endif
 
 #
-# Create or update just the summary web page.
-#
-# This is a cheap short-cut that, unlike "web", doesn't update the
-# sub-directory's html.
-#
-
-ifdef WEB_ENABLED
-
-.PHONY: web-summary-html
-web-site web-summarydir: web-summary-html
-web-summary-html: $(WEB_SUMMARYDIR)/index.html
-$(WEB_SUMMARYDIR)/index.html: $(WEB_SOURCES) $(WEB_SUMMARYDIR)/tsconfig.json | $(WEB_SUMMARYDIR)
-	tsc --project $(WEB_SUMMARYDIR)/tsconfig.json
-	cp $(filter-out %.js, $(WEB_SOURCES)) $(WEB_SUMMARYDIR)
-	cp $(WEB_SOURCEDIR)/summary.html $(WEB_SUMMARYDIR)/index.html
-
-endif
-
-#
 # Update the pooled summary (summaries.json) of all the test runs
 #
 # Note that $(WEB_SUMMARYDIR) may be a soft-link.
@@ -156,8 +190,6 @@ endif
 
 ifdef WEB_ENABLED
 
-.PHONY: web-summaries-json
-web-site web-summarydir web-summaries-json: $(WEB_SUMMARYDIR)/summaries.json
 $(WEB_SUMMARYDIR)/summaries.json: $(wildcard $(WEB_SUMMARYDIR)/*/summary.json) $(WEB_SOURCEDIR)/json-summaries.sh
 	: -H - follow any $(WEB_SUMMARYDIR) link
 	: -maxdepth 2 - stop before $(WEB_SUMMARYDIR)/*/*/
@@ -176,8 +208,6 @@ endif
 
 ifdef WEB_ENABLED
 
-.PHONY: web-status-json
-web-site web-summarydir web-status-json: $(WEB_SUMMARYDIR)/status.json
 $(WEB_SUMMARYDIR)/status.json:
 	$(WEB_SOURCEDIR)/json-status.sh "initialized" > $@.tmp
 	mv $@.tmp $@
@@ -185,53 +215,45 @@ $(WEB_SUMMARYDIR)/status.json:
 endif
 
 #
-# Update the commits.json database
+# Update $(WEB_SUMMARYDIR)/commits.json database
 #
-# Since identifying all commits.json's dependencies is expensive - it
-# depends on parsing WEB_SUMMARYDIR and WEB_REPODIR - it is
-# implemented as a recursive make target - that way the computation is
-# only done when needed.
-#
-# Should the generation script be modified then this will trigger a
-# rebuild of all relevant commits.
-#
-# In theory, all the .json files needing an update can be processed
-# using a single make invocation.  Unfortunately the list can get so
-# long that it exceeds command line length limits, so a slow pipe is
-# used instead.
-
-ifdef WEB_ENABLED
+# Use the generated $(WEB_HASH).json containing the details of the
+# most recent commit as the target.  That way, any new commits trigger
+# an update.
 
 WEB_COMMITSDIR = $(WEB_SUMMARYDIR)/commits
-FIRST_COMMIT = $(shell $(WEB_SOURCEDIR)/earliest-commit.sh $(WEB_SUMMARYDIR) $(WEB_REPODIR))
 
-.PHONY: web-commits-json $(WEB_SUMMARYDIR)/commits.json
-web-site web-summarydir web-commits-json: $(WEB_SUMMARYDIR)/commits.json
-$(WEB_SUMMARYDIR)/commits.json: web-commitsdir
+.PHONY: web-commitsdir
+web-commitsdir:
+	rm -rf $(WEB_COMMITSDIR)
+	$(MAKE) WEB_ENABLED=true $(WEB_SUMMARYDIR)/commits.json
+
+$(WEB_SUMMARYDIR)/commits.json: $(WEB_COMMITSDIR)/$(WEB_HASH).json $(wildcard $(WEB_COMMITSDIR)/*.json)
 	: pick up all commits unconditionally and unsorted.
 	find $(WEB_COMMITSDIR) -name '*.json' \
 		| xargs --no-run-if-empty cat \
 		| jq -s 'unique_by(.hash)' > $@.tmp
 	mv $@.tmp $@
 
-.PHONY: web-commitsdir
-web-commitsdir: | $(WEB_COMMITSDIR)
-	: -s suppresses the sub-make message ... is up to date
-	: watch out for the sub-make re-valuating make variables
-	( cd $(WEB_REPODIR) && git rev-list $(FIRST_COMMIT)^.. ) \
-	| awk '{print "$(WEB_COMMITSDIR)/" $$1 ".json"}' \
-	| xargs --no-run-if-empty \
-		$(MAKE) --no-print-directory -s
+FIRST_COMMIT = $(shell set -x ; $(WEB_SOURCEDIR)/earliest-commit.sh $(WEB_SUMMARYDIR) $(WEB_REPODIR))
+$(WEB_COMMITSDIR)/$(WEB_HASH).json: | $(WEB_COMMITSDIR)
+	: order hashes so HEAD is last
+	( cd $(WEB_REPODIR) && git rev-list --reverse $(FIRST_COMMIT)^..$(WEB_HASH) ) \
+	| while read hash ; do \
+		json=$(WEB_COMMITSDIR)/$${hash}.json ; \
+		if test -r $${json} ; then \
+			echo $${hash} ; \
+		else \
+			echo generating $${json} ; \
+			$(WEB_SOURCEDIR)/json-commit.sh \
+				$(WEB_REPODIR) $${hash} \
+				> $${json}.tmp ; \
+			mv $${json}.tmp $${json} ; \
+		fi ; \
+	done
 
-$(WEB_COMMITSDIR)/%.json: $(WEB_SOURCEDIR)/json-commit.sh | $(WEB_COMMITSDIR)
-	echo $@
-	$(WEB_SOURCEDIR)/json-commit.sh $* $(WEB_REPODIR) > $@.tmp
-	mv $@.tmp $@
-
-$(WEB_COMMITSDIR):
+$(WEB_COMMITSDIR): | $(WEB_SUMMARYDIR)
 	mkdir $(WEB_COMMITSDIR)
-
-endif
 
 #
 # Update the html in all the result directories
@@ -256,16 +278,6 @@ endif
 
 ifdef WEB_ENABLED
 
-.PHONY: web-resultsdir web-results-html web-results-json
-web-resultsdir: web-results-html web-results-json
-web-results-html: $(WEB_RESULTSDIR)/index.html
-web-results-json: $(WEB_RESULTSDIR)/summary.json
-
-$(WEB_RESULTSDIR)/index.html: $(WEB_SOURCES) $(WEB_RESULTSDIR)/tsconfig.json | $(WEB_RESULTSDIR)
-	tsc --project $(WEB_RESULTSDIR)/tsconfig.json
-	cp $(filter-out %.js, $(WEB_SOURCES)) $(WEB_RESULTSDIR)
-	cp $(WEB_SOURCEDIR)/results.html $(WEB_RESULTSDIR)/index.html
-
 $(WEB_RESULTSDIR)/summary.json: | $(WEB_RESULTSDIR)
 	$(WEB_UTILSDIR)/kvmresults.py \
 		--exit-ok \
@@ -279,17 +291,19 @@ $(WEB_RESULTSDIR)/summary.json: | $(WEB_RESULTSDIR)
 		testing/pluto
 	mv $@.tmp $@
 
-%/tsconfig.json: $(WEB_SOURCEDIR)/tsconfig.json.in mk/web-targets.mk | %
-	sed -e 's;@@DEST_DIR@@;$(realpath $(dir $@));' \
-	    -e 's;@@SOURCE_DIR@@;$(realpath $(WEB_SOURCEDIR));' \
-	    $(WEB_SOURCEDIR)/tsconfig.json.in \
-	    > $@.tmp
-	mv $@.tmp $@
-
-$(WEB_RESULTSDIR): | $(WEB_SUMMARYDIR)
-	mkdir $(WEB_RESULTSDIR)
-
 endif
+
+#
+# hack to compile json code
+#
+
+%/tsconfig.json: $(WEB_SOURCEDIR)/tsconfig.json.in $(wildcard $(WEB_SOURCEDIR)/*.js $(WEB_SOURCEDIR)/*.tc) | %
+	sed -e 's;@@DEST_DIR@@;$(realpath $(dir $@));' \
+		-e 's;@@SOURCE_DIR@@;$(realpath $(WEB_SOURCEDIR));' \
+		$(WEB_SOURCEDIR)/tsconfig.json.in \
+		> $@.tmp
+	tsc --project $@.tmp
+	mv $@.tmp $@
 
 #
 # update the json in all the results directories; very slow so only
@@ -355,15 +369,6 @@ Internal targets:
 
         update the web site
 
-    web-results-html:
-
-        update the HTML files in all the test run sub-directories
-	under $$(WEB_SUMMARYDIR)
-
-    web-commits-json:
-
-        update the commits.json file in $$(WEB_SUMMARYDIR)
-
     web-results-json:
 
         update the results.json in all the test run sub-directories
@@ -385,6 +390,11 @@ Web targets:
     web-resultsdir:
 
         build or update $$(WEB_RESULTSDIR)
+
+    web-commitsdir:
+
+        build or update both $$(WEB_COMMITSDIR) and
+	$$(WEB_SUMMARYDIR)/commits.json
 
     web-page:
 

@@ -24,7 +24,7 @@
 struct state;
 struct ike_sa;
 struct msg_digest;
-struct state_v2_microcode;
+struct v2_state_transition;
 enum message_role;
 
 /*
@@ -41,10 +41,6 @@ enum message_role;
  * that struct contains everything.
  */
 
-typedef stf_status v2_msgid_pending_cb(struct ike_sa *ike,
-				       struct state *st,
-				       struct msg_digest *md);
-
 struct v2_msgid_window {
 	monotime_t last_contact;  /* received a message */
 	intmax_t sent;
@@ -59,7 +55,7 @@ struct v2_msgid_windows {
 
 /*
  * The Message ID for the state's in-progress exchanges.  If no
- * exchange is in progress then it's value is -1.
+ * exchange is in progress then its value is -1.
  *
  * The INITIATOR Message ID is valid from the time the request is sent
  * (earlier?) through to when the response is received.  Lookups then
@@ -82,15 +78,6 @@ void v2_msgid_free(struct state *st);
 
 void v2_msgid_start_responder(struct ike_sa *ike, struct state *responder,
 			      const struct msg_digest *md);
-
-void v2_msgid_switch_responder_to_child(struct ike_sa *ike, struct child_sa *child,
-					struct msg_digest *md, where_t where);
-void v2_msgid_switch_responder_from_aborted_child(struct ike_sa *ike, struct child_sa **child,
-						  struct msg_digest *md, where_t where);
-
-void v2_msgid_switch_initiator(struct ike_sa *ike, struct child_sa *child,
-			       const struct msg_digest *md);
-
 void v2_msgid_cancel_responder(struct ike_sa *ike, struct state *responder,
 			       const struct msg_digest *md);
 
@@ -130,10 +117,14 @@ void v2_msgid_update_sent(struct ike_sa *ike, struct state *sender,
  * it be simpler if there was a gate keeper that assigned request
  * message id up front, but only when one was available?
  */
-void v2_msgid_queue_initiator(struct ike_sa *ike, struct state *st,
-			      enum isakmp_xchg_types ix,
-			      const struct state_v2_microcode *transition,
-			      v2_msgid_pending_cb *callback);
+
+void v2_msgid_queue_initiator(struct ike_sa *ike, struct child_sa *child,
+			      struct state *owner, /*XXX: used by CREATE_CHILD_SA*/
+			      enum isakmp_xchg_type ix,
+			      const struct v2_state_transition *transition);
+
+void v2_msgid_migrate_queue(struct ike_sa *from, struct child_sa *to);
+
 void v2_msgid_schedule_next_initiator(struct ike_sa *ike);
 
 void dbg_v2_msgid(struct ike_sa *ike, struct state *st, const char *msg, ...) PRINTF_LIKE(3);

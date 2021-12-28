@@ -3,7 +3,7 @@ west #
  ipsec start
 Redirecting to: [initsystem]
 west #
- /testing/pluto/bin/wait-until-pluto-started
+ ../../guestbin/wait-until-pluto-started
 west #
  echo "initdone"
 initdone
@@ -19,7 +19,6 @@ west #
 west #
  ipsec auto --delete west-east-auto
 002 "west-east-auto": terminating SAs using this connection
-002 "west-east-auto" #2: deleting state (STATE_V2_ESTABLISHED_CHILD_SA) and sending notification
 005 "west-east-auto" #2: ESP traffic information: in=0B out=0B
 002 "west-east-auto" #1: deleting state (STATE_V2_ESTABLISHED_IKE_SA) and sending notification
 west #
@@ -47,9 +46,5 @@ west #
  # confirm the revive conn code triggered
 west #
  hostname | grep east > /dev/null && grep -e 'but must remain up per local policy' -e '^[^|].*EVENT_REVIVE_CONNS' /tmp/pluto.log
-west #
- ../bin/check-for-core.sh
-west #
- if [ -f /sbin/ausearch ]; then ausearch -r -m avc -ts recent ; fi
 west #
  

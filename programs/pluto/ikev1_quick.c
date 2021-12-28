@@ -74,17 +74,21 @@
 
 #include "vendor.h"
 #include "nat_traversal.h"
+#include "ikev1_nat.h"
 #include "virtual_ip.h"
 #include "ikev1_dpd.h"
 #include "pluto_x509.h"
 #include "ip_address.h"
 #include "ip_info.h"
+#include "ip_protocol.h"
+#include "ip_selector.h"
 #include "ikev1_hash.h"
 #include "ikev1_message.h"
 #include "crypt_ke.h"
 #include <blapit.h>
 #include "crypt_dh.h"
 #include "unpack.h"
+#include "orient.h"
 
 #ifdef USE_XFRM_INTERFACE
 # include "kernel_xfrm_interface.h"
@@ -147,13 +151,13 @@ static notification_t accept_PFS_KE(struct state *st, struct msg_digest *md,
  * Note: this is not called from demux.c
  */
 
-static bool emit_subnet_id(const ip_subnet *net,
+static bool emit_subnet_id(const ip_subnet net,
 			   uint8_t protoid,
 			   uint16_t port,
-			   pb_stream *outs)
+			   struct pbs_out *outs)
 {
-	const struct ip_info *ai = subnet_type(net);
-	const bool usehost = net->maskbits == ai->mask_cnt;
+	const struct ip_info *ai = subnet_type(&net);
+	const bool usehost = subnet_prefix_bits(net) == ai->mask_cnt;
 	pb_stream id_pbs;
 
 	struct isakmp_ipsec_id id = {
@@ -163,26 +167,26 @@ static bool emit_subnet_id(const ip_subnet *net,
 	};
 
 	if (!out_struct(&id, &isakmp_ipsec_identification_desc, outs, &id_pbs))
-		return FALSE;
+		return false;
 
 	ip_address tp = subnet_prefix(net);
-	diag_t d = pbs_out_address(&id_pbs, &tp, "client network");
+	diag_t d = pbs_out_address(&id_pbs, tp, "client network");
 	if (d != NULL) {
-		log_diag(RC_LOG_SERIOUS, outs->outs_logger, &d, "%s", "");
+		llog_diag(RC_LOG_SERIOUS, outs->outs_logger, &d, "%s", "");
 		return false;
 	}
 
 	if (!usehost) {
-		ip_address tm = subnet_mask(net);
-		diag_t d = pbs_out_address(&id_pbs, &tm, "client mask");
+		ip_address tm = subnet_prefix_mask(net);
+		diag_t d = pbs_out_address(&id_pbs, tm, "client mask");
 		if (d != NULL) {
-			log_diag(RC_LOG_SERIOUS, outs->outs_logger, &d, "%s", "");
+			llog_diag(RC_LOG_SERIOUS, outs->outs_logger, &d, "%s", "");
 			return false;
 		}
 	}
 
 	close_output_pbs(&id_pbs);
-	return TRUE;
+	return true;
 }
 
 /*
@@ -358,26 +362,28 @@ static void compute_keymats(struct state *st)
 		compute_proto_keymat(st, PROTO_IPSEC_ESP, &st->st_esp, "ESP");
 }
 
-/* Decode the variable part of an ID packet (during Quick Mode).
+/*
+ * Decode the variable part of an ID packet (during Quick Mode).
+ *
  * This is designed for packets that identify clients, not peers.
- * Rejects 0.0.0.0/32 or IPv6 equivalent because
- * (1) it is wrong and (2) we use this value for inband signalling.
+ * Rejects 0.0.0.0/32 or IPv6 equivalent because (1) it is wrong and
+ * (2) we use this value for inband signalling.
  */
 static bool decode_net_id(struct isakmp_ipsec_id *id,
-			  pb_stream *id_pbs,
-			  ip_subnet *net,
+			  struct pbs_in *id_pbs,
+			  ip_selector *client,
 			  const char *which,
 			  struct logger *logger)
 {
+	*client = unset_selector;
 	const struct ip_info *afi = NULL;
 
-	/* Note: the following may be a pointer into static memory
-	 * that may be recycled, but only if the type is not known.
-	 * That case is disposed of very early -- in the first switch.
-	 */
-	const char *idtypename = enum_show(&ike_idtype_names, id->isaiid_idtype);
+	/* IDB and IDTYPENAME must have same scope. */
+	enum ike_id_type id_type = id->isaiid_idtype;
+	esb_buf idb;
+	const char *idtypename = enum_show(&ike_id_type_names, id_type, &idb);
 
-	switch (id->isaiid_idtype) {
+	switch (id_type) {
 	case ID_IPV4_ADDR:
 	case ID_IPV4_ADDR_SUBNET:
 	case ID_IPV4_ADDR_RANGE:
@@ -389,30 +395,30 @@ static bool decode_net_id(struct isakmp_ipsec_id *id,
 		afi = &ipv6_info;
 		break;
 	case ID_FQDN:
-		llog(RC_COMMENT, logger,
-			    "%s type is FQDN", which);
-		return TRUE;
+		llog(RC_COMMENT, logger, "%s type is FQDN", which);
+		return true;
 
 	default:
 		/* XXX support more */
 		llog(RC_LOG_SERIOUS, logger, "unsupported ID type %s",
-			    idtypename);
+		     idtypename);
 		/* XXX Could send notification back */
-		return FALSE;
+		return false;
 	}
 
-	switch (id->isaiid_idtype) {
+	ip_subnet net;
+	switch (id_type) {
 	case ID_IPV4_ADDR:
 	case ID_IPV6_ADDR:
 	{
 		ip_address temp_address;
 		diag_t d = pbs_in_address(id_pbs, &temp_address, afi, "ID address");
 		if (d != NULL) {
-			log_diag(RC_LOG, logger, &d, "%s", "");
+			llog_diag(RC_LOG, logger, &d, "%s", "");
 			return false;
 		}
 		/* i.e., "zero" */
-		if (address_is_any(&temp_address)) {
+		if (address_is_any(temp_address)) {
 			ipstr_buf b;
 			llog(RC_LOG_SERIOUS, logger,
 				    "%s ID payload %s is invalid (%s) in Quick I1",
@@ -420,9 +426,9 @@ static bool decode_net_id(struct isakmp_ipsec_id *id,
 			/* XXX Could send notification back */
 			return false;
 		}
-		*net = subnet_from_address(&temp_address);
+		net = subnet_from_address(temp_address);
 		subnet_buf b;
-		dbg("%s is %s", which, str_subnet(net, &b));
+		dbg("%s is %s", which, str_subnet(&net, &b));
 		break;
 	}
 
@@ -431,33 +437,34 @@ static bool decode_net_id(struct isakmp_ipsec_id *id,
 	{
 		diag_t d;
 
-		ip_address temp_address, temp_mask;
+		ip_address temp_address;
 		d = pbs_in_address(id_pbs, &temp_address, afi, "ID address");
 		if (d != NULL) {
-			log_diag(RC_LOG, logger, &d, "%s", "");
+			llog_diag(RC_LOG, logger, &d, "%s", "");
 			return false;
 		}
 
+		ip_address temp_mask;
 		d = pbs_in_address(id_pbs, &temp_mask, afi, "ID mask");
 		if (d != NULL) {
-			log_diag(RC_LOG, logger, &d, "%s", "");
+			llog_diag(RC_LOG, logger, &d, "%s", "");
 			return false;
 		}
 
-		err_t ughmsg = address_mask_to_subnet(&temp_address, &temp_mask, net);
-		if (ughmsg == NULL &&
-		    subnet_contains_no_addresses(net))
+		err_t ughmsg = address_mask_to_subnet(temp_address, temp_mask, &net);
+		if (ughmsg == NULL && subnet_is_zero(net)) {
 			/* i.e., ::/128 or 0.0.0.0/32 */
 			ughmsg = "subnet contains no addresses";
+		}
 		if (ughmsg != NULL) {
 			llog(RC_LOG_SERIOUS, logger,
-				    "%s ID payload %s bad subnet in Quick I1 (%s)",
-				    which, idtypename, ughmsg);
+			     "%s ID payload %s bad subnet in Quick I1 (%s)",
+			     which, idtypename, ughmsg);
 			/* XXX Could send notification back */
-			return FALSE;
+			return false;
 		}
 		subnet_buf buf;
-		dbg("%s is subnet %s", which, str_subnet(net, &buf));
+		dbg("%s is subnet %s", which, str_subnet(&net, &buf));
 		break;
 	}
 
@@ -469,95 +476,105 @@ static bool decode_net_id(struct isakmp_ipsec_id *id,
 		ip_address temp_address_from;
 		d = pbs_in_address(id_pbs, &temp_address_from, afi, "ID from address");
 		if (d != NULL) {
-			log_diag(RC_LOG, logger, &d, "%s", "");
+			llog_diag(RC_LOG, logger, &d, "%s", "");
 			return false;
 		}
 
 		ip_address temp_address_to;
 		d = pbs_in_address(id_pbs, &temp_address_to, afi, "ID to address");
 		if (d != NULL) {
-			log_diag(RC_LOG, logger, &d, "%s", "");
+			llog_diag(RC_LOG, logger, &d, "%s", "");
 			return false;
 		}
 
-		err_t ughmsg = rangetosubnet(&temp_address_from,
-					     &temp_address_to, net);
-		if (ughmsg == NULL &&
-		    subnet_contains_no_addresses(net))
-			/* i.e., ::/128 or 0.0.0.0/32 */
-			ughmsg = "range contains no addresses";
+		err_t ughmsg = addresses_to_nonzero_subnet(temp_address_from,
+							   temp_address_to, &net);
 		if (ughmsg != NULL) {
-			ipstr_buf a, b;
-
+			address_buf a, b;
 			llog(RC_LOG_SERIOUS, logger,
-				    "%s ID payload in Quick I1, %s %s - %s unacceptable: %s",
-				    which, idtypename,
-				    ipstr(&temp_address_from, &a),
-				    ipstr(&temp_address_to, &b),
-				    ughmsg);
-			return FALSE;
+			     "%s ID payload in Quick I1, %s %s - %s unacceptable: %s",
+			     which, idtypename,
+			     str_address_sensitive(&temp_address_from, &a),
+			     str_address_sensitive(&temp_address_to, &b),
+			     ughmsg);
+			return false;
 		}
+
 		subnet_buf buf;
-		dbg("%s is subnet %s (received as range)", which, str_subnet(net, &buf));
+		dbg("%s is subnet %s (received as range)", which, str_subnet(&net, &buf));
 		break;
 	}
+	default:
+		/* first case rejected all others */
+		bad_case(id_type);
 	}
 
-	/* set the port selector */
-	update_endpoint_port(&net->addr, ip_hport(id->isaiid_port));
-	dbg("%s protocol/port is %d/%d", which, id->isaiid_protoid, id->isaiid_port);
+	const ip_protocol *protocol = protocol_by_ipproto(id->isaiid_protoid);
+	if (!pexpect(protocol != NULL)) {
+		/* things would need to be pretty screwed up */
+		return false;
+	}
+
+	ip_port port = ip_hport(id->isaiid_port);
+	*client = selector_from_subnet_protocol_port(net, protocol, port);
 
 	return true;
 }
 
-/* like decode, but checks that what is received matches what was sent */
+/*
+ * Like decode, but checks that what is received matches what was
+ * sent.
+ */
+
 static bool check_net_id(struct isakmp_ipsec_id *id,
-			 pb_stream *id_pbs,
-			 uint8_t *protoid,
-			 uint16_t *port,
-			 ip_subnet *net,
+			 struct pbs_in *id_pbs,
+			 uint8_t protoid,
+			 uint16_t port,
+			 ip_subnet net,
 			 const char *which,
 			 struct logger *logger)
 {
-	ip_subnet net_temp;
-	bool bad_proposal = FALSE;
+	bool bad_proposal = false;
 
-	if (!decode_net_id(id, id_pbs, &net_temp, which, logger))
-		return FALSE;
+	ip_selector selector_temp;
+	if (!decode_net_id(id, id_pbs, &selector_temp, which, logger))
+		return false;
+	/* toss the proto/port */
+	ip_subnet subnet_temp = selector_subnet(selector_temp);
 
-	if (!samesubnet(net, &net_temp)) {
+	if (!subnet_eq_subnet(net, subnet_temp)) {
 		subnet_buf subrec;
 		subnet_buf subxmt;
 		llog(RC_LOG_SERIOUS, logger,
 			    "%s subnet returned doesn't match my proposal - us: %s vs them: %s",
-			    which, str_subnet(net, &subxmt),
-			    str_subnet(&net_temp, &subrec));
+			    which, str_subnet(&net, &subxmt),
+			    str_subnet(&subnet_temp, &subrec));
 		llog(RC_LOG_SERIOUS, logger,
-			    "Allowing questionable (microsoft) proposal anyway");
-		bad_proposal = FALSE;
+		     "Allowing questionable (microsoft) proposal anyway");
+		bad_proposal = false;
 	}
-	if (*protoid != id->isaiid_protoid) {
+	if (protoid != id->isaiid_protoid) {
 		llog(RC_LOG_SERIOUS, logger,
-			    "%s peer returned protocol id does not match my proposal - us: %d vs them: %d",
-			    which, *protoid, id->isaiid_protoid);
+		     "%s peer returned protocol id does not match my proposal - us: %d vs them: %d",
+		     which, protoid, id->isaiid_protoid);
 		llog(RC_LOG_SERIOUS, logger,
-			    "Allowing questionable (microsoft) proposal anyway]");
-		bad_proposal = FALSE;
+		     "Allowing questionable (microsoft) proposal anyway]");
+		bad_proposal = false;
 	}
 	/*
 	 * workaround for #802- "our client ID returned doesn't match my proposal"
 	 * until such time as bug #849 is properly fixed.
 	 */
-	if (*port != id->isaiid_port) {
+	if (port != id->isaiid_port) {
 		llog(RC_LOG_SERIOUS, logger,
-			    "%s peer returned port doesn't match my proposal - us: %d vs them: %d",
-			    which, *port, id->isaiid_port);
-		if (*port != 0 && id->isaiid_port != 1701) {
+		     "%s peer returned port doesn't match my proposal - us: %d vs them: %d",
+		     which, port, id->isaiid_port);
+		if (port != 0 && id->isaiid_port != 1701) {
 			llog(RC_LOG_SERIOUS, logger,
 				    "Allowing bad L2TP/IPsec proposal (see bug #849) anyway");
-			bad_proposal = FALSE;
+			bad_proposal = false;
 		} else {
-			bad_proposal = TRUE;
+			bad_proposal = true;
 		}
 	}
 
@@ -595,7 +612,7 @@ void quick_outI1(struct fd *whack_sock,
 		 lset_t policy,
 		 unsigned long try,
 		 so_serial_t replacing,
-		 chunk_t sec_label)
+		 shunk_t sec_label)
 {
 	struct state *st = ikev1_duplicate_state(c, isakmp_sa, whack_sock);
 	passert(c != NULL);
@@ -603,20 +620,16 @@ void quick_outI1(struct fd *whack_sock,
 	st->st_policy = policy;
 	st->st_try = try;
 
-	if (c->spd.this.sec_label.ptr != NULL) {
-		dbg("pending phase 2 with base security context \"%.*s\"",
-		    (int)c->spd.this.sec_label.len, c->spd.this.sec_label.ptr);
-		if (sec_label.ptr != NULL) {
-			st->st_acquired_sec_label = clone_hunk(sec_label, "st_acquired_sec_label");
-			dbg("pending phase 2 with 'instance' security context \"%.*s\"",
-				(int)sec_label.len, sec_label.ptr);
+	if (c->config->sec_label.len != 0) {
+		dbg("pending phase 2 with base security context '"PRI_SHUNK"'",
+		    pri_shunk(c->config->sec_label));
+		if (sec_label.len != 0) {
+			st->st_v1_acquired_sec_label = clone_hunk(sec_label, "st_acquired_sec_label");
+			dbg("pending phase 2 with 'instance' security context '"PRI_SHUNK"'",
+			    pri_shunk(sec_label));
 		}
 	}
 
-	st->st_myuserprotoid = c->spd.this.protocol;
-	st->st_peeruserprotoid = c->spd.that.protocol;
-	st->st_myuserport = c->spd.this.port;
-	st->st_peeruserport = c->spd.that.port;
 
 	st->st_v1_msgid.id = generate_msgid(isakmp_sa);
 	change_state(st, STATE_QUICK_I1); /* from STATE_UNDEFINED */
@@ -755,7 +768,7 @@ static stf_status quick_outI1_continue_tail(struct state *st,
 			isakmp_sa->hidden_variables.st_nat_traversal;
 		if (LHAS(isakmp_sa->hidden_variables.st_nat_traversal,
 			 NATED_HOST))
-			has_client = TRUE;
+			has_client = true;
 		v1_maybe_natify_initiator_endpoints(st, HERE);
 	} else {
 		st->hidden_variables.st_nat_traversal = LEMPTY;
@@ -804,7 +817,7 @@ static stf_status quick_outI1_continue_tail(struct state *st,
 
 		if (!ikev1_out_sa(&rbody,
 				  &ipsec_sadb[pm >> POLICY_IPSEC_SHIFT],
-				  st, FALSE, FALSE)) {
+				  st, false, false)) {
 			return STF_INTERNAL_ERROR;
 		}
 	}
@@ -826,12 +839,12 @@ static stf_status quick_outI1_continue_tail(struct state *st,
 	/* [ IDci, IDcr ] out */
 	if (has_client) {
 		/* IDci (we are initiator), then IDcr (peer is responder) */
-		if (!emit_subnet_id(&c->spd.this.client,
-				    st->st_myuserprotoid,
-				    st->st_myuserport, &rbody) ||
-		    !emit_subnet_id(&c->spd.that.client,
-				    st->st_peeruserprotoid,
-				    st->st_peeruserport, &rbody)) {
+		if (!emit_subnet_id(selector_subnet(c->spd.this.client),
+				    c->spd.this.protocol,
+				    c->spd.this.port, &rbody) ||
+		    !emit_subnet_id(selector_subnet(c->spd.that.client),
+				    c->spd.that.protocol,
+				    c->spd.that.port, &rbody)) {
 			return STF_INTERNAL_ERROR;
 		}
 	}
@@ -845,7 +858,7 @@ static stf_status quick_outI1_continue_tail(struct state *st,
 		}
 	}
 
-	/* finish computing  HASH(1), inserting it in output */
+	/* finish computing HASH(1), inserting it in output */
 	fixup_v1_HASH(st, &hash_fixup, st->st_v1_msgid.id, rbody.cur);
 
 	/* encrypt message, except for fixed part of header */
@@ -905,117 +918,98 @@ static stf_status quick_outI1_continue_tail(struct state *st,
  * we have to call nonce/ke and DH if we are doing PFS.
  */
 
-/* hold anything we can handle of a Phase 2 ID */
-struct p2id {
-	ip_subnet net;
-	uint8_t proto;
-	uint16_t port;
-};
-
-struct verify_oppo_bundle {
-	bool failure_ok;	/* if true, quick_inI1_outR1_tail will try
-				 * other things on DNS failure
-				 */
-	struct msg_digest *md;
-	struct p2id my, peers;
-	struct crypt_mac new_iv;
-	/* int whackfd; */	/* not needed because we are Responder */
-};
-
-static stf_status quick_inI1_outR1_tail(struct verify_oppo_bundle *b);
+static stf_status quick_inI1_outR1_tail(struct state *p1st, struct msg_digest *md,
+					const ip_selector *local_client,
+					const ip_selector *remote_client,
+					struct crypt_mac new_iv);
 
 stf_status quick_inI1_outR1(struct state *p1st, struct msg_digest *md)
 {
-	passert(p1st != NULL && p1st == md->st);
+	passert(p1st != NULL && p1st == md->v1_st);
 	struct connection *c = p1st->st_connection;
-	struct payload_digest *const id_pd = md->chain[ISAKMP_NEXT_ID];
-	struct verify_oppo_bundle b;
+	ip_selector local_client;
+	ip_selector remote_client;
 
-	/* [ IDci, IDcr ] in
-	 * We do this now (probably out of physical order) because
-	 * we wish to select the correct connection before we consult
-	 * it for policy.
+	/*
+	 * [ IDci, IDcr ] in
+	 *
+	 * We do this now (probably out of physical order) because we
+	 * wish to select the correct connection before we consult it
+	 * for policy.
 	 */
 
-	if (id_pd != NULL) {
-		struct payload_digest *IDci = id_pd->next;
+	struct payload_digest *const IDci = md->chain[ISAKMP_NEXT_ID];
+	if (IDci != NULL) {
+		struct payload_digest *IDcr = IDci->next;
 
 		/* ??? we are assuming IPSEC_DOI */
 
-		/* IDci (initiator is peer) */
+		/* IDci (initiator is remote peer) */
 
-		if (!decode_net_id(&id_pd->payload.ipsec_id, &id_pd->pbs,
-				   &b.peers.net, "peer client", p1st->st_logger))
+		if (!decode_net_id(&IDci->payload.ipsec_id, &IDci->pbs,
+				   &remote_client, "peer client", p1st->st_logger))
 			return STF_FAIL + INVALID_ID_INFORMATION;
+
+		/* for code overwriting above */
+		const ip_protocol *remote_protocol = protocol_by_ipproto(IDci->payload.ipsec_id.isaiid_protoid);
+		ip_port remote_port = ip_hport(IDci->payload.ipsec_id.isaiid_port);
 
 		/* Hack for MS 818043 NAT-T Update.
 		 *
 		 * <http://support.microsoft.com/kb/818043>
-		 * "L2TP/IPsec NAT-T update for Windows XP and Windows 2000"
-		 * This update is has a bug.  We choose to work around that
-		 * bug rather than failing to interoperate.
-		 * As to what the bug is, Paul says:
-		 * "I believe on rekey, it sent a bogus subnet or wrong type of ID."
-		 * ??? needs more complete description.
+		 * "L2TP/IPsec NAT-T update for Windows XP and Windows
+		 * 2000" This update is has a bug.  We choose to work
+		 * around that bug rather than failing to
+		 * interoperate.  As to what the bug is, Paul says: "I
+		 * believe on rekey, it sent a bogus subnet or wrong
+		 * type of ID."  ??? needs more complete description.
 		 */
-		if (id_pd->payload.ipsec_id.isaiid_idtype == ID_FQDN) {
+		if (IDci->payload.ipsec_id.isaiid_idtype == ID_FQDN) {
 			log_state(RC_LOG_SERIOUS, p1st,
 				  "Applying workaround for MS-818043 NAT-T bug");
-			b.peers.net = subnet_from_address(&c->spd.that.host_addr);
+			remote_client = selector_from_address_protocol_port(c->spd.that.host_addr,
+									    remote_protocol,
+									    remote_port);
 		}
 		/* End Hack for MS 818043 NAT-T Update */
 
-		b.peers.proto = id_pd->payload.ipsec_id.isaiid_protoid;
-		b.peers.port = id_pd->payload.ipsec_id.isaiid_port;
-		update_selector_hport(&b.peers.net, b.peers.port);
 
-		/* IDcr (we are responder) */
+		/* IDcr (we are local responder) */
 
-		if (!decode_net_id(&IDci->payload.ipsec_id, &IDci->pbs,
-				   &b.my.net, "our client", p1st->st_logger))
+		if (!decode_net_id(&IDcr->payload.ipsec_id, &IDcr->pbs,
+				   &local_client, "our client", p1st->st_logger))
 			return STF_FAIL + INVALID_ID_INFORMATION;
-
-		b.my.proto = IDci->payload.ipsec_id.isaiid_protoid;
-		b.my.port = IDci->payload.ipsec_id.isaiid_port;
-		update_selector_hport(&b.my.net, b.my.port);
 
 		/*
 		 * if there is a NATOA payload, then use it as
 		 *    &st->st_connection->spd.that.client, if the type
 		 * of the ID was FQDN
 		 *
-		 * we actually do NATOA calculation again later on,
-		 * but we need the info here, and we don't have a state
-		 * to store it in until after we've done the authorization steps.
+		 * We actually do NATOA calculation again later on,
+		 * but we need the info here, and we don't have a
+		 * state to store it in until after we've done the
+		 * authorization steps.
 		 */
-		if ((p1st->hidden_variables.st_nat_traversal &
-		     NAT_T_DETECTED) &&
-		    (p1st->hidden_variables.st_nat_traversal &
-		     NAT_T_WITH_NATOA) &&
-		    (id_pd->payload.ipsec_id.isaiid_idtype == ID_FQDN)) {
+		if ((p1st->hidden_variables.st_nat_traversal & NAT_T_DETECTED) &&
+		    (p1st->hidden_variables.st_nat_traversal & NAT_T_WITH_NATOA) &&
+		    (IDci->payload.ipsec_id.isaiid_idtype == ID_FQDN)) {
 			struct hidden_variables hv;
-			char idfqdn[IDTOA_BUF];
-			size_t idlen = pbs_room(&IDci->pbs);
-
-			if (idlen >= sizeof(idfqdn)) {
-				/* ??? truncation seems rude and dangerous */
-				idlen = sizeof(idfqdn) - 1;
-			}
-			/* ??? what should happen if fqdn contains '\0'? */
-			memcpy(idfqdn, IDci->pbs.cur, idlen);
-			idfqdn[idlen] = '\0';
+			shunk_t idfqdn = pbs_in_left_as_shunk(&IDcr->pbs);
 
 			hv = p1st->hidden_variables;
 			nat_traversal_natoa_lookup(md, &hv, p1st->st_logger);
 
-			if (address_is_specified(&hv.st_nat_oa)) {
-				b.peers.net = subnet_from_address(&hv.st_nat_oa);
-				subnet_buf buf;
-				log_state(RC_LOG_SERIOUS, p1st,
-					  "IDci was FQDN: %s, using NAT_OA=%s %d as IDci",
-					  idfqdn, str_subnet(&b.peers.net, &buf),
-					  (address_is_unset(&hv.st_nat_oa) ||
-					   address_is_any(&hv.st_nat_oa)/*XXX: always 0?*/));
+			if (address_is_specified(hv.st_nat_oa)) {
+				remote_client = selector_from_address_protocol_port(hv.st_nat_oa,
+										    remote_protocol,
+										    remote_port);
+				LLOG_JAMBUF(RC_LOG_SERIOUS, p1st->st_logger, buf) {
+					jam(buf, "IDci was FQDN: ");
+					jam_sanitized_hunk(buf, idfqdn);
+					jam(buf, ", using NAT_OA=");
+					jam_selector(buf, &remote_client);
+					jam(buf, " as IDci");
+				}
 			}
 		}
 	} else {
@@ -1023,23 +1017,18 @@ stf_status quick_inI1_outR1(struct state *p1st, struct msg_digest *md)
 		if (address_type(&c->spd.this.host_addr) != address_type(&c->spd.that.host_addr))
 			return STF_FAIL;
 
-		b.my.net = subnet_from_address(&c->spd.this.host_addr);
-		b.peers.net = subnet_from_address(&c->spd.that.host_addr);
-		b.peers.proto = b.my.proto = 0;
-		b.peers.port = b.my.port = 0;
+		local_client = selector_from_address(c->spd.this.host_addr);
+		remote_client = selector_from_address(c->spd.that.host_addr);
 	}
-	b.md = md;
-	save_new_iv(p1st, b.new_iv);
+
+	struct crypt_mac new_iv;
+	save_new_iv(p1st, new_iv);
 
 	/*
-	 * FIXME - DAVIDM
-	 * "b" is on the stack,  for OPPO  tunnels this will be bad, in
-	 * quick_inI1_outR1_start_query it saves a pointer to it before
-	 * a crypto (async op).
+	 * XXX: merge.
 	 */
-	return quick_inI1_outR1_tail(&b);
+	return quick_inI1_outR1_tail(p1st, md, &local_client, &remote_client, new_iv);
 }
-
 
 /* forward definitions */
 static stf_status quick_inI1_outR1_continue12_tail(struct state *st, struct msg_digest *md);
@@ -1047,44 +1036,32 @@ static stf_status quick_inI1_outR1_continue12_tail(struct state *st, struct msg_
 static ke_and_nonce_cb quick_inI1_outR1_continue1;	/* forward decl and type assertion */
 static dh_shared_secret_cb quick_inI1_outR1_continue2;	/* forward decl and type assertion */
 
-static stf_status quick_inI1_outR1_tail(struct verify_oppo_bundle *b)
+static stf_status quick_inI1_outR1_tail(struct state *p1st, struct msg_digest *md,
+					const ip_selector *local_client,
+					const ip_selector *remote_client,
+					struct crypt_mac new_iv)
 {
-	struct msg_digest *md = b->md;
-	struct state *const p1st = md->st;
+	pexpect(p1st == md->v1_st);
 	struct connection *c = p1st->st_connection;
-	ip_subnet *our_net = &b->my.net,
-	*peers_net = &b->peers.net;
 	struct hidden_variables hv;
 
-	{
-		/*
-		 * XXX: ADDRESS/MASK:PROTOCOL/PORT - is a pretty
-		 * messed up way of logging things.  Should at least
-		 * follow SUB -%d-> SUB format.
-		 *
-		 * XXX: why is protocol always logged as an integer.
-		 */
-		subnet_buf s1, d1;
-		log_state(RC_LOG, p1st, "the peer proposed: %s:%d/%d -> %s:%d/%d",
-			  str_subnet(our_net, &s1), c->spd.this.protocol, c->spd.this.port,
-			  str_subnet(peers_net, &d1), c->spd.that.protocol, c->spd.that.port);
-	}
+	/*
+	 * XXX: isn't local->remote backwards?  The peer things it
+	 * proposed the reverse?
+	 */
+	selectors_buf sb;
+	log_state(RC_LOG, p1st, "the peer proposed: %s",
+		  str_selectors(local_client, remote_client, &sb));
 
 	/* Now that we have identities of client subnets, we must look for
 	 * a suitable connection (our current one only matches for hosts).
 	 */
 	{
-		struct connection *p = find_client_connection(c,
-							      our_net, peers_net,
-							      b->my.proto,
-							      b->my.port,
-							      b->peers.proto,
-							      b->peers.port);
+		struct connection *p = find_v1_client_connection(c, local_client, remote_client);
 
-		if ((p1st->hidden_variables.st_nat_traversal &
-		      NAT_T_DETECTED) &&
-		     !(p1st->st_policy & POLICY_TUNNEL) &&
-		     p == NULL) {
+		if ((p1st->hidden_variables.st_nat_traversal & NAT_T_DETECTED) &&
+		    !(p1st->st_policy & POLICY_TUNNEL) &&
+		    p == NULL) {
 			p = c;
 			connection_buf cib;
 			dbg("using something (we hope the IP we or they are NAT'ed to) for transport mode connection "PRI_CONNECTION"",
@@ -1092,35 +1069,32 @@ static stf_status quick_inI1_outR1_tail(struct verify_oppo_bundle *b)
 		}
 
 		if (p == NULL) {
-			/* This message occurs in very puzzling circumstances
-			 * so we must add as much information and beauty as we can.
-			 */
-			struct end
-				me = c->spd.this,
-				he = c->spd.that;
-			char buf[2 * sizeof(subnet_buf) + 2 * sizeof(address_buf) + 2 *
-				 sizeof(id_buf) + 2 * sizeof(address_buf) + 12];                       /* + 12 for separating */
-			size_t l;
+			LLOG_JAMBUF(RC_LOG, p1st->st_logger, buf) {
+				jam(buf, "cannot respond to IPsec SA request because no connection is known for ");
 
-			me.client = *our_net;
-			me.has_client = !subnetisaddr(our_net, &me.host_addr);
-			me.protocol = b->my.proto;
-			me.port = b->my.port;
+				/*
+				 * This message occurs in very
+				 * puzzling circumstances so we must
+				 * add as much information and beauty
+				 * as we can.
+				 */
 
-			he.client = *peers_net;
-			he.has_client = !subnetisaddr(peers_net, &he.host_addr);
-			he.protocol = b->peers.proto;
-			he.port = b->peers.port;
+				struct end local = c->spd.this;
+				local.client = *local_client;
+				local.has_client = !selector_eq_address(*local_client, local.host_addr);
+				local.protocol = selector_protocol(*local_client)->ipproto;
+				local.port = selector_port(*local_client).hport;
+				jam_end(buf, &local, NULL, /*left?*/true, LEMPTY, oriented(c));
 
-			l = format_end(buf, sizeof(buf), &me, NULL, TRUE,
-				       LEMPTY, oriented(*c));
-			snprintf(buf + l, sizeof(buf) - l, "...");
-			l += strlen(buf + l);
-			(void)format_end(buf + l, sizeof(buf) - l, &he, NULL,
-					 FALSE, LEMPTY, oriented(*c));
-			log_state(RC_LOG, p1st,
-				  "cannot respond to IPsec SA request because no connection is known for %s",
-				  buf);
+				jam(buf, "...");
+
+				struct end remote = c->spd.that;
+				remote.client = *remote_client;
+				remote.has_client = !selector_eq_address(*remote_client, remote.host_addr);
+				remote.protocol = selector_protocol(*remote_client)->ipproto;
+				remote.port = selector_port(*remote_client).hport;
+				jam_end(buf, &remote, NULL, /*left?*/false, LEMPTY, oriented(c));
+			}
 			return STF_FAIL + INVALID_ID_INFORMATION;
 		}
 
@@ -1134,7 +1108,7 @@ static stf_status quick_inI1_outR1_tail(struct verify_oppo_bundle *b)
 				 * instantiate, carrying over authenticated peer ID
 				 */
 				p = rw_instantiate(p, &c->spd.that.host_addr,
-						   peers_net,
+						   remote_client,
 						   &c->spd.that.id);
 			}
 			/* temporarily bump up cur_debugging to get "using..." message
@@ -1160,28 +1134,26 @@ static stf_status quick_inI1_outR1_tail(struct verify_oppo_bundle *b)
 
 		/* fill in the client's true port */
 		if (c->spd.that.has_port_wildcard) {
-			int port = b->peers.port;
+			int port = selector_port(*remote_client).hport;
 			update_selector_hport(&c->spd.that.client, port);
-
-			c->spd.that.port = b->peers.port;
+			c->spd.that.port = port;
 			c->spd.that.has_port_wildcard = false;
 		}
 
 		if (is_virtual_connection(c)) {
-			char cthat[END_BUF];
 
-			c->spd.that.client = *peers_net;
+			c->spd.that.client = *remote_client;
 			c->spd.that.has_client = true;
 			virtual_ip_delref(&c->spd.that.virt, HERE);
 
-			if (subnetishost(peers_net) &&
-			    addrinsubnet(&c->spd.that.host_addr, peers_net)) {
-				c->spd.that.has_client = FALSE;
+			if (selector_eq_address(*remote_client, c->spd.that.host_addr)) {
+				c->spd.that.has_client = false;
 			}
 
-			format_end(cthat, sizeof(cthat), &c->spd.that, NULL,
-				   TRUE, LEMPTY, oriented(*c));
-			dbg("setting phase 2 virtual values to %s", cthat);
+			LSWDBGP(DBG_BASE, buf) {
+				jam(buf, "setting phase 2 virtual values to ");
+				jam_end(buf, &c->spd.that, NULL, /*left?*/true, LEMPTY, oriented(c));
+			}
 		}
 	}
 
@@ -1212,14 +1184,9 @@ static stf_status quick_inI1_outR1_tail(struct verify_oppo_bundle *b)
 
 		st->st_v1_msgid.id = md->hdr.isa_msgid;
 
-		restore_new_iv(st, b->new_iv);
+		restore_new_iv(st, new_iv);
 
 		switch_md_st(md, st, HERE);	/* feed back new state */
-
-		st->st_peeruserprotoid = b->peers.proto;
-		st->st_peeruserport = b->peers.port;
-		st->st_myuserprotoid = b->my.proto;
-		st->st_myuserport = b->my.port;
 
 		change_state(st, STATE_QUICK_R0);
 
@@ -1240,7 +1207,7 @@ static stf_status quick_inI1_outR1_tail(struct verify_oppo_bundle *b)
 			/* ??? this partially overwrites what was done via hv */
 			st->hidden_variables.st_nat_traversal =
 				p1st->hidden_variables.st_nat_traversal;
-			nat_traversal_change_port_lookup(md, md->st);
+			nat_traversal_change_port_lookup(md, md->v1_st);
 			v1_maybe_natify_initiator_endpoints(st, HERE);
 		} else {
 			/* ??? this partially overwrites what was done via hv */
@@ -1270,7 +1237,7 @@ static stf_status quick_inI1_outR1_tail(struct verify_oppo_bundle *b)
 							       &sapd->payload.
 							       sa,
 							       NULL,
-							       FALSE, st));
+							       false, st));
 		}
 
 		/* Ni in */
@@ -1355,14 +1322,14 @@ static bool echo_id(pb_stream *outs,
 	uint8_t *hs = outs->cur;
 	pb_stream id_body;
 	if (!out_struct(&id, &isakmp_ipsec_identification_desc, outs, &id_body))
-		return FALSE;
+		return false;
 	ptrdiff_t hl = id_body.cur - hs;	/* length of header */
 
 	if (!out_raw(id_pd->pbs.start + hl, pbs_room(&id_pd->pbs) - hl, &id_body, "ID body"))
-		return FALSE;
+		return false;
 
 	close_output_pbs(&id_body);
-	return TRUE;
+	return true;
 }
 
 static stf_status quick_inI1_outR1_continue12_tail(struct state *st, struct msg_digest *md)
@@ -1383,7 +1350,7 @@ static stf_status quick_inI1_outR1_continue12_tail(struct state *st, struct msg_
 
 	/* HDR* out */
 	struct pbs_out rbody;
-	ikev1_init_pbs_out_from_md_hdr(md, TRUE,
+	ikev1_init_pbs_out_from_md_hdr(md, true,
 				       &reply_stream, reply_buffer, sizeof(reply_buffer),
 				       &rbody, st->st_logger);
 
@@ -1410,7 +1377,7 @@ static stf_status quick_inI1_outR1_continue12_tail(struct state *st, struct msg_
 	RETURN_STF_FAILURE(parse_ipsec_sa_body(&sapd->pbs,
 					       &sapd->payload.sa,
 					       &r_sa_pbs,
-					       FALSE, st));
+					       false, st));
 
 	passert(st->st_pfs_group != &unset_group);
 
@@ -1423,18 +1390,13 @@ static stf_status quick_inI1_outR1_continue12_tail(struct state *st, struct msg_
 	log_state(RC_LOG, st,
 		  "responding to Quick Mode proposal {msgid:%08" PRIx32 "}",
 		  st->st_v1_msgid.id);
-	{
-		char instbuf[END_BUF];
+	LLOG_JAMBUF(RC_LOG, st->st_logger, buf) {
+		jam(buf, "    us: ");
 		const struct connection *c = st->st_connection;
 		const struct spd_route *sr = &c->spd;
-
-		format_end(instbuf, sizeof(instbuf), &sr->this, &sr->that,
-			   TRUE, LEMPTY, oriented(*c));
-		log_state(RC_LOG, st, "    us: %s", instbuf);
-
-		format_end(instbuf, sizeof(instbuf), &sr->that, &sr->this,
-			   FALSE, LEMPTY, oriented(*c));
-		log_state(RC_LOG, st, "  them: %s", instbuf);
+		jam_end(buf, &sr->this, &sr->that, /*left?*/true, LEMPTY, oriented(c));
+		jam(buf, "  them: ");
+		jam_end(buf, &sr->that, &sr->this, /*left?*/false, LEMPTY, oriented(c));
 	}
 
 	/**** finish reply packet: Nr [, KE ] [, IDci, IDcr ] ****/
@@ -1546,7 +1508,7 @@ stf_status quick_inR1_outI2(struct state *st, struct msg_digest *md)
 
 		RETURN_STF_FAILURE(parse_ipsec_sa_body(&sa_pd->pbs,
 						       &sa_pd->payload.sa,
-						       NULL, TRUE, st));
+						       NULL, true, st));
 	}
 
 	/* Nr in */
@@ -1584,7 +1546,7 @@ stf_status quick_inR1_outI2_tail(struct state *st, struct msg_digest *md)
 	struct connection *c = st->st_connection;
 
 	struct pbs_out rbody;
-	ikev1_init_pbs_out_from_md_hdr(md, TRUE,
+	ikev1_init_pbs_out_from_md_hdr(md, true,
 				       &reply_stream, reply_buffer, sizeof(reply_buffer),
 				       &rbody, st->st_logger);
 
@@ -1603,9 +1565,8 @@ stf_status quick_inR1_outI2_tail(struct state *st, struct msg_digest *md)
 
 			/* IDci (we are initiator) */
 			if (!check_net_id(&IDci->payload.ipsec_id, &IDci->pbs,
-					  &st->st_myuserprotoid,
-					  &st->st_myuserport,
-					  &st->st_connection->spd.this.client,
+					  c->spd.this.protocol, c->spd.this.port,
+					  selector_subnet(st->st_connection->spd.this.client),
 					  "our client", st->st_logger))
 				return STF_FAIL + INVALID_ID_INFORMATION;
 
@@ -1616,9 +1577,8 @@ stf_status quick_inR1_outI2_tail(struct state *st, struct msg_digest *md)
 			/* IDcr (responder is peer) */
 
 			if (!check_net_id(&IDcr->payload.ipsec_id, &IDcr->pbs,
-					  &st->st_peeruserprotoid,
-					  &st->st_peeruserport,
-					  &st->st_connection->spd.that.client,
+					  c->spd.that.protocol, c->spd.that.port,
+					  selector_subnet(st->st_connection->spd.that.client),
 					  "peer client", st->st_logger))
 				return STF_FAIL + INVALID_ID_INFORMATION;
 
@@ -1632,31 +1592,24 @@ stf_status quick_inR1_outI2_tail(struct state *st, struct msg_digest *md)
 			    (st->hidden_variables.st_nat_traversal &
 			     NAT_T_WITH_NATOA) &&
 			    IDcr->payload.ipsec_id.isaiid_idtype == ID_FQDN) {
-				char idfqdn[IDTOA_BUF];
-				size_t idlen = pbs_room(&IDcr->pbs);
-
-				if (idlen >= sizeof(idfqdn)) {
-					/* ??? truncation seems rude and dangerous */
-					idlen = sizeof(idfqdn) - 1;
-				}
-				/* ??? what should happen if fqdn contains '\0'? */
-				memcpy(idfqdn, IDcr->pbs.cur, idlen);
-				idfqdn[idlen] = '\0';
-
+				shunk_t idfqdn = pbs_in_left_as_shunk(&IDcr->pbs);
 				st->st_connection->spd.that.client =
-					selector_from_address(&st->hidden_variables.st_nat_oa);
-				subnet_buf buf;
-				log_state(RC_LOG_SERIOUS, st,
-					  "IDcr was FQDN: %s, using NAT_OA=%s as IDcr",
-					  idfqdn,
-					  str_subnet(&st->st_connection->spd.that.client, &buf));
+					selector_from_address(st->hidden_variables.st_nat_oa);
+				LLOG_JAMBUF(RC_LOG_SERIOUS, st->st_logger, buf) {
+					jam(buf, "IDcr was FQDN: ");
+					jam_sanitized_hunk(buf, idfqdn);
+					jam(buf, ", using NAT_OA=");
+					jam_selector_subnet(buf, &st->st_connection->spd.that.client);
+					jam(buf, " as IDcr");
+				}
 			}
 		} else {
-			/* no IDci, IDcr: we must check that the defaults match our proposal */
-			if (!subnetisaddr(&c->spd.this.client,
-					  &c->spd.this.host_addr) ||
-			    !subnetisaddr(&c->spd.that.client,
-					  &c->spd.that.host_addr)) {
+			/*
+			 * No IDci, IDcr: we must check that the
+			 * defaults match our proposal.
+			 */
+			if (!selector_eq_address(c->spd.this.client, c->spd.this.host_addr) ||
+			    !selector_eq_address(c->spd.that.client, c->spd.that.host_addr)) {
 				log_state(RC_LOG_SERIOUS, st,
 					  "IDci, IDcr payloads missing in message but default does not match proposal");
 				return STF_FAIL + INVALID_ID_INFORMATION;
@@ -1734,7 +1687,7 @@ stf_status quick_inR1_outI2_tail(struct state *st, struct msg_digest *md)
 		if (add_xfrmi(c, st->st_logger))
 			return STF_FATAL;
 #endif
-	if (!install_ipsec_sa(st, TRUE))
+	if (!install_ipsec_sa(st, true))
 		return STF_INTERNAL_ERROR;
 
 	/* encrypt message, except for fixed part of header */
@@ -1773,7 +1726,7 @@ stf_status quick_inI2(struct state *st, struct msg_digest *md UNUSED)
 		if (add_xfrmi(c, st->st_logger))
 			return STF_FATAL;
 #endif
-	if (!install_ipsec_sa(st, FALSE))
+	if (!install_ipsec_sa(st, false))
 		return STF_INTERNAL_ERROR;
 
 	set_newest_ipsec_sa("inI2", st);

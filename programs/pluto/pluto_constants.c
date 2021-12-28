@@ -35,6 +35,7 @@
 #include "constants.h"
 #include "enum_names.h"
 #include "defs.h"
+#include "kernel.h"
 
 /*
  * To obsolete or convert to runtime options:
@@ -106,43 +107,6 @@ enum_names sd_action_names = {
 	NULL
 };
 
-/* Timer events */
-static const char *const timer_event_name[] = {
-#define E(EVENT) [EVENT] = #EVENT
-
-	E(EVENT_NULL),
-
-	E(EVENT_SO_DISCARD),
-	E(EVENT_RETRANSMIT),
-
-	E(EVENT_SA_REKEY),
-	E(EVENT_SA_REPLACE),
-	E(EVENT_SA_EXPIRE),
-
-	E(EVENT_v1_SEND_XAUTH),
-	E(EVENT_v1_SA_REPLACE_IF_USED),
-	E(EVENT_DPD),
-	E(EVENT_DPD_TIMEOUT),
-	E(EVENT_CRYPTO_TIMEOUT),
-	E(EVENT_PAM_TIMEOUT),
-
-	E(EVENT_v2_LIVENESS),
-	E(EVENT_v2_RELEASE_WHACK),
-	E(EVENT_v2_INITIATE_CHILD),
-	E(EVENT_v2_ADDR_CHANGE),
-	E(EVENT_v2_REDIRECT),
-	E(EVENT_RETAIN),
-
-#undef E
-};
-
-enum_names timer_event_names = {
-	EVENT_NULL, EVENT_RETAIN,
-	ARRAY_REF(timer_event_name),
-	NULL, /* prefix */
-	NULL
-};
-
 /* NAT methods */
 static const char *const natt_method_name[] = {
 	"none",
@@ -186,7 +150,7 @@ static const char *const stf_status_strings[] = {
 	A(STF_SUSPEND),
 	A(STF_OK),
 	A(STF_INTERNAL_ERROR),
-	A(STF_V2_DELETE_EXCHANGE_INITIATOR_IKE_SA),
+	A(STF_V2_DELETE_IKE_AUTH_INITIATOR),
 	A(STF_FATAL),
 	A(STF_FAIL),
 #undef A
@@ -355,7 +319,7 @@ enum_names v1_sa_type_names = {
 
 static const char *const v2_sa_type_name[] = {
 	[IKE_SA] = "IKE SA",
-	[IPSEC_SA] = "CHILD SA"
+	[IPSEC_SA] = "Child SA"
 };
 
 enum_names v2_sa_type_names = {
@@ -365,7 +329,7 @@ enum_names v2_sa_type_names = {
 	NULL,
 };
 
-static enum_names *sa_type_name[] = {
+static const enum_names *sa_type_name[] = {
 	[IKEv1 - IKEv1] = &v1_sa_type_names,
 	[IKEv2 - IKEv1] = &v2_sa_type_names,
 };
@@ -374,6 +338,28 @@ enum_enum_names sa_type_names = {
 	IKEv1, IKEv2,
 	ARRAY_REF(sa_type_name),
 };
+
+/* enum kernel_policy_op_names */
+
+static const char *kernel_policy_op_name[] = {
+	[0] = "KP_INVALID",
+#define S(E) [E] = #E
+	S(KP_ADD_OUTBOUND),
+	S(KP_REPLACE_OUTBOUND),
+	S(KP_DELETE_OUTBOUND),
+	S(KP_ADD_INBOUND),
+	S(KP_REPLACE_INBOUND),
+	S(KP_DELETE_INBOUND),
+#undef S
+};
+
+enum_names kernel_policy_op_names = {
+	0, elemsof(kernel_policy_op_name)-1,
+	ARRAY_REF(kernel_policy_op_name),
+	.en_prefix = "KP_",
+};
+
+/* */
 
 static const char *const perspective_name[] = {
 	[NO_PERSPECTIVE] = "NO_PERSPECTIVE",
@@ -427,7 +413,6 @@ static const enum_names *pluto_enum_names_checklist[] = {
 	&kern_interface_names,
 	&dpd_action_names,
 	&sd_action_names,
-	&timer_event_names,
 	&natt_method_names,
 	&routing_story,
 	&stf_status_names,
@@ -438,6 +423,7 @@ static const enum_names *pluto_enum_names_checklist[] = {
 	&v2_sa_type_names,
 	&perspective_names,
 	&sa_policy_bit_names,
+	&kernel_policy_op_names,
 };
 
 void init_pluto_constants(void) {

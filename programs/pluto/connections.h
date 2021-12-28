@@ -30,6 +30,8 @@
 #ifndef CONNECTIONS_H
 #define CONNECTIONS_H
 
+#include <limits.h>		/* for UINT_MAX */
+
 #include "fd.h"
 #include "id.h"    /* for struct id */
 #include "lmod.h"
@@ -40,7 +42,6 @@
 
 #include "defs.h"
 #include "proposals.h"
-#include "connection_db.h"		/* for co_serial_t */
 #include "hash_table.h"
 #include "diag.h"
 #include "ckaid.h"
@@ -53,6 +54,71 @@
 #include "reqid.h"
 #include "state.h"
 #include "whack.h"
+
+/*
+ * Per-connection unique ID.
+ *
+ * Define co_serial_t as an enum so that GCC 10 will detect and
+ * complain when code attempts to assign the wrong type.
+ *
+ * - an enum is always the size of <<signed int> or <<unsigned int>>
+ *   (presumably so that the size of <<enum foo f>> is always known)
+ *
+ * - an enum's sign can be signed or unsigned; specifying a UINT_MAX
+ *   value forces it to unsigned
+ */
+
+typedef enum { UNSET_CO_SERIAL = 0, MAX_CO_SERIAL = UINT_MAX, } co_serial_t;
+
+#define PRI_CO "$%u"
+#define pri_co(CO) ((CO))
+
+#define co_serial_is_unset(CO) ((CO) == UNSET_CO_SERIAL)
+#define co_serial_is_set(CO)   ((CO) != UNSET_CO_SERIAL)
+/* as in co_serial_cmp(L,>=,R); unset never matches */
+#define co_serial_cmp(L, OP, R) ((L) != UNSET_CO_SERIAL && \
+				 (R) != UNSET_CO_SERIAL && \
+				 (L) OP (R))
+
+/*
+ * Fast access to a connection.
+ */
+
+enum connection_hash_tables {
+	CONNECTION_SERIALNO_HASH_TABLE,
+	/* add tables here */
+	CONNECTION_HASH_TABLES_ROOF,
+};
+
+struct connection *connection_by_serialno(co_serial_t serialno);
+
+/*
+ * An extract of the original configuration information for
+ * the connection's end sent over by whack.
+ */
+
+enum left_right { LEFT_END, RIGHT_END, };
+
+struct config_end {
+	const char *leftright;
+	enum left_right end_index;
+	struct {
+		ip_subnet subnet;
+		ip_protoport protoport;
+	} client;
+	struct {
+		unsigned ikeport;
+	} host;
+};
+
+struct config {
+	chunk_t sec_label;
+
+	deltatime_t retransmit_interval; /* initial retransmit time, doubles each time */
+	deltatime_t retransmit_timeout; /* max time for one packet exchange attempt */
+
+	struct config_end end[2];
+};
 
 /* There are two kinds of connections:
  * - ISAKMP connections, between hosts (for IKE communication)
@@ -162,7 +228,6 @@ const char *str_policy_prio(policy_prio_t pp, policy_prio_buf *buf);
 struct host_pair;	/* opaque type */
 
 struct end {
-	const char *leftright;
 	struct id id;
 
 	enum keyword_host host_type;
@@ -178,16 +243,14 @@ struct end {
 
 	ip_selector client;
 
-	/* original information from whack */
-	struct {
-		struct {
-			ip_subnet subnet;
-			ip_protoport protoport;
-		} client;
-		struct {
-			unsigned ikeport;
-		} host;
-	} raw;
+	/*
+	 * An extract of the original configuration information for
+	 * the connection's end sent over by whack.
+	 *
+	 * Danger: for a connection instance, this point into the
+	 * parent connection.
+	 */
+	const struct config_end *config;
 
 	chunk_t sec_label;
 	bool key_from_DNS_on_demand;
@@ -275,7 +338,7 @@ struct ephemeral_variables {
 
 struct connection {
 	co_serial_t serialno;
-	co_serial_t serial_from;
+	co_serial_t serial_from; /* "0" when connection root */
 	char *name;
 	struct logger *logger;
 	enum ike_version ike_version;
@@ -299,8 +362,6 @@ struct connection {
 	bool vti_shared; /* should updown leave remote empty and not cleanup device on down */
 	struct pluto_xfrmi *xfrmi; /* pointer to possibly shared interface */
 
-	deltatime_t r_interval; /* initial retransmit time, doubles each time */
-	deltatime_t r_timeout; /* max time (in secs) for one packet exchange attempt */
 	reqid_t sa_reqid;
 	/*
 	 * XXX: this field is used by the kernel to remember the mode
@@ -356,7 +417,7 @@ struct connection {
 	struct ephemeral_variables temp_vars;
 
 	so_serial_t		/* state object serial number */
-		newest_isakmp_sa,
+		newest_ike_sa,
 		newest_ipsec_sa;
 
 	lmod_t extra_debugging;
@@ -395,8 +456,6 @@ struct connection {
 	struct host_pair *host_pair;
 	struct connection *hp_next;
 
-	struct connection *ac_next;	/* all connections list link */
-
 	enum send_ca_policy send_ca;
 	char *dnshostname;
 
@@ -409,7 +468,7 @@ struct connection {
 	uint32_t metric;	/* metric for tunnel routes */
 	uint16_t connmtu;	/* mtu for tunnel routes */
 	uint32_t statsval;	/* track what we have told statsd */
-	uint16_t nflog_group;	/* NFLOG group - 0 means disabled  */
+	uint16_t nflog_group;	/* NFLOG group - 0 means disabled */
 	msgid_t ike_window;     /* IKE v2 window size 7296#section-2.3 */
 
 	char *redirect_to;        /* RFC 5685 */
@@ -417,62 +476,66 @@ struct connection {
 
 	struct list_entry serialno_list_entry;
 	struct list_entry hash_table_entries[CONNECTION_HASH_TABLES_ROOF];
-};
 
-#define oriented(c) ((c).interface != NULL)
-extern bool orient(struct connection *c);
+	/*
+	 * An extract of the original configuration information for
+	 * the connection's end sent over by whack.  This pointer is
+	 * only valid in the root connection created from a whack
+	 * message.
+	 */
+	struct config *root_config;
+
+	/*
+	 * Pointers to the connection's original configuration values
+	 * as specified by whack.
+	 *
+	 * For a connection instance, these point into connection the
+	 * template.
+	 */
+	const struct config *config;
+	const struct config_end *local;
+	const struct config_end *remote;
+};
 
 extern bool same_peer_ids(const struct connection *c,
 			  const struct connection *d, const struct id *peers_id);
 
-/* Format the topology of a connection end, leaving out defaults.
- * Largest left end looks like: client === host : port [ host_id ] --- hop
- * Note: if that==NULL, skip nexthop
+/*
+ * Format the topology of a connection end, leaving out defaults.
+ * Largest left end looks like: client === host : port [ host_id ] ---
+ * hop Note: if that==NULL, skip nexthop
  */
-#define END_BUF (SUBNETTOT_BUF + ADDRTOT_BUF + IDTOA_BUF + ADDRTOT_BUF + 10)
-extern size_t format_end(char *buf, size_t buf_len,
-			 const struct end *this, const struct end *that,
-			 bool is_left, lset_t policy, bool filter_rnh);
+void jam_end(struct jambuf *buf, const struct end *this, const struct end *that,
+	     bool is_left, lset_t policy, bool filter_rnh);
 
 struct whack_message;   /* forward declaration of tag whack_msg */
-extern void add_connection(struct fd *whackfd, const struct whack_message *wm);
+extern void add_connection(const struct whack_message *wm, struct logger *logger);
 
 void update_ends_from_this_host_addr(struct end *this, struct end *that);
-extern void restart_connections_by_peer(struct connection *c);
+extern void restart_connections_by_peer(struct connection *c, struct logger *logger);
 extern void flush_revival(const struct connection *c);
 
-extern void initiate_ondemand(const ip_endpoint *our_client,
-			      const ip_endpoint *peer_client,
-			      bool held, bool background,
-			      const chunk_t sec_label,
-			      const char *why,
-			      struct logger *logger);
-
-extern void terminate_connection(const char *name, bool quiet,
-				 struct fd *whack);
-extern void release_connection(struct connection *c, bool relations, struct fd *whackfd);
-extern void delete_connection(struct connection *c, bool relations);
-extern void delete_connections_by_name(const char *name, bool strict,
-				       struct fd *whack);
+extern void terminate_connections_by_name(const char *name, bool quiet, struct logger *logger);
+extern void release_connection(struct connection *c, bool relations);
+extern void delete_connection(struct connection **cp, bool relations);
+extern void delete_connections_by_name(const char *name, bool strict, struct logger *logger);
 extern void delete_every_connection(void);
 struct connection *add_group_instance(struct connection *group,
-				      const ip_subnet *target,
+				      const ip_selector *target,
 				      uint8_t proto,
 				      uint16_t sport,
 				      uint16_t dport);
 
-extern void remove_group_instance(const struct connection *group,
-				  const char *name);
 extern struct connection *route_owner(struct connection *c,
 				      const struct spd_route *cur_spd,
 				      struct spd_route **srp,
 				      struct connection **erop,
 				      struct spd_route **esrp);
 
-extern struct connection *shunt_owner(const ip_subnet *ours,
-				      const ip_subnet *peers);
-extern void rekey_now(const char *name, enum sa_type sa_type, struct fd *whackfd,
-		      bool background);
+extern struct connection *shunt_owner(const ip_selector *ours,
+				      const ip_selector *peers);
+extern void rekey_now(const char *name, enum sa_type sa_type,
+		      bool background, struct logger *logger);
 
 #define remote_id_was_instantiated(c) \
 	( (c)->kind == CK_INSTANCE && \
@@ -483,22 +546,18 @@ struct state;   /* forward declaration of tag (defined in state.h) */
 
 extern struct connection *conn_by_name(const char *nm, bool strict);
 
-extern struct connection
-	*refine_host_connection(const struct state *st, const struct id *peer_id,
-			const struct id *tarzan_id,
-			bool initiator, lset_t auth_policy /* used by ikev1 */,
-			enum keyword_authby, bool *fromcert),
-	*find_client_connection(struct connection *c,
-			const ip_subnet *our_net,
-			const ip_subnet *peer_net,
-			const uint8_t our_protocol,
-			const uint16_t out_port,
-			const uint8_t peer_protocol,
-			const uint16_t peer_port);
+extern struct connection *refine_host_connection_on_responder(const struct state *st,
+							      const struct id *peer_id,
+							      const struct id *tarzan_id,
+							      lset_t auth_policy /* used by ikev1 */,
+							      enum keyword_authby, bool *fromcert);
+struct connection *find_v1_client_connection(struct connection *c,
+					     const ip_selector *local_client,
+					     const ip_selector *remote_client);
 struct connection *find_connection_for_clients(struct spd_route **srp,
 					       const ip_endpoint *our_client,
 					       const ip_endpoint *peer_client,
-					       chunk_t sec_label,
+					       shunk_t sec_label,
 					       struct logger *logger);
 
 /* instantiating routines */
@@ -507,7 +566,7 @@ struct alg_info;        /* forward declaration of tag (defined in alg_info.h) */
 
 extern struct connection *rw_instantiate(struct connection *c,
 					 const ip_address *peer_addr,
-					 const ip_subnet *peer_subnet,
+					 const ip_selector *peer_subnet,
 					 const struct id *peer_id);
 struct connection *oppo_instantiate(struct connection *c,
 				    const struct id *remote_id,
@@ -515,7 +574,8 @@ struct connection *oppo_instantiate(struct connection *c,
 				    const ip_address *remote_address);
 extern struct connection *instantiate(struct connection *c,
 				      const ip_address *peer_addr,
-				      const struct id *peer_id);
+				      const struct id *peer_id,
+				      shunk_t sec_label);
 
 struct connection *build_outgoing_opportunistic_connection(const ip_endpoint *our_client,
 							   const ip_endpoint *peer_client);
@@ -534,11 +594,11 @@ typedef struct {
 		 /*"["*/ 1 +
 		 /*<serialno>*/ 10 +
 		 /*"]"*/ 1 +
-		 /*<myclient*/SUBNETTOT_BUF +
+		 /*<myclient*/sizeof(subnet_buf) +
 		 /*"=== ..."*/ 7 +
-		 /*<peer>*/ ADDRTOT_BUF +
+		 /*<peer>*/sizeof(address_buf) +
 		 /*"==="*/ 3 +
-		 /*<peer_client>*/ SUBNETTOT_BUF +
+		 /*<peer_client>*/sizeof(subnet_buf) +
 		 /*"\0"*/ 1 +
 		 /*<cookie>*/ 1];
 } connection_buf;
@@ -556,8 +616,8 @@ extern void update_state_connection(struct state *st, struct connection *c);
  * either a %hold or an eroute for an instance iff
  * the template is a /32 -> /32.  This requires some special casing.
  */
-#define eclipsable(sr) (subnetishost(&(sr)->this.client) && \
-			subnetishost(&(sr)->that.client))
+#define eclipsable(sr) (selector_contains_one_address((sr)->this.client) && \
+			selector_contains_one_address((sr)->that.client))
 extern long eclipse_count;
 extern struct connection *eclipsed(const struct connection *c, struct spd_route ** /*OUT*/);
 
@@ -574,17 +634,17 @@ void connection_check_phase2(struct logger *logger);
 void init_connections(void);
 
 extern int foreach_connection_by_alias(const char *alias,
-				       struct fd *whackfd,
 				       int (*f)(struct connection *c,
-						struct fd *whackfd,
-						void *arg),
-				       void *arg);
+						void *arg, struct logger *logger),
+				       void *arg, struct logger *logger);
+
+/* -1: none found */
+extern int foreach_concrete_connection_by_name(const char *name,
+					       int (*f)(struct connection *c,
+							void *arg, struct logger *logger),
+					       void *arg, struct logger *logger);
 
 extern void unshare_connection_end(struct end *e);
-
-extern void liveness_clear_connection(struct connection *c, const char *v);
-
-extern void liveness_action(struct state *st);
 
 extern uint32_t calculate_sa_prio(const struct connection *c, bool oe_shunt);
 
@@ -592,8 +652,22 @@ so_serial_t get_newer_sa_from_connection(struct state *st);
 
 diag_t add_end_cert_and_preload_private_key(CERTCertificate *cert, struct end *dst_end,
 					    bool preserve_ca, struct logger *logger);
-extern void reread_cert_connections(struct fd *whackfd);
 
 ip_port end_host_port(const struct end *end, const struct end *other);
+
+/*
+ * For querying and iterating over the connection DB.
+ */
+
+struct connection_query {
+	where_t where;
+	/* internal */
+	struct list_entry *internal;
+	/* current query */
+	struct connection *c;
+};
+
+bool old2new_connection(struct connection_query *query);
+bool new2old_connection(struct connection_query *query);
 
 #endif

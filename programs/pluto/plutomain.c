@@ -65,7 +65,7 @@
 #include "ike_alg.h"
 #include "ikev2_redirect.h"
 #include "root_certs.h"		/* for init_root_certs() */
-#include "hostpair.h"		/* for init_host_pair() */
+#include "host_pair.h"		/* for init_host_pair() */
 #include "ikev1.h"		/* for init_ikev1() */
 #include "ikev2.h"		/* for init_ikev2() */
 #include "crypt_symkey.h"	/* for init_crypt_symkey() */
@@ -81,9 +81,7 @@
 # include <cap-ng.h>	/* from libcap-ng devel */
 #endif
 
-#ifdef HAVE_LABELED_IPSEC
-# include "security_selinux.h"
-#endif
+#include "labeled_ipsec.h"		/* for init_labeled_ipsec() */
 
 # include "pluto_sd.h"		/* for pluto_sd_init() */
 
@@ -109,7 +107,7 @@ bool in_main_thread(void)
 static char *rundir = NULL;
 char *pluto_listen = NULL;
 static bool fork_desired = USE_FORK || USE_DAEMON;
-static bool selftest_only = FALSE;
+static bool selftest_only = false;
 
 #ifdef FIPS_CHECK
 # include <fipscheck.h> /* from fipscheck devel */
@@ -122,7 +120,7 @@ static char *coredir;
 static char *conffile;
 static int pluto_nss_seedbits;
 static int nhelpers = -1;
-static bool do_dnssec = FALSE;
+static bool do_dnssec = false;
 static char *pluto_dnssec_rootfile = NULL;
 static char *pluto_dnssec_trusted = NULL;
 
@@ -134,9 +132,13 @@ static int ocsp_cache_size = OCSP_DEFAULT_CACHE_SIZE;
 static int ocsp_cache_min_age = OCSP_DEFAULT_CACHE_MIN_AGE;
 static int ocsp_cache_max_age = OCSP_DEFAULT_CACHE_MAX_AGE;
 
+static char *pluto_lock_filename = NULL;
+static bool pluto_lock_created = false;
+
 void free_pluto_main(void)
 {
 	/* Some values can be NULL if not specified as pluto argument */
+	pfree(pluto_lock_filename);
 	pfree(coredir);
 	pfree(conffile);
 	pfreeany(pluto_stats_binary);
@@ -159,7 +161,7 @@ static const char compile_time_interop_options[] = ""
 	" IKEv1"
 #endif
 #ifdef XFRM_SUPPORT
-	" XFRM(netkey)"
+	" XFRM"
 #endif
 #ifdef USE_XFRM_INTERFACE
 	" XFRMI"
@@ -191,9 +193,9 @@ static const char compile_time_interop_options[] = ""
 	" (IPsec profile)"
 #endif
 #ifdef USE_NSS_KDF
-        " (NSS-PRF)"
+	" (NSS-PRF)"
 #else
-        " (native-PRF)"
+	" (native-PRF)"
 #endif
 #ifdef USE_DNSSEC
 	" DNSSEC"
@@ -206,11 +208,7 @@ static const char compile_time_interop_options[] = ""
 #endif
 #ifdef HAVE_LABELED_IPSEC
 	" LABELED_IPSEC"
-#ifdef HAVE_OLD_SELINUX
-	" (OLD_SELINUX)"
-#else
 	" (SELINUX)"
-#endif
 #endif
 #ifdef HAVE_SECCOMP
 	" SECCOMP"
@@ -221,7 +219,7 @@ static const char compile_time_interop_options[] = ""
 #ifdef USE_LINUX_AUDIT
 	" LINUX_AUDIT"
 #endif
-#ifdef AUTH_HAVE_PAM
+#ifdef USE_PAM_AUTH
 	" AUTH_PAM"
 #endif
 #ifdef HAVE_NM
@@ -238,11 +236,6 @@ static const char compile_time_interop_options[] = ""
 #endif
 ;
 
-static char pluto_lock[sizeof(ctl_addr.sun_path)] =
-	DEFAULT_RUNDIR "/pluto.pid";
-
-static bool pluto_lock_created = FALSE;
-
 /* create lockfile, or die in the attempt */
 static int create_lock(struct logger *logger)
 {
@@ -255,7 +248,7 @@ static int create_lock(struct logger *logger)
 
 	unsigned attempt;
 	for (attempt = 0; attempt < 2; attempt++) {
-		int fd = open(pluto_lock, O_WRONLY | O_CREAT | O_EXCL | O_TRUNC,
+		int fd = open(pluto_lock_filename, O_WRONLY | O_CREAT | O_EXCL | O_TRUNC,
 			      S_IRUSR | S_IRGRP | S_IROTH);
 		if (fd >= 0) {
 			pluto_lock_created = true;
@@ -263,19 +256,20 @@ static int create_lock(struct logger *logger)
 		}
 		if (errno != EEXIST) {
 			fatal_errno(PLUTO_EXIT_LOCK_FAIL, logger, errno,
-				    "unable to create lock file \"%s\"", pluto_lock);
+				    "unable to create lock file \"%s\"", pluto_lock_filename);
 		}
 		if (fork_desired) {
 			fatal(PLUTO_EXIT_LOCK_FAIL, logger,
-			      "lock file \"%s\" already exists", pluto_lock);
+			      "lock file \"%s\" already exists", pluto_lock_filename);
 		}
 		/*
 		 * if we did not fork, then we don't really need the pid to
 		 * control, so wipe it
 		 */
-		if (unlink(pluto_lock) == -1) {
+		if (unlink(pluto_lock_filename) == -1) {
 			fatal_errno(PLUTO_EXIT_LOCK_FAIL, logger, errno,
-				    "lock file \"%s\" already exists and could not be removed", pluto_lock);
+				    "lock file \"%s\" already exists and could not be removed",
+				    pluto_lock_filename);
 		}
 		/*
 		 * lock file removed, try creating it
@@ -283,7 +277,7 @@ static int create_lock(struct logger *logger)
 		 */
 	}
 	fatal(PLUTO_EXIT_LOCK_FAIL, logger, "lock file \"%s\" could not be created after %u attempts",
-	      pluto_lock, attempt);
+	      pluto_lock_filename, attempt);
 }
 
 /*
@@ -310,7 +304,7 @@ void delete_lock(void)
 {
 	if (pluto_lock_created) {
 		delete_ctl_socket();
-		unlink(pluto_lock);	/* is noting failure useful? */
+		unlink(pluto_lock_filename);	/* is noting failure useful? */
 	}
 }
 
@@ -592,7 +586,7 @@ static void usage(FILE *stream)
 	for (opt = long_opts; opt->name != NULL; opt++) {
 		const char *nm = opt->name;
 		const char *meta = nm + strlen(nm) + 1;
-		bool force_nl = FALSE;
+		bool force_nl = false;
 		char chunk[sizeof(line) - 1];
 		int cw;
 
@@ -603,7 +597,7 @@ static void usage(FILE *stream)
 			/* ignore these entries */
 			break;
 		case '^':
-			force_nl = TRUE;
+			force_nl = true;
 			meta++;	/* eat ^ */
 			/* FALL THROUGH */
 		default:
@@ -638,7 +632,7 @@ static void set_dnssec_file_names (struct starter_config *cfg)
 		pfreeany(pluto_dnssec_rootfile);
 		set_cfg_string(&pluto_dnssec_rootfile,
 				cfg->setup.strings[KSF_PLUTO_DNSSEC_ROOTKEY_FILE]);
-	} else  {
+	} else {
 		/* unset the global one config file unset it */
 		pfreeany(pluto_dnssec_rootfile);
 		pluto_dnssec_rootfile = NULL;
@@ -665,14 +659,14 @@ int main(int argc, char **argv)
 	 * malloc() call, so scan for them here.
 	 *
 	 * - leak-detective is immutable, it must come before the
-         *   first malloc()
+	 *   first malloc()
 	 *
 	 * - efence-protect seems to be less strict, but enabling it
 	 *   early must be a good thing (TM) right
 	 */
 	for (int i = 1; i < argc; ++i) {
 		if (streq(argv[i], "--leak-detective"))
-			leak_detective = TRUE;
+			leak_detective = true;
 #ifdef USE_EFENCE
 		else if (streq(argv[i], "--efence-protect")) {
 			EF_PROTECT_BELOW = 1;
@@ -698,8 +692,8 @@ int main(int argc, char **argv)
 	 * actually do logging according to the methods desired, we set the
 	 * variables for those methods
 	 */
-	bool log_to_stderr_desired = FALSE;
-	bool log_to_file_desired = FALSE;
+	bool log_to_stderr_desired = false;
+	bool log_to_file_desired = false;
 
 	/*
 	 * Start with the program name logger.
@@ -714,6 +708,7 @@ int main(int argc, char **argv)
 #ifdef USE_DNSSEC
 	pluto_dnssec_rootfile = clone_str(DEFAULT_DNSSEC_ROOTKEY_FILE, "root.key file");
 #endif
+	pluto_lock_filename = clone_str(DEFAULT_RUNDIR "/pluto.pid", "lock file");
 
 	deltatime_t keep_alive = DELTATIME_INIT(0);
 
@@ -729,7 +724,8 @@ int main(int argc, char **argv)
 		 */
 		int longindex = -1;
 		int c = getopt_long(argc, argv, "", long_opts, &longindex);
-		if (c < 0) break;
+		if (c < 0)
+			break;
 
 		if (longindex >= 0) {
 			passert(c != '?' && c != ':'); /* no error */
@@ -847,16 +843,16 @@ int main(int argc, char **argv)
 			continue;
 
 		case '0':	/* --nofork*/
-			fork_desired = FALSE;
+			fork_desired = false;
 			continue;
 
 		case 'e':	/* --stderrlog */
-			log_to_stderr_desired = TRUE;
+			log_to_stderr_desired = true;
 			continue;
 
 		case 'g':	/* --logfile */
 			pluto_log_file = clone_str(optarg, "pluto_log_file");
-			log_to_file_desired = TRUE;
+			log_to_file_desired = true;
 			continue;
 #ifdef USE_DNSSEC
 		case OPT_DNSSEC_ROOTKEY_FILE:	/* --dnssec-rootkey-file */
@@ -873,23 +869,23 @@ int main(int argc, char **argv)
 #endif  /* USE_DNSSEC */
 
 		case 't':	/* --log-no-time */
-			log_param.log_with_timestamp = FALSE;
+			log_param.log_with_timestamp = false;
 			continue;
 
 		case '7':	/* --log-no-append */
-			log_append = FALSE;
+			log_append = false;
 			continue;
 
 		case '<':	/* --log-no-ip */
-			log_ip = FALSE;
+			log_ip = false;
 			continue;
 
 		case 'a':	/* --log-no-audit */
-			log_to_audit = FALSE;
+			log_to_audit = false;
 			continue;
 
 		case '8':	/* --drop-oppo-null */
-			pluto_drop_oppo_null = TRUE;
+			pluto_drop_oppo_null = true;
 			continue;
 
 		case '9':	/* --expire-shunt-interval <interval> */
@@ -903,7 +899,7 @@ int main(int argc, char **argv)
 		case 'L':	/* --listen ip_addr */
 		{
 			ip_address lip;
-			err_t e = ttoaddr_num(optarg, 0, AF_UNSPEC, &lip);
+			err_t e = ttoaddress_num(shunk1(optarg), NULL/*UNSPEC*/, &lip);
 
 			if (e != NULL) {
 				/*
@@ -969,7 +965,7 @@ int main(int argc, char **argv)
 		}
 
 		case 'r':	/* --crl-strict */
-			crl_strict = TRUE;
+			crl_strict = true;
 			continue;
 
 		case 'x':	/* --crlcheckinterval <seconds> */
@@ -982,11 +978,11 @@ int main(int argc, char **argv)
 		}
 
 		case 'o':
-			ocsp_strict = TRUE;
+			ocsp_strict = true;
 			continue;
 
 		case 'O':
-			ocsp_enable = TRUE;
+			ocsp_enable = true;
 			continue;
 
 		case 'Y':
@@ -1037,7 +1033,7 @@ int main(int argc, char **argv)
 		case 'B':	/* --ocsp-method get|post */
 			if (streq(optarg, "post")) {
 				ocsp_method = OCSP_METHOD_POST;
-				ocsp_post = TRUE;
+				ocsp_post = true;
 			} else {
 				if (streq(optarg, "get")) {
 					ocsp_method = OCSP_METHOD_GET;
@@ -1048,11 +1044,11 @@ int main(int argc, char **argv)
 			continue;
 
 		case 'u':	/* --uniqueids */
-			uniqueIDs = TRUE;
+			uniqueIDs = true;
 			continue;
 
 		case 'R':	/* --no-dnssec */
-			do_dnssec = FALSE;
+			do_dnssec = false;
 			continue;
 
 		case 'i':	/* --interface <ifname|ifaddr> */
@@ -1062,7 +1058,7 @@ int main(int argc, char **argv)
 			continue;
 
 		case '1':	/* --ike-socket-no-errqueue */
-			pluto_sock_errqueue = FALSE;
+			pluto_sock_errqueue = false;
 			continue;
 
 		case 'W':	/* --ike-socket-bufsize <bufsize> */
@@ -1077,11 +1073,11 @@ int main(int argc, char **argv)
 		}
 
 		case 'p':	/* --no-listen-udp */
-			pluto_listen_udp = FALSE;
+			pluto_listen_udp = false;
 			continue;
 
 		case 'm':	/* --listen-tcp */
-			pluto_listen_tcp = TRUE;
+			pluto_listen_tcp = true;
 			continue;
 
 		case 'b':	/* --rundir <path> */
@@ -1097,10 +1093,8 @@ int main(int argc, char **argv)
 				fatal_opt(longindex, logger, "--rundir argument is invalid for sun_path socket");
 			}
 
-			if (snprintf(pluto_lock, sizeof(pluto_lock),
-				     "%s/pluto.pid", optarg) == -1) {
-				fatal_opt(longindex, logger, "--rundir ctl_addr.sun_path is invalid for sun_path socket");
-			}
+			pfree(pluto_lock_filename);
+			pluto_lock_filename = alloc_printf("%s/pluto.pid", optarg);
 			pfreeany(rundir);
 			rundir = clone_str(optarg, "rundir");
 			continue;
@@ -1128,7 +1122,8 @@ int main(int argc, char **argv)
 		case 'y':	/* --global-redirect-to */
 		{
 			ip_address rip;
-			check_err(ttoaddr(optarg, 0, AF_UNSPEC, &rip), longindex, logger);
+			check_err(ttoaddress_dns(shunk1(optarg), NULL/*UNSPEC*/, &rip),
+				  longindex, logger);
 			set_global_redirect_dests(optarg);
 			llog(RC_LOG, logger,
 				    "all IKE_SA_INIT requests will from now on be redirected to: %s\n",
@@ -1160,10 +1155,10 @@ int main(int argc, char **argv)
 		}
 
 		case '5':	/* --selftest */
-			selftest_only = TRUE;
-			log_to_stderr_desired = TRUE;
-			log_param.log_with_timestamp = FALSE;
-			fork_desired = FALSE;
+			selftest_only = true;
+			log_to_stderr_desired = true;
+			log_param.log_with_timestamp = false;
+			fork_desired = false;
 			continue;
 
 		case '6':	/* --virtual-private */
@@ -1190,7 +1185,7 @@ int main(int argc, char **argv)
 #endif
 
 			if (pluto_log_file != NULL)
-				log_to_syslog = FALSE;
+				log_to_syslog = false;
 			/* plutofork= no longer supported via config file */
 			log_param.log_with_timestamp = cfg->setup.options[KBF_LOGTIME];
 			log_append = cfg->setup.options[KBF_LOGAPPEND];
@@ -1253,7 +1248,7 @@ int main(int argc, char **argv)
 #ifdef USE_DNSSEC
 			do_dnssec = cfg->setup.options[KBF_DO_DNSSEC];
 #else
-			do_dnssec = FALSE;
+			do_dnssec = false;
 #endif
 			/*
 			 * We don't check interfaces= here because that part
@@ -1453,9 +1448,9 @@ int main(int argc, char **argv)
 	/* select between logging methods */
 
 	if (log_to_stderr_desired || log_to_file_desired)
-		log_to_syslog = FALSE;
+		log_to_syslog = false;
 	if (!log_to_stderr_desired)
-		log_to_stderr = FALSE;
+		log_to_stderr = false;
 
 	/*
 	 * create control socket.
@@ -1473,7 +1468,7 @@ int main(int argc, char **argv)
 	/* If not suppressed, do daemon fork */
 	if (fork_desired) {
 #if USE_DAEMON
-		if (daemon(TRUE, TRUE) < 0) {
+		if (daemon(TRUE, true) < 0) {
 			fatal_errno(PLUTO_EXIT_FORK_FAIL, logger, "daemon failed");
 		}
 		/*
@@ -1713,7 +1708,7 @@ int main(int argc, char **argv)
 
 	llog(RC_LOG, logger, "NSS crypto [enabled]");
 
-#ifdef AUTH_HAVE_PAM
+#ifdef USE_PAM_AUTH
 	llog(RC_LOG, logger, "XAUTH PAM support [enabled]");
 #else
 	llog(RC_LOG, logger, "XAUTH PAM support [disabled]");
@@ -1744,7 +1739,7 @@ int main(int argc, char **argv)
 	init_root_certs();
 	init_secret(logger);
 #ifdef USE_IKEv1
-	init_ikev1();
+	init_ikev1(logger);
 #endif
 	init_ikev2();
 	init_states();
@@ -1769,9 +1764,7 @@ int main(int argc, char **argv)
 #if defined(LIBCURL) || defined(LIBLDAP)
 	start_crl_fetch_helper(logger);
 #endif
-#ifdef HAVE_LABELED_IPSEC
-	init_selinux(logger);
-#endif
+	init_labeled_ipsec(logger);
 #ifdef USE_SYSTEMD_WATCHDOG
 	pluto_sd_init(logger);
 #endif

@@ -6,9 +6,11 @@ west #
  ipsec start
 Redirecting to: [initsystem]
 west #
- /testing/pluto/bin/wait-until-pluto-started
+ ../../guestbin/wait-until-pluto-started
 west #
  ipsec whack --impair suppress-retransmits
+west #
+ ipsec whack --impair revival
 west #
  ipsec auto --add nss-cert-ocsp
 002 "nss-cert-ocsp": added IKEv2 connection
@@ -38,9 +40,11 @@ west #
  ipsec auto --up nss-cert-ocsp
 1v2 "nss-cert-ocsp" #1: initiating IKEv2 connection
 1v2 "nss-cert-ocsp" #1: sent IKE_SA_INIT request
-1v2 "nss-cert-ocsp" #1: sent IKE_AUTH request {auth=IKEv2 cipher=AES_GCM_16_256 integ=n/a prf=HMAC_SHA2_512 group=MODP2048}
-002 "nss-cert-ocsp" #1: IKE SA authentication request rejected by peer: AUTHENTICATION_FAILED
-036 "nss-cert-ocsp" #2: encountered fatal error in state STATE_PARENT_I2
+1v2 "nss-cert-ocsp" #1: sent IKE_AUTH request {cipher=AES_GCM_16_256 integ=n/a prf=HMAC_SHA2_512 group=MODP2048}
+003 "nss-cert-ocsp" #1: IKE SA authentication request rejected by peer: AUTHENTICATION_FAILED
+036 "nss-cert-ocsp" #1: encountered fatal error in state STATE_V2_PARENT_I2
+002 "nss-cert-ocsp" #1: deleting state (STATE_V2_PARENT_I2) and NOT sending notification
+002 "nss-cert-ocsp" #1: IMPAIR: skipping revival of connection that is supposed to remain up
 west #
  echo done
 done
@@ -49,17 +53,4 @@ west #
 west #
  grep -i -e "^[^|].*certificate revoked" /tmp/pluto.log
 west #
- ipsec stop
-Redirecting to: [initsystem]
-west #
- ipsec status
-whack: Pluto is not running (no "/run/pluto/pluto.ctl")
-west #
- grep '^leak' /tmp/pluto.log
-leak-detective enabled
-leak detective found no leaks
-west #
- ../bin/check-for-core.sh
-west #
- if [ -f /sbin/ausearch ]; then ausearch -r -m avc -ts recent ; fi
-
+ 

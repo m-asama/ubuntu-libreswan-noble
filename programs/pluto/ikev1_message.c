@@ -37,7 +37,7 @@ bool out_zero(size_t len, pb_stream *outs, const char *name)
 {
 	diag_t d = pbs_out_zero(outs, len, name);
 	if (d != NULL) {
-		log_diag(RC_LOG_SERIOUS, outs->outs_logger, &d, "%s", "");
+		llog_diag(RC_LOG_SERIOUS, outs->outs_logger, &d, "%s", "");
 		return false;
 	}
 
@@ -48,7 +48,7 @@ bool out_repeated_byte(uint8_t byte, size_t len, pb_stream *outs, const char *na
 {
 	diag_t d = pbs_out_repeated_byte(outs, byte, len, name);
 	if (d != NULL) {
-		log_diag(RC_LOG_SERIOUS, outs->outs_logger, &d, "%s", "");
+		llog_diag(RC_LOG_SERIOUS, outs->outs_logger, &d, "%s", "");
 		return false;
 	}
 
@@ -59,7 +59,7 @@ bool out_raw(const void *bytes, size_t len, pb_stream *outs, const char *name)
 {
 	diag_t d = pbs_out_raw(outs, bytes, len, name);
 	if (d != NULL) {
-		log_diag(RC_LOG_SERIOUS, outs->outs_logger, &d, "%s", "");
+		llog_diag(RC_LOG_SERIOUS, outs->outs_logger, &d, "%s", "");
 		return false;
 	}
 
@@ -91,8 +91,7 @@ notification_t accept_v1_nonce(struct logger *logger,
 			    name, IKEv1_MINIMUM_NONCE_SIZE, IKEv1_MAXIMUM_NONCE_SIZE);
 		return PAYLOAD_MALFORMED; /* ??? */
 	}
-	free_chunk_content(dest);
-	*dest = clone_hunk(pbs_in_left_as_shunk(nonce_pbs), "nonce");
+	replace_chunk(dest, clone_hunk(pbs_in_left_as_shunk(nonce_pbs), "nonce"));
 	passert(len == dest->len);
 	return NOTHING_WRONG;
 }
@@ -123,7 +122,7 @@ bool ikev1_justship_KE(struct logger *logger, chunk_t *g, pb_stream *outs)
 		/* Only used to test sending/receiving bogus g^x */
 		return ikev1_out_generic(&isakmp_keyex_desc, outs, &z) &&
 			out_repeated_byte(byte, g->len, &z, "fake g^x") &&
-			(close_output_pbs(&z), TRUE);
+			(close_output_pbs(&z), true);
 	}
 	}
 }

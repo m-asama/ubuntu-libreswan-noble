@@ -23,6 +23,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <limits.h> /* PATH_MAX */
+#include <errno.h>
 
 #include "sysdep.h"
 #include "constants.h"
@@ -39,8 +40,7 @@
 #include "whack.h"
 #include "ip_info.h"
 #include "ip_selector.h"
-
-#include <errno.h>
+#include "orient.h"
 
 /* Groups is a list of connections that are policy groups.
  * The list is updated as group connections are added and deleted.
@@ -65,7 +65,7 @@ static struct fg_groups *groups = NULL;
 struct fg_targets {
 	struct fg_targets *next;
 	struct fg_groups *group;
-	ip_subnet subnet;
+	ip_selector subnet;
 	uint8_t proto;
 	uint16_t sport;
 	uint16_t dport;
@@ -74,18 +74,28 @@ struct fg_targets {
 
 static struct fg_targets *targets = NULL;
 
+/*
+ * An old target has disappeared for a group: delete instance.
+ */
+static void remove_group_instance(const struct connection *group,
+				  const char *name, struct logger *logger)
+{
+	passert(group->kind == CK_GROUP);
+	delete_connections_by_name(name, false, logger);
+}
+
 /* subnetcmp compares the two ip_subnet values a and b.
  * It returns -1, 0, or +1 if a is, respectively,
  * less than, equal to, or greater than b.
  */
-static int subnetcmp(const ip_subnet *a, const ip_subnet *b)
+static int subnetcmp(const ip_selector a, const ip_selector b)
 {
 	int r;
 
-	ip_address neta = subnet_prefix(a);
-	ip_address maska = subnet_mask(a);
-	ip_address netb = subnet_prefix(b);
-	ip_address maskb = subnet_mask(b);
+	ip_address neta = selector_prefix(a);
+	ip_address maska = selector_prefix_mask(a);
+	ip_address netb = selector_prefix(b);
+	ip_address maskb = selector_prefix_mask(b);
 	r = addrcmp(&neta, &netb);
 	if (r == 0)
 		r = addrcmp(&maska, &maskb);
@@ -96,7 +106,7 @@ static void read_foodgroup(struct file_lex_position *oflp, struct fg_groups *g,
 			   struct fg_targets **new_targets)
 {
 	const char *fgn = g->connection->name;
-	const ip_subnet *lsn = &g->connection->spd.this.client;
+	const ip_selector *lsn = &g->connection->spd.this.client;
 	const struct lsw_conf_options *oco = lsw_init_options();
 	char *fg_path = alloc_printf("%s/%s", oco->policies_dir, fgn); /* must free */
 
@@ -121,11 +131,11 @@ static void read_foodgroup(struct file_lex_position *oflp, struct fg_groups *g,
 		}
 
 		/* address or address/mask */
-		ip_subnet sn;
+		ip_selector sn;
 		if (strchr(flp->tok, '/') == NULL) {
 			/* no /, so treat as /32 or V6 equivalent */
 			ip_address t;
-			err_t err = numeric_to_address(shunk1(flp->tok), NULL, &t);
+			err_t err = ttoaddress_num(shunk1(flp->tok), NULL, &t);
 			if (err != NULL) {
 				llog(RC_LOG_SERIOUS, flp->logger,
 					    "ignored, '%s' is not an address: %s",
@@ -133,10 +143,11 @@ static void read_foodgroup(struct file_lex_position *oflp, struct fg_groups *g,
 				flushline(flp, NULL/*shh*/);
 				continue;
 			}
-			sn = subnet_from_address(&t);
+			sn = selector_from_address(t);
 		} else {
 			const struct ip_info *afi = strchr(flp->tok, ':') == NULL ? &ipv4_info : &ipv6_info;
-			err_t err = ttosubnet(shunk1(flp->tok), afi, 'x', &sn, flp->logger);
+			ip_subnet snn;
+			err_t err = ttosubnet(shunk1(flp->tok), afi, 'x', &snn, flp->logger);
 			if (err != NULL) {
 				llog(RC_LOG_SERIOUS, flp->logger,
 					    "ignored, '%s' is not a subnet: %s",
@@ -144,9 +155,10 @@ static void read_foodgroup(struct file_lex_position *oflp, struct fg_groups *g,
 				flushline(flp, NULL/*shh*/);
 				continue;
 			}
+			sn = selector_from_subnet(snn);
 		}
 
-		const struct ip_info *type = subnet_type(&sn);
+		const struct ip_info *type = selector_type(&sn);
 		if (type == NULL) {
 			llog(RC_LOG_SERIOUS, flp->logger,
 				    "ignored, unsupported Address Family \"%s\"",
@@ -223,10 +235,9 @@ static void read_foodgroup(struct file_lex_position *oflp, struct fg_groups *g,
 				r = -1; /* end of list is infinite */
 				break;
 			}
-			r = subnetcmp(lsn,
-				      &(*pp)->group->connection->spd.this.client);
+			r = subnetcmp(*lsn, (*pp)->group->connection->spd.this.client);
 			if (r == 0) {
-				r = subnetcmp(&sn, &(*pp)->subnet);
+				r = subnetcmp(sn, (*pp)->subnet);
 			}
 			if (r != 0)
 				break;
@@ -243,9 +254,9 @@ static void read_foodgroup(struct file_lex_position *oflp, struct fg_groups *g,
 			subnet_buf dest;
 			llog(RC_LOG_SERIOUS, flp->logger,
 				    "subnet \"%s\", proto %d, sport %d dport %d, source %s, already \"%s\"",
-				    str_subnet(&sn, &dest),
+				    str_selector_subnet(&sn, &dest),
 				    proto, sport, dport,
-				    str_subnet(lsn, &source),
+				    str_selector_subnet(lsn, &source),
 				    (*pp)->group->connection->name);
 		} else {
 			struct fg_targets *f = alloc_thing(struct fg_targets,
@@ -279,7 +290,7 @@ void load_groups(struct logger *logger)
 
 	/* for each group, add config file targets into new_targets */
 	for (struct fg_groups *g = groups; g != NULL; g = g->next) {
-		if (oriented(*g->connection)) {
+		if (oriented(g->connection)) {
 			struct file_lex_position flp = {
 				.logger = logger,
 			};
@@ -333,10 +344,10 @@ void load_groups(struct logger *logger)
 				r = -1; /* no more new; next is old */
 			}
 			if (r == 0)
-				r = subnetcmp(&op->group->connection->spd.this.client,
-					      &np->group->connection->spd.this.client);
+				r = subnetcmp(op->group->connection->spd.this.client,
+					      np->group->connection->spd.this.client);
 			if (r == 0)
-				r = subnetcmp(&op->subnet, &np->subnet);
+				r = subnetcmp(op->subnet, np->subnet);
 			if (r == 0)
 				r = op->proto - np->proto;
 			if (r == 0)
@@ -357,7 +368,7 @@ void load_groups(struct logger *logger)
 				/* note: r>=0 || r<= 0: following cases overlap! */
 				if (r <= 0) {
 					remove_group_instance(op->group->connection,
-							      op->name);
+							      op->name, logger);
 					/* free old */
 					*opp = op->next;
 					pfree_target(&op);
@@ -366,7 +377,7 @@ void load_groups(struct logger *logger)
 					struct connection *g = np->group->connection;
 					/* XXX: something better? */
 					close_any(&g->logger->global_whackfd);
-					g->logger->global_whackfd = dup_any(logger->global_whackfd);
+					g->logger->global_whackfd = fd_dup(logger->global_whackfd, HERE);
 					struct connection *ng = add_group_instance(g, &np->subnet, np->proto,
 										   np->sport, np->dport);
 					/* XXX: something better? */
@@ -486,7 +497,7 @@ void delete_group(const struct connection *c)
 				/* remove *PP but advance first */
 				*pp = t->next;
 				remove_group_instance(t->group->connection,
-						      t->name);
+						      t->name, c->logger);
 				pfree_target(&t);
 				/* pp is ready for next iteration */
 			} else {

@@ -62,6 +62,71 @@
 
 #include "pluto_stats.h"
 
+static void dpd_clear_connection(struct connection *c, const char *v)
+{
+	/*
+	 * For CK_INSTANCE, delete_states_by_connection() will clear
+	 * Note that delete_states_by_connection changes c->kind but we need
+	 * to remember what it was to know if we still need to unroute after delete
+	 */
+	if (c->kind == CK_INSTANCE) {
+		delete_states_by_connection(c, /*relations?*/true);
+	} else {
+		flush_pending_by_connection(c); /* remove any partial negotiations that are failing */
+		delete_states_by_connection(c, /*relations?*/true);
+		dbg("%s: unrouting connection %s action - clearing",
+		    enum_name(&connection_kind_names, c->kind), v);
+		unroute_connection(c); /* --unroute */
+	}
+}
+
+static void dpd_action(struct state *tbd_st)
+{
+	/*
+	 * XXX: Danger! These connection calls, notably
+	 * restart_connections_by_peer(), can end up deleting TBD_ST
+	 *
+	 * So that the logger is valid after TBD_ST's been deleted,
+	 * create a clone of TBD_ST's logger and kill the TBD_ST
+	 * pointer.
+	 */
+	struct logger *logger = clone_logger(tbd_st->st_logger, HERE);
+	struct connection *c = tbd_st->st_connection;
+	const char *liveness_name = enum_name(&ike_version_liveness_names, tbd_st->st_ike_version);
+	passert(liveness_name != NULL);
+	tbd_st = NULL; /* kill TBD_ST; can no longer be trusted */
+
+	switch (c->dpd_action) {
+	case DPD_ACTION_CLEAR:
+		llog(RC_LOG, logger,
+		     "%s action - clearing connection kind %s",
+		     liveness_name, enum_name(&connection_kind_names, c->kind));
+		dpd_clear_connection(c, liveness_name);
+		break;
+
+	case DPD_ACTION_RESTART:
+		llog(RC_LOG, logger,
+		     "%s action - restarting all connections that share this peer",
+		     liveness_name);
+		restart_connections_by_peer(c, logger);
+		break;
+
+	case DPD_ACTION_HOLD:
+		llog(RC_LOG, logger,
+		     "%s action - putting connection into hold",
+		     liveness_name);
+		if (c->kind == CK_INSTANCE) {
+			dbg("%s warning dpdaction=hold on instance futile - will be deleted", liveness_name);
+		}
+		delete_states_by_connection(c, /*relations?*/true);
+		break;
+
+	default:
+		bad_case(c->dpd_action);
+	}
+	free_logger(&logger, HERE);
+}
+
 /*
  * Initialize RFC 3706 Dead Peer Detection
  *
@@ -200,8 +265,8 @@ static void dpd_outI(struct state *p1st, struct state *st, bool eroute_care,
 	}
 
 	/* If there is no IKE state, there can be no DPD */
-	pexpect(IS_ISAKMP_SA_ESTABLISHED(p1st->st_state));	/* ??? passert? */
-	if (!IS_ISAKMP_SA_ESTABLISHED(p1st->st_state)) {
+	pexpect(IS_V1_ISAKMP_SA_ESTABLISHED(p1st));	/* ??? passert? */
+	if (!IS_V1_ISAKMP_SA_ESTABLISHED(p1st)) {
 		dbg("DPD: no phase1 state, so no DPD");
 		return;
 	}
@@ -315,7 +380,7 @@ static void p1_dpd_outI1(struct state *p1st)
 	deltatime_t delay = p1st->st_connection->dpd_delay;
 	deltatime_t timeout = p1st->st_connection->dpd_timeout;
 
-	dpd_outI(p1st, p1st, TRUE, delay, timeout);
+	dpd_outI(p1st, p1st, true, delay, timeout);
 }
 
 static void p2_dpd_outI1(struct state *p2st)
@@ -325,12 +390,12 @@ static void p2_dpd_outI1(struct state *p2st)
 	deltatime_t timeout = p2st->st_connection->dpd_timeout;
 
 	st = find_phase1_state(p2st->st_connection,
-		ISAKMP_SA_ESTABLISHED_STATES);
+		V1_ISAKMP_SA_ESTABLISHED_STATES);
 
 	if (st == NULL) {
 		log_state(RC_LOG_SERIOUS, p2st,
 			  "DPD: could not find newest phase 1 state - initiating a new one");
-		liveness_action(p2st);
+		dpd_action(p2st);
 		return;
 	}
 
@@ -339,7 +404,7 @@ static void p2_dpd_outI1(struct state *p2st)
 		return;
 	}
 
-	dpd_outI(st, p2st, TRUE, delay, timeout);
+	dpd_outI(st, p2st, true, delay, timeout);
 }
 
 void dpd_event(struct state *st)
@@ -347,7 +412,7 @@ void dpd_event(struct state *st)
 	passert(st != NULL);
 
 
-	if (IS_PHASE1(st->st_state->kind) || IS_PHASE15(st->st_state->kind))
+	if (IS_V1_PHASE1(st->st_state->kind) || IS_V1_PHASE15(st->st_state->kind))
 		p1_dpd_outI1(st);
 	else
 		p2_dpd_outI1(st);
@@ -368,7 +433,7 @@ stf_status dpd_inI_outR(struct state *p1st,
 	monotime_t nw = mononow();
 	uint32_t seqno;
 
-	if (!IS_ISAKMP_SA_ESTABLISHED(p1st->st_state)) {
+	if (!IS_V1_ISAKMP_SA_ESTABLISHED(p1st)) {
 		log_state(RC_LOG_SERIOUS, p1st,
 			  "DPD: received R_U_THERE for unestablished ISKAMP SA");
 		return STF_IGNORE;
@@ -471,7 +536,7 @@ stf_status dpd_inR(struct state *p1st,
 {
 	uint32_t seqno;
 
-	if (!IS_ISAKMP_SA_ESTABLISHED(p1st->st_state)) {
+	if (!IS_V1_ISAKMP_SA_ESTABLISHED(p1st)) {
 		log_state(RC_LOG_SERIOUS, p1st,
 			  "DPD: received R_U_THERE_ACK for unestablished ISKAMP SA");
 		return STF_FAIL;
@@ -544,7 +609,8 @@ stf_status dpd_inR(struct state *p1st,
  * @param st A state structure that is fully negotiated
  * @return void
  */
+
 void dpd_timeout(struct state *st)
 {
-	liveness_action(st);
+	dpd_action(st);
 }

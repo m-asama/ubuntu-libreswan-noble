@@ -84,7 +84,7 @@ void linux_audit_init(int do_audit, struct logger *logger)
 			llog(RC_LOG_SERIOUS, logger,
 				    "Warning: kernel has no audit support");
 			close(audit_fd);
-			log_to_audit = FALSE;
+			log_to_audit = false;
 			return;
 		} else {
 			fatal_errno(PLUTO_EXIT_AUDIT_FAIL, logger, errno,
@@ -92,7 +92,7 @@ void linux_audit_init(int do_audit, struct logger *logger)
 		}
 	} else {
 		if (do_audit)
-			log_to_audit = TRUE;
+			log_to_audit = true;
 	}
 	close(audit_fd);
 	if (do_audit)
@@ -154,7 +154,7 @@ void linux_audit_conn(const struct state *st, enum linux_audit_kind op)
 	{
 		bool initiator = (st->st_ike_version == IKEv2 ? st->st_sa_role == SA_INITIATOR :
 #ifdef USE_IKEv1
-				  st->st_ike_version == IKEv1 ? IS_PHASE1_INIT(st->st_state) :
+				  st->st_ike_version == IKEv1 ? IS_V1_PHASE1_INIT(st->st_state) :
 #endif
 				  pexpect(false));
 		/* head */

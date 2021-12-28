@@ -18,14 +18,12 @@
 #include "log.h"
 #include "hash_table.h"
 
-const co_serial_t unset_co_serial;
-
 static struct hash_table connection_hash_tables[];
 
 static void jam_connection_serialno(struct jambuf *buf, const void *data)
 {
 	if (data == NULL) {
-		jam(buf, PRI_CO, 0UL);
+		jam(buf, PRI_CO, UNSET_CO_SERIAL);
 	} else {
 		const struct connection *c = data;
 		jam(buf, PRI_CO, pri_co(c->serialno));
@@ -75,11 +73,89 @@ struct connection *connection_by_serialno(co_serial_t serialno)
 	hash_t hash = connection_serialno_hasher(&serialno);
 	struct list_head *bucket = hash_table_bucket(&connection_hash_tables[CONNECTION_SERIALNO_HASH_TABLE], hash);
 	FOR_EACH_LIST_ENTRY_NEW2OLD(bucket, c) {
-		if (c->serialno.co == serialno.co) {
+		if (c->serialno == serialno) {
 			return c;
 		}
 	}
 	return NULL;
+}
+
+/*
+ * See also {new2old,old2new}_state()
+ */
+
+static struct list_head *query_head(struct connection_query *query)
+{
+	struct list_head *bucket = &connection_serialno_list_head;
+	dbg("FOR_EACH_CONNECTION_.... in "PRI_WHERE, pri_where(query->where));
+	return bucket;
+}
+
+static bool query_matches(struct connection *c UNUSED, struct connection_query *query UNUSED)
+{
+	return true; /* sure */
+}
+
+bool old2new_connection(struct connection_query *query)
+{
+#define ADV newer
+	if (query->internal == NULL) {
+		/*
+		 * Advance to first entry of the circular list (if the
+		 * list is entry it ends up back on HEAD which has no
+		 * data).
+		 */
+		query->internal = query_head(query)->head.ADV;
+	}
+	/* Walk list until an entry matches */
+	query->c = NULL;
+	for (struct list_entry *entry = query->internal;
+	     entry->data != NULL /* head has DATA == NULL */;
+	     entry = entry->ADV) {
+		struct connection *c = (struct connection *) entry->data;
+		if (query_matches(c, query)) {
+			/* save connection; but step off current entry */
+			query->internal = entry->ADV;
+			dbg("found "PRI_CO" for "PRI_WHERE,
+			    pri_co(c->serialno), pri_where(query->where));
+			query->c = c;
+			return true;
+		}
+	}
+	dbg("no match for "PRI_WHERE, pri_where(query->where));
+	return false;
+#undef ADV
+}
+
+bool new2old_connection(struct connection_query *query)
+{
+#define ADV older
+	if (query->internal == NULL) {
+		/*
+		 * Advance to first entry of the circular list (if the
+		 * list is entry it ends up back on HEAD which has no
+		 * data).
+		 */
+		query->internal = query_head(query)->head.ADV;
+	}
+	/* Walk list until an entry matches */
+	query->c = NULL;
+	for (struct list_entry *entry = query->internal;
+	     entry->data != NULL /* head has DATA == NULL */;
+	     entry = entry->ADV) {
+		struct connection *c = (struct connection *) entry->data;
+		if (query_matches(c, query)) {
+			/* save connection; but step off current entry */
+			query->internal = entry->ADV;
+			dbg("found "PRI_CO" for "PRI_WHERE,
+			    pri_co(c->serialno), pri_where(query->where));
+			query->c = c;
+			return true;
+		}
+	}
+	dbg("no match for "PRI_WHERE, pri_where(query->where));
+	return false;
+#undef ADV
 }
 
 /*
@@ -106,7 +182,7 @@ static struct hash_table connection_hash_tables[] = {
 static void add_connection_to_db(struct connection *c)
 {
 	dbg("Connection DB: adding connection \"%s\" "PRI_CO"", c->name, pri_co(c->serialno));
-	passert(c->serialno.co != 0);
+	passert(c->serialno != UNSET_CO_SERIAL);
 
 	/* serial NR list, entries are only added */
 	c->serialno_list_entry = list_entry(&connection_serialno_list_info, c);
@@ -124,8 +200,10 @@ static struct connection *finish_connection(struct connection *c, const char *na
 	c->logger = alloc_logger(c, &logger_connection_vec, where);
 	/* logger is GO! */
 	static co_serial_t connection_serialno;
+	/* first save old SERIALNO (0 for new connection) ... */
 	c->serial_from = c->serialno;
-	connection_serialno.co++;
+	/* ... then update to new value */
+	connection_serialno++;
 	c->serialno = connection_serialno;
 	add_connection_to_db(c);
 	return c;
@@ -133,13 +211,13 @@ static struct connection *finish_connection(struct connection *c, const char *na
 
 struct connection *alloc_connection(const char *name, where_t where)
 {
-	struct connection *c = alloc_thing(struct connection, where.func);
+	struct connection *c = alloc_thing(struct connection, where->func);
 	return finish_connection(c, name, where);
 }
 
 struct connection *clone_connection(const char *name, struct connection *t, where_t where)
 {
-	struct connection *c = clone_thing(*t, where.func);
+	struct connection *c = clone_thing(*t, where->func);
 	return finish_connection(c, name, where);
 }
 

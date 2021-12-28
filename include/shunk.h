@@ -24,7 +24,7 @@
 #include "err.h"
 
 /*
- * Think of shunk_t and shunk_t as opposite solutions to the same
+ * Think of shunk_t and chunk_t as opposite solutions to the same
  * problem - carving up streams of octets:
  *
  * shunk_t's buffer is constant making it good for manipulating static
@@ -54,6 +54,7 @@ extern const shunk_t empty_shunk;
 shunk_t shunk1(const char *ptr); /* strlen() implied */
 shunk_t shunk2(const void *ptr, int len);
 
+#define HUNK_AS_SHUNK(HUNK) ({ typeof(HUNK) h_ = (HUNK); shunk2(h_.ptr, h_.len); })
 #define THING_AS_SHUNK(THING) shunk2(&(THING), sizeof(THING))
 
 /* shunk[START..END) */
