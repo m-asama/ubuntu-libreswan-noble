@@ -1,3 +1,9 @@
+libreswan (4.5-2) unstable; urgency=medium
+
+  * Make ikev1-policy default to "drop"
+
+ -- Daniel Kahn Gillmor <dkg@fifthhorseman.net>  Fri, 07 Jan 2022 18:45:21 -0500
+
 libreswan (4.5-1) unstable; urgency=medium
 
   * New upstream release
