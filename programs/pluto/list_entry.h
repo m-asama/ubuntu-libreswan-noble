@@ -24,7 +24,22 @@
 struct list_info {
 	const char *name;
 	void (*jam)(struct jambuf *buf, const void *data);
+	ptrdiff_t offset;
 };
+
+#define LIST_INFO(STRUCT, FIELD, INFO, JAM)				\
+									\
+	static void jam_##INFO(struct jambuf *buf, const void *data)	\
+	{								\
+		const struct STRUCT *s = data;				\
+		JAM(buf, s);						\
+	}								\
+									\
+	static const struct list_info INFO = {				\
+		.name = #STRUCT " " #FIELD,				\
+		.jam = jam_##INFO,					\
+		.offset = offsetof(struct STRUCT, FIELD),		\
+	}
 
 /*
  * Double linked list entry.
@@ -49,9 +64,14 @@ struct list_info {
  * This could easily be changed if we needed heterogeneous lists.
  */
 
+enum chrono {
+	OLD2NEW, NEW2OLD,
+};
+
+#define CHRONO_ROOF 2
+
 struct list_entry {
-	struct list_entry *older;
-	struct list_entry *newer;
+	struct list_entry *next[CHRONO_ROOF];
 	void *data;
 	const struct list_info *info;
 };
@@ -69,14 +89,13 @@ struct list_head {
 	struct list_entry head;
 };
 
-struct list_entry list_entry(const struct list_info *info, void *data);
-#define INIT_LIST_HEAD(LIST_HEAD_PTR, LIST_INFO_PTR)		\
-	{							\
-		.head = {					\
-			.info = (LIST_INFO_PTR),		\
-			.older = &(LIST_HEAD_PTR)->head,	\
-			.newer = &(LIST_HEAD_PTR)->head,	\
-		},						\
+#define INIT_LIST_HEAD(LIST_HEAD_PTR, LIST_INFO_PTR)			\
+	{								\
+		.head = {						\
+			.info = (LIST_INFO_PTR),			\
+			.next[NEW2OLD] = &(LIST_HEAD_PTR)->head,	\
+			.next[OLD2NEW] = &(LIST_HEAD_PTR)->head,	\
+		},							\
 	}
 
 /*
@@ -87,6 +106,13 @@ struct list_entry list_entry(const struct list_info *info, void *data);
  *
  * These operations are O(1).
  */
+
+void init_list_entry(const struct list_info *info, void *data, struct list_entry *entry);
+
+#if 0
+struct list_entry *data_list_entry(const struct list_info *info, void *data);
+void *list_entry_data(const struct list_entry *entry);
+#endif
 
 bool detached_list_entry(const struct list_entry *entry);
 
@@ -108,20 +134,20 @@ void remove_list_entry(struct list_entry *entry);
 #define FOR_EACH_LIST_ENTRY_(HEAD, DATA, NEXT)				\
 									\
 	/* entry = either first entry or back at head */		\
-	for (struct list_entry *entry_ = (HEAD)->head.NEXT;		\
+	for (struct list_entry *entry_ = (HEAD)->head.next[NEXT];	\
 	     entry_ != NULL; entry_ = NULL)				\
 									\
 		/* DATA = ENTRY->data; ENTRY = ENTRY->NEXT */		\
 		for (DATA = (typeof(DATA))entry_->data,			\
-			     entry_ = entry_->NEXT;			\
+			     entry_ = entry_->next[NEXT];		\
 		     DATA != NULL;					\
 		     DATA = (typeof(DATA))entry_->data,			\
-			     entry_ = entry_->NEXT)
+			     entry_ = entry_->next[NEXT])
 
 #define FOR_EACH_LIST_ENTRY_OLD2NEW(HEAD, DATA)		\
-	FOR_EACH_LIST_ENTRY_(HEAD, DATA, newer)
+	FOR_EACH_LIST_ENTRY_(HEAD, DATA, OLD2NEW)
 
 #define FOR_EACH_LIST_ENTRY_NEW2OLD(HEAD, DATA)		\
-	FOR_EACH_LIST_ENTRY_(HEAD, DATA, older)
+	FOR_EACH_LIST_ENTRY_(HEAD, DATA, NEW2OLD)
 
 #endif

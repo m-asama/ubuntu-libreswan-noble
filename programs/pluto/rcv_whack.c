@@ -88,7 +88,6 @@
 #include "addresspool.h"
 
 #include "pluto_stats.h"
-#include "state_db.h"
 
 #include "nss_cert_reread.h"
 #include "send.h"			/* for impair: send_keepalive() */
@@ -119,8 +118,8 @@ static struct logger merge_loggers(struct state *st, bool background, struct log
 	loggers.global_whackfd = logger->global_whackfd;
 	if (!background) {
 		/* XXX: something better */
-		close_any(&st->st_logger->object_whackfd);
-		st->st_logger->object_whackfd = fd_dup(logger->global_whackfd, HERE);
+		fd_delref(&st->st_logger->object_whackfd);
+		st->st_logger->object_whackfd = fd_addref(logger->global_whackfd);
 	}
 	return loggers;
 }
@@ -212,8 +211,8 @@ static int whack_route_connection(struct connection *c,
 				  struct logger *logger)
 {
 	/* XXX: something better? */
-	close_any(&c->logger->global_whackfd);
-	c->logger->global_whackfd = fd_dup(logger->global_whackfd, HERE);
+	fd_delref(&c->logger->global_whackfd);
+	c->logger->global_whackfd = fd_addref(logger->global_whackfd);
 
 	if (!oriented(c)) {
 		/* XXX: why whack only? */
@@ -228,7 +227,7 @@ static int whack_route_connection(struct connection *c,
 	}
 
 	/* XXX: something better? */
-	close_any(&c->logger->global_whackfd);
+	fd_delref(&c->logger->global_whackfd);
 
 	return 1;
 }
@@ -528,8 +527,10 @@ static void whack_process(const struct whack_message *const m, struct show *s)
 		} else {
 			llog(LOG_STREAM, logger,
 			     "received whack to delete connection by user %s", m->name);
-			for_each_state(v1_delete_state_by_username, m->name,
-				       __func__);
+			struct state_filter sf = { .where = HERE, };
+			while (next_state_new2old(&sf)) {
+				v1_delete_state_by_username(sf.st, m->name);
+			}
 		}
 		dbg_whack(s, "stop: deleteuser '%s'", m->name == NULL ? "NULL" : m->name);
 	}
@@ -542,7 +543,10 @@ static void whack_process(const struct whack_message *const m, struct show *s)
 		} else {
 			llog(LOG_STREAM, logger,
 			     "received whack to delete connection by id %s", m->name);
-			for_each_state(delete_state_by_id_name, m->name, __func__);
+			struct state_filter sf = { .where = HERE, };
+			while (next_state_new2old(&sf)) {
+				delete_state_by_id_name(sf.st, m->name);
+			}
 		}
 		dbg_whack(s, "stop: deleteid '%s'", m->name == NULL ? "NULL" : m->name);
 	}
@@ -550,15 +554,15 @@ static void whack_process(const struct whack_message *const m, struct show *s)
 	if (m->whack_deletestate) {
 		dbg_whack(s, "start: deletestate #%lu", m->whack_deletestateno);
 		struct state *st =
-			state_with_serialno(m->whack_deletestateno);
+			state_by_serialno(m->whack_deletestateno);
 
 		if (st == NULL) {
 			llog(RC_UNKNOWN_NAME, logger, "no state #%lu to delete",
 			     m->whack_deletestateno);
 		} else {
-			/* needs an abstraction */
-			close_any(&st->st_logger->global_whackfd);
-			st->st_logger->global_whackfd = fd_dup(whackfd, HERE);
+			/* XXX: something better? */
+			fd_delref(&st->st_logger->global_whackfd);
+			st->st_logger->global_whackfd = fd_addref(whackfd);
 			log_state(LOG_STREAM/*not-whack*/, st,
 				  "received whack to delete %s state #%lu %s",
 				  enum_name(&ike_version_names, st->st_ike_version),
@@ -568,8 +572,8 @@ static void whack_process(const struct whack_message *const m, struct show *s)
 			if ((st->st_ike_version == IKEv2) && !IS_CHILD_SA(st)) {
 				log_state(LOG_STREAM/*not-whack*/, st,
 					  "Also deleting any corresponding CHILD_SAs");
-				delete_ike_family(pexpect_ike_sa(st),
-						  PROBABLY_SEND_DELETE);
+				struct ike_sa *ike = pexpect_ike_sa(st);
+				delete_ike_family(&ike, PROBABLY_SEND_DELETE);
 				st = NULL;
 				/* note: no md->st to clear */
 			} else {
@@ -599,7 +603,7 @@ static void whack_process(const struct whack_message *const m, struct show *s)
 		/*
 		 * we are redirecting all peers of one or all connections
 		 */
-		find_states_and_redirect(m->name, m->active_redirect_dests, logger);
+		find_and_active_redirect_states(m->name, m->active_redirect_dests, logger);
 		dbg_whack(s, "stop: active_redirect_dests '%s'", m->name == NULL ? "NULL" : m->name);
 	}
 
@@ -836,13 +840,14 @@ static void whack_process(const struct whack_message *const m, struct show *s)
 				  "need --listen before opportunistic initiation");
 		} else {
 			const ip_protocol *protocol = protocol_by_ipproto(m->oppo.ipproto);
-			ip_endpoint local = endpoint_from_address_protocol_port(m->oppo.local.address,
-										protocol,
-										m->oppo.local.port);
-			ip_endpoint remote = endpoint_from_address_protocol_port(m->oppo.remote.address,
-										 protocol,
-										 m->oppo.remote.port);
-			initiate_ondemand(&local, &remote,
+			ip_packet packet = packet_from_raw(HERE,
+							   address_type(&m->oppo.local.address),
+							   &m->oppo.local.address.bytes,
+							   &m->oppo.remote.address.bytes,
+							   protocol,
+							   m->oppo.local.port,
+							   m->oppo.remote.port);
+			initiate_ondemand(&packet,
 					  /*by_acquire*/false,
 					  /*background*/m->whack_async,
 					  null_shunk, logger);
@@ -995,21 +1000,24 @@ static void whack_process(const struct whack_message *const m, struct show *s)
 
 static void whack_handle(struct fd *whackfd, struct logger *whack_logger);
 
-void whack_handle_cb(evutil_socket_t fd, const short event UNUSED,
-		     void *arg UNUSED)
+void whack_handle_cb(int fd, void *arg UNUSED, struct logger *global_logger)
 {
 	threadtime_t start = threadtime_start();
 	{
-		struct logger global_logger[1] = { GLOBAL_LOGGER(null_fd), }; /*event-handler*/
 		struct fd *whackfd = fd_accept(fd, HERE, global_logger);
 		if (whackfd == NULL) {
 			/* already logged */
 			return;
 		}
 
-		struct logger whack_logger[1] = { GLOBAL_LOGGER(whackfd), }; /*event-handler*/
-		whack_handle(whackfd, whack_logger);
-		close_any(&whackfd);
+		/* XXX: something better? */
+		struct logger whack_logger = *global_logger;
+		whack_logger.global_whackfd = whackfd;
+		whack_logger.where = HERE;
+
+		whack_handle(whackfd, &whack_logger);
+
+		fd_delref(&whackfd);
 	}
 	threadtime_stop(&start, SOS_NOBODY, "whack");
 }

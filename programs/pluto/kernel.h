@@ -29,6 +29,7 @@
 #include "reqid.h"
 #include "connections.h"	/* for policy_prio_t et.al. */
 #include "ip_said.h"		/* for SA_AH et.al. */
+#include "ip_packet.h"
 
 struct sa_marks;
 struct spd_route;
@@ -48,25 +49,26 @@ extern bool can_do_IPcomp;  /* can system actually perform IPCOMP? */
  * limited to appropriate source and destination addresses.
  */
 
-enum kernel_policy_bits {
+enum kernel_policy_ops {
+	/* three bits */
+	KERNEL_POLICY_ADD = 1,
+	KERNEL_POLICY_DELETE = 2,
+	KERNEL_POLICY_REPLACE = 4,
+};
+
+enum kernel_policy_dir {
 	/* two bits */
-	KERNEL_POLICY_OP_ADD = 1,
-	KERNEL_POLICY_OP_DELETE = 2,
-	KERNEL_POLICY_OP_REPLACE = 3,
-	KERNEL_POLICY_OP_MASK = 3,
-	/* one bit */
-	KERNEL_POLICY_DIR_IN = 0,
-	KERNEL_POLICY_DIR_OUT = 4,
-	KERNEL_POLICY_DIR_MASK = 4,
+	KERNEL_POLICY_INBOUND = 8,
+	KERNEL_POLICY_OUTBOUND = 16,
 };
 
 enum kernel_policy_op {
-	KP_ADD_OUTBOUND =     (KERNEL_POLICY_OP_ADD    |KERNEL_POLICY_DIR_OUT),
-	KP_ADD_INBOUND =      (KERNEL_POLICY_OP_ADD    |KERNEL_POLICY_DIR_IN),
-	KP_DELETE_OUTBOUND =  (KERNEL_POLICY_OP_DELETE |KERNEL_POLICY_DIR_OUT),
-	KP_DELETE_INBOUND =   (KERNEL_POLICY_OP_DELETE |KERNEL_POLICY_DIR_IN),
-	KP_REPLACE_OUTBOUND = (KERNEL_POLICY_OP_REPLACE|KERNEL_POLICY_DIR_OUT),
-	KP_REPLACE_INBOUND =  (KERNEL_POLICY_OP_REPLACE|KERNEL_POLICY_DIR_IN),
+	KP_ADD_OUTBOUND =     (KERNEL_POLICY_ADD    |KERNEL_POLICY_OUTBOUND),
+	KP_ADD_INBOUND =      (KERNEL_POLICY_ADD    |KERNEL_POLICY_INBOUND),
+	KP_DELETE_OUTBOUND =  (KERNEL_POLICY_DELETE |KERNEL_POLICY_OUTBOUND),
+	KP_DELETE_INBOUND =   (KERNEL_POLICY_DELETE |KERNEL_POLICY_INBOUND),
+	KP_REPLACE_OUTBOUND = (KERNEL_POLICY_REPLACE|KERNEL_POLICY_OUTBOUND),
+	KP_REPLACE_INBOUND =  (KERNEL_POLICY_REPLACE|KERNEL_POLICY_INBOUND),
 };
 
 extern const struct enum_names kernel_policy_op_names;
@@ -136,7 +138,7 @@ enum encap_direction {
  * encapsulated (processed).  The rules are ordered inner-most to
  * outer-most (there's an implied -1 rule matching the actual packet).
  *
- * setkey(8) uses the term "rule" when refering to the tupple
+ * setkey(8) uses the term "rule" when referring to the tuple
  * protocol/mode/src-dst/level while ip-xfrm(8) uses TMPL to describe
  * something far more complex.
  *
@@ -150,14 +152,23 @@ struct encap_rule {
 };
 
 struct kernel_encap {
+	/*
+	 * The src/dst addresses of the encapsulated packets.
+	 *
+	 * XXX: should this include port/proto, or is that eimplied by
+	 * other fields?
+	 */
+	struct {
+		ip_address src;
+		ip_address dst;
+	} host;
 	const struct ip_protocol *inner_proto;	/*IPIP or ESP|AH */
 	enum encap_mode mode;
 	int outer; /* -1 when no rules; XXX: good idea? */
 	struct encap_rule rule[4]; /* AH+ESP+COMP+0 */
 };
 
-extern const struct kernel_encap esp_transport_kernel_encap;
-#define esp_transport_proto_info &esp_transport_kernel_encap /* XXX: TBD */
+extern const struct kernel_encap proto_encap_transport_esp;
 
 /*
  * How a packet flows through the kernel.
@@ -262,10 +273,6 @@ struct kernel_sa {
 	unsigned enckeylen;
 	unsigned char *enckey;
 
-	int outif;
-	IPsecSAref_t ref;
-	IPsecSAref_t ref_peer;
-
 	const struct ip_encap *encap_type;		/* ESP in TCP or UDP; or NULL */
 	ip_address *natt_oa;
 	const char *story;
@@ -284,13 +291,50 @@ struct raw_iface {
 	struct raw_iface *next;
 };
 
+/*
+ * What to do when there's a policy op returns the ENOENT response?
+ *
+ * The old test, which looked like this:
+ *
+ *	bool enoent_ok = (op == KP_DELETE_INBOUND ||
+ *			  (op == KP_DELETE_OUTBOUND && ntohl(cur_spi) == SPI_HOLD));
+ *
+ * but was too forgiving.  It hid bugs such as trying to delete the
+ * wrong policy.  Hopefully, over time these enums can go away:
+ *
+ * The biggest hack, IGNORE_FWD_INBOUND, gets around raw_policy() not
+ * being good at figuring out when a "fwd" is needed.  Suspect problem
+ * is with callers passing in dud parameters.
+ */
+
+enum what_about_inbound {
+	THIS_IS_NOT_INBOUND = 1,
+	IGNORE_FWD_INBOUND,
+	EXPECT_NO_INBOUND,
+	REPORT_NO_INBOUND,
+};
+
+#define what_about_inbound_name(E)					\
+	({								\
+		enum what_about_inbound e_ = E;				\
+		const char *n_ = "?";					\
+		switch (e_) {						\
+		case THIS_IS_NOT_INBOUND: n_ = "THIS_IS_NOT_INBOUND"; break; \
+		case IGNORE_FWD_INBOUND: n_ = "IGNORE_FWD_INBOUND"; break; \
+		case EXPECT_NO_INBOUND: n_ = "EXPECT_NO_INBOUND"; break; \
+		case REPORT_NO_INBOUND: n_ = "REPORT_NO_INBOUND"; break; \
+		}							\
+		n_;							\
+	})
+
 extern char *pluto_listen;	/* from --listen flag */
 
 struct kernel_ops {
-	enum kernel_interface type;
 	const char *kern_name;
+	const char **aliases;
 	bool overlap_supported;
 	bool sha2_truncbug_support;
+	bool esn_supported;
 	int replay_window;
 	int *async_fdp;
 	int *route_fdp;
@@ -301,14 +345,10 @@ struct kernel_ops {
 	void (*process_queue)(void);
 	void (*process_msg)(int, struct logger *);
 	bool (*raw_policy)(enum kernel_policy_op op,
-			   const ip_address *this_host,
+			   enum what_about_inbound what_about_inbound,
 			   const ip_selector *this_client,
-			   const ip_address *that_host,
 			   const ip_selector *that_client,
-			   ipsec_spi_t cur_spi,
-			   ipsec_spi_t new_spi,
-			   unsigned int transport_proto,
-			   enum eroute_type satype,
+			   enum shunt_policy shunt_policy,
 			   const struct kernel_encap *encap,
 			   deltatime_t use_lifetime,
 			   uint32_t sa_priority,
@@ -316,12 +356,6 @@ struct kernel_ops {
 			   const uint32_t xfrm_if_id,
 			   const shunk_t sec_label,
 			   struct logger *logger);
-	bool (*shunt_policy)(enum kernel_policy_op op,
-			     const struct connection *c,
-			     const struct spd_route *sr,
-			     enum routing_t rt_kind,
-			     const char *opname,
-			     struct logger *logger);
 	bool (*eroute_idle)(struct state *st, deltatime_t idle_max);	/* may mutate *st */
 	bool (*add_sa)(const struct kernel_sa *sa,
 		       bool replace,
@@ -345,7 +379,7 @@ struct kernel_ops {
 	void (*process_raw_ifaces)(struct raw_iface *rifaces, struct logger *logger);
 	bool (*exceptsocket)(int socketfd, int family, struct logger *logger);
 	err_t (*migrate_sa_check)(struct logger *);
-	bool (*migrate_sa)(struct state *st);
+	bool (*migrate_ipsec_sa)(struct child_sa *child);
 	void (*v6holes)(struct logger *logger);
 	bool (*poke_ipsec_policy_hole)(const struct iface_dev *ifd, int fd, struct logger *logger);
 	bool (*detect_offload)(const struct raw_iface *ifp, struct logger *logger);
@@ -363,12 +397,13 @@ extern int useful_mastno;
 #endif
 
 extern const struct kernel_ops *kernel_ops;
-#ifdef XFRM_SUPPORT
+#ifdef KERNEL_XFRM
 extern const struct kernel_ops xfrm_kernel_ops;
 #endif
-#ifdef BSD_KAME
+#ifdef KERNEL_BSDKAME
 extern const struct kernel_ops bsdkame_kernel_ops;
 #endif
+extern const struct kernel_ops *const kernel_stacks[];
 
 extern struct raw_iface *find_raw_ifaces6(struct logger *logger);
 
@@ -381,18 +416,6 @@ extern bool fmt_common_shell_out(char *buf, size_t blen,
 /* many bits reach in to use this, but maybe shouldn't */
 extern bool do_command(const struct connection *c, const struct spd_route *sr,
 		       const char *verb, struct state *st, struct logger *logger);
-
-/* information from /proc/net/ipsec_eroute */
-
-struct eroute_info {
-	unsigned long count;
-	ip_subnet ours;
-	ip_subnet peers;
-	ip_address dst;
-	ip_said said;
-	int transport_proto;
-	struct eroute_info *next;
-};
 
 /* bare (connectionless) shunt (eroute) table
  *
@@ -420,7 +443,6 @@ extern unsigned shunt_count(void);
 
 struct bare_shunt **bare_shunt_ptr(const ip_selector *ours,
 				   const ip_selector *peers,
-				   int transport_proto,
 				   const char *why);
 
 /* A netlink header defines EM_MAXRELSPIS, the max number of SAs in a group.
@@ -439,21 +461,19 @@ extern void migration_up(struct connection *c,  struct state *st);
 extern void migration_down(struct connection *c,  struct state *st);
 
 extern bool delete_bare_shunt(const ip_address *src, const ip_address *dst,
-			      int transport_proto, ipsec_spi_t shunt_spi,
-			      bool skip_xfrm_policy_delete,
+			      const struct ip_protocol *transport_proto,
+			      bool skip_policy_delete,
 			      const char *why, struct logger *logger);
 
-extern bool assign_holdpass(const struct connection *c,
-			struct spd_route *sr,
-			int transport_proto,
-			ipsec_spi_t negotiation_shunt,
-			const ip_address *src, const ip_address *dst);
+bool assign_holdpass(const struct connection *c,
+		     struct spd_route *sr,
+		     enum shunt_policy negotiation_shunt,
+		     const ip_packet *packet);
 
 extern bool orphan_holdpass(const struct connection *c, struct spd_route *sr,
-			    int transport_proto, ipsec_spi_t failure_shunt,
-			    struct logger *logger);
+			    enum shunt_policy failure_shunt, struct logger *logger);
 
-extern enum policy_spi shunt_policy_spi(const struct connection *c, bool prospective);
+extern enum policy_spi shunt_policy_spi(enum shunt_policy);
 
 struct state;   /* forward declaration of tag */
 extern ipsec_spi_t get_ipsec_spi(ipsec_spi_t avoid,
@@ -466,11 +486,12 @@ extern ipsec_spi_t get_my_cpi(const struct spd_route *sr, bool tunnel_mode,
 
 extern bool install_inbound_ipsec_sa(struct state *st);
 extern bool install_ipsec_sa(struct state *st, bool inbound_also);
-extern void delete_ipsec_sa(struct state *st);
+void delete_ipsec_sa(struct state *st);
+void delete_larval_ipsec_sa(struct state *st);
 
 extern bool was_eroute_idle(struct state *st, deltatime_t idle_max);
 extern bool get_sa_info(struct state *st, bool inbound, deltatime_t *ago /* OUTPUT */);
-extern bool migrate_ipsec_sa(struct state *st);
+extern bool migrate_ipsec_sa(struct child_sa *child);
 extern bool del_spi(ipsec_spi_t spi,
 		    const struct ip_protocol *proto,
 		    const ip_address *src,
@@ -495,17 +516,11 @@ void shutdown_kernel(struct logger *logger);
  * Simple rule: use a string literal.
  */
 extern void add_bare_shunt(const ip_selector *ours, const ip_selector *peers,
-			   int transport_proto, ipsec_spi_t shunt_spi,
+			   enum shunt_policy shunt_policy,
+			   co_serial_t from_serialno,
 			   const char *why, struct logger *logger);
 
-bool install_se_connection_policies(struct connection *c, struct logger *logger);
-
-bool shunt_policy(enum kernel_policy_op op,
-		  const struct connection *c,
-		  const struct spd_route *sr,
-		  enum routing_t rt_kind,
-		  const char *what,
-		  struct logger *logger);
+bool install_sec_label_connection_policies(struct connection *c, struct logger *logger);
 
 extern deltatime_t bare_shunt_interval;
 

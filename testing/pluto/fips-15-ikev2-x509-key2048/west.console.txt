@@ -1,10 +1,6 @@
 /testing/guestbin/swan-prep --x509 --x509name key2032
 Preparing X.509 files
 west #
- fipscheck
-usage: fipscheck [-s <hmac-suffix>] <paths-to-files>
-fips mode is off
-west #
  ipsec start
 Redirecting to: [initsystem]
 west #
@@ -16,9 +12,9 @@ west #
  echo "initdone"
 initdone
 west #
- ipsec whack --impair delete-on-retransmit
+ #  should get back authentication failed
 west #
- # should fail - our FIPS code requires 2048 minimum key
+ ipsec whack --impair suppress-retransmits
 west #
  ipsec auto --up westnet-eastnet-ikev2
 1v2 "westnet-eastnet-ikev2" #1: initiating IKEv2 connection

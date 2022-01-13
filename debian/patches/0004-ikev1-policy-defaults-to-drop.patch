@@ -11,9 +11,8 @@ ikev1-policy=accept to /etc/ipsec.conf.
  configs/d.ipsec.conf/ikev1-policy.xml | 7 ++++---
  include/ipsecconf/keywords.h          | 2 +-
  lib/libipsecconf/confread.c           | 1 +
- programs/pluto/plutomain.c            | 2 +-
  programs/pluto/server.c               | 5 -----
- 5 files changed, 7 insertions(+), 10 deletions(-)
+ 4 files changed, 6 insertions(+), 9 deletions(-)
 
 diff --git a/configs/d.ipsec.conf/ikev1-policy.xml b/configs/d.ipsec.conf/ikev1-policy.xml
 index 17d1747..3bd6702 100644
@@ -34,7 +33,7 @@ index 17d1747..3bd6702 100644
  for processing.
  </para>
 diff --git a/include/ipsecconf/keywords.h b/include/ipsecconf/keywords.h
-index c90dd63..a4bc37c 100644
+index 6608477..31b5192 100644
 --- a/include/ipsecconf/keywords.h
 +++ b/include/ipsecconf/keywords.h
 @@ -111,7 +111,7 @@ enum keyword_numeric_config_field {
@@ -47,35 +46,22 @@ index c90dd63..a4bc37c 100644
  };
  
 diff --git a/lib/libipsecconf/confread.c b/lib/libipsecconf/confread.c
-index c575680..40d43be 100644
+index 5b5aba7..68fbccf 100644
 --- a/lib/libipsecconf/confread.c
 +++ b/lib/libipsecconf/confread.c
 @@ -95,6 +95,7 @@ static void ipsecconf_default_values(struct starter_config *cfg)
  	/* Don't inflict BSI requirements on everyone */
  	SOPT(KBF_SEEDBITS, 0);
- 	SOPT(KBF_DROP_OPPO_NULL, FALSE);
+ 	SOPT(KBF_DROP_OPPO_NULL, false);
 +	SOPT(KBF_GLOBAL_IKEv1, GLOBAL_IKEv1_DROP);
  
  #ifdef HAVE_LABELED_IPSEC
  	SOPT(KBF_SECCTX, SECCTX);
-diff --git a/programs/pluto/plutomain.c b/programs/pluto/plutomain.c
-index a74ed66..f998655 100644
---- a/programs/pluto/plutomain.c
-+++ b/programs/pluto/plutomain.c
-@@ -1195,7 +1195,7 @@ int main(int argc, char **argv)
- 			pluto_ddos_mode = cfg->setup.options[KBF_DDOS_MODE];
- 			pluto_ikev1_pol = cfg->setup.options[KBF_GLOBAL_IKEv1];
- #ifndef USE_IKEv1
--			if (pluto_ikev1_pol != GLOBAL_IKEv1_ACCEPT) {
-+			if (pluto_ikev1_pol != GLOBAL_IKEv1_DROP) {
- 				llog(RC_LOG, logger, "ignoring ikev1-policy= as IKEv1 support is not compiled in. Incoming IKEv1 packets are silently dropped");
- 				pluto_ikev1_pol = GLOBAL_IKEv1_DROP;
- 			}
 diff --git a/programs/pluto/server.c b/programs/pluto/server.c
-index 61d8e16..a5874a6 100644
+index 665f0ed..448dbca 100644
 --- a/programs/pluto/server.c
 +++ b/programs/pluto/server.c
-@@ -189,12 +189,7 @@ bool pluto_listen_tcp = false;
+@@ -188,12 +188,7 @@ bool pluto_listen_tcp = false;
  enum ddos_mode pluto_ddos_mode = DDOS_AUTO; /* default to auto-detect */
  
  enum global_ikev1_policy pluto_ikev1_pol =

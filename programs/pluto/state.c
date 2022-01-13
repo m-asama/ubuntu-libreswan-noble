@@ -64,6 +64,7 @@
 #include "ikev1.h"		/* for send_v1_delete() */
 #include "ikev2_delete.h"	/* for record_v2_delete() */
 #include "orient.h"
+#include "ikev2_proposals.h"		/* for free_ikev2_proposal() */
 
 bool uniqueIDs = false;
 
@@ -130,8 +131,15 @@ void lswlog_finite_state(struct jambuf *buf, const struct finite_state *fs)
 		jam(buf, "%s:", fs->short_name);
 		jam(buf, " category: ");
 		jam_enum_short(buf, &state_category_names, fs->category);
-		/* no enum_name available? */
-		jam(buf, "; flags: "PRI_LSET, fs->flags);
+		switch (fs->ike_version) {
+		case IKEv1:
+			/* no enum_name available? */
+			jam(buf, "; v1.flags: "PRI_LSET, fs->v1.flags);
+			break;
+		case IKEv2:
+			jam(buf, "; v2.secured: %s", bool_str(fs->v2.secured));
+			break;
+		}
 	}
 }
 
@@ -411,15 +419,10 @@ struct child_sa *pexpect_child_sa(struct state *st)
 
 /*
  * Get a state object.
- * Caller must schedule an event for this object so that it doesn't leak.
- * Caller must insert_state().
+ *
+ * Caller must schedule an event for this object so that it doesn't
+ * leak.  Caller must add_db_state().
  */
-
-union sas {
-	struct child_sa child;
-	struct ike_sa ike;
-	struct state st;
-};
 
 static struct state *new_state(struct connection *c,
 			       const ike_spi_t ike_initiator_spi,
@@ -428,46 +431,45 @@ static struct state *new_state(struct connection *c,
 			       struct fd *whackfd,
 			       where_t where)
 {
-	static so_serial_t next_so = SOS_FIRST;
-	union sas sas = {
-		.st = {
-			.st_state = &state_undefined,
-			.st_serialno = next_so++,
-			.st_inception = realnow(),
-			.st_establishing_sa = sa_type,
-			.st_connection = c,
-			.st_ike_spis = {
-				.initiator = ike_initiator_spi,
-				.responder = ike_responder_spi,
-			},
-			.st_ah = {
-				.protocol = &ip_protocol_ah,
-			},
-			.st_esp = {
-				.protocol = &ip_protocol_esp,
-			},
-			.st_ipcomp = {
-				.protocol = &ip_protocol_comp,
-			},
-			.hidden_variables = {
-				.st_nat_oa = ipv4_info.address.any,
-				.st_natd = ipv4_info.address.any,
-			},
-		},
+	union sas {
+		struct child_sa child;
+		struct ike_sa ike;
+		struct state st;
 	};
-	union sas *sap = clone_thing(sas, "struct state");
+	union sas *sap = alloc_thing(union sas, "struct state");
 	passert(&sap->st == &sap->child.sa);
 	passert(&sap->st == &sap->ike.sa);
 	struct state *st = &sap->st;
 
-	passert(next_so > SOS_FIRST);   /* overflow can't happen! */
-
-	/* XXX: something better? Note: needs real ST */
+	/* Create the logger ASAP; needs real ST */
 	st->st_logger = alloc_logger(st, &logger_state_vec, where);
-	st->st_logger->object_whackfd = fd_dup(whackfd, where);
+	/* XXX: something better? */
+	st->st_logger->object_whackfd = fd_addref_where(whackfd, where);
+
+	/* Determine the serialno.  */
+	static so_serial_t state_serialno;
+	state_serialno++;
+	passert(state_serialno > 0); /* can't overflow */
+	st->st_serialno = state_serialno;
+
+	/* needed by jam_state_connection_serialno() */
+	st->st_connection = c;
+	init_db_state(st); /* hash called below */
+
+	st->st_state = &state_undefined;
+	st->st_inception = realnow();
+	st->st_establishing_sa = sa_type;
+	st->st_ike_spis.initiator = ike_initiator_spi;
+	st->st_ike_spis.responder = ike_responder_spi;
+	st->st_ah.protocol = &ip_protocol_ah;
+	st->st_esp.protocol = &ip_protocol_esp;
+	st->st_ipcomp.protocol = &ip_protocol_comp;
+	st->hidden_variables.st_nat_oa = ipv4_info.address.any;
+	st->hidden_variables.st_natd = ipv4_info.address.any;
 
 	dbg("creating state object #%lu at %p", st->st_serialno, (void *) st);
-	add_state_to_db(st);
+
+	add_db_state(st);
 	pstat_sa_started(st, sa_type);
 
 	return st;
@@ -508,6 +510,7 @@ struct ike_sa *new_v2_ike_state(struct connection *c,
 	set_v2_transition(&ike->sa, transition, HERE);
 	v2_msgid_init_ike(ike);
 	initialize_new_state(&ike->sa, policy, try);
+	event_schedule(EVENT_SA_DISCARD, EXCHANGE_TIMEOUT_DELAY, &ike->sa);
 	return ike;
 }
 
@@ -528,7 +531,7 @@ void init_states(void)
 	}
 }
 
-void delete_state_by_id_name(struct state *st, void *name)
+void delete_state_by_id_name(struct state *st, const char *name)
 {
 	struct connection *c = st->st_connection;
 
@@ -538,32 +541,22 @@ void delete_state_by_id_name(struct state *st, void *name)
 	id_buf thatidb;
 	const char *thatidbuf = str_id(&c->spd.that.id, &thatidb);
 	if (streq(thatidbuf, name)) {
-		delete_ike_family(pexpect_ike_sa(st), PROBABLY_SEND_DELETE);
-		/* note: no md->v1_st to clear */
+		struct ike_sa *ike = pexpect_ike_sa(st);
+		delete_ike_family(&ike, PROBABLY_SEND_DELETE);
 	}
 }
 
-void v1_delete_state_by_username(struct state *st, void *name)
+void v1_delete_state_by_username(struct state *st, const char *name)
 {
 	/* only support deleting ikev1 with XAUTH username */
 	if (st->st_ike_version == IKEv2)
 		return;
 
 	if (IS_IKE_SA(st) && streq(st->st_xauth_username, name)) {
-		delete_ike_family(pexpect_ike_sa(st), PROBABLY_SEND_DELETE);
+		struct ike_sa *ike = pexpect_ike_sa(st);
+		delete_ike_family(&ike, PROBABLY_SEND_DELETE);
 		/* note: no md->v1_st to clear */
 	}
-}
-
-/*
- * Find the state object with this serial number.  This allows state
- * object references that don't turn into dangerous dangling pointers:
- * reference a state by its serial number.  Returns NULL if there is
- * no such state.
- */
-struct state *state_with_serialno(so_serial_t sn)
-{
-	return state_by_serialno(sn);
 }
 
 /*
@@ -590,8 +583,8 @@ void release_any_whack(struct state *st, where_t where, const char *why)
 {
 	dbg("releasing #%lu's "PRI_FD" because %s",
 	    st->st_serialno, pri_fd(st->st_logger->object_whackfd), why);
-	close_any_fd(&st->st_logger->object_whackfd, where);
-	close_any_fd(&st->st_logger->global_whackfd, where);
+	fd_delref_where(&st->st_logger->object_whackfd, where);
+	fd_delref_where(&st->st_logger->global_whackfd, where);
 }
 
 void v2_expire_unused_ike_sa(struct ike_sa *ike)
@@ -720,16 +713,22 @@ static bool should_send_delete(const struct state *st)
 		break;
 	}
 
-	/*
-	 * PW: But this is valid for IKEv1, where it would need to start a
-	 * new IKE SA to send the delete notification ???
-	 */
 	switch (st->st_ike_version) {
 #ifdef USE_IKEv1
 	case IKEv1:
 		if (!IS_V1_ISAKMP_SA_ESTABLISHED(st) &&
 		    !IS_IPSEC_SA_ESTABLISHED(st)) {
 			dbg("%s: #%lu? no, IKEv1 SA in state %s is not established",
+			    __func__, st->st_serialno, st->st_state->name);
+			return false;
+		}
+		if (find_phase1_state(st->st_connection, V1_ISAKMP_SA_ESTABLISHED_STATES) == NULL) {
+			/*
+			 * PW: But this is valid for IKEv1, where it
+			 * would need to start a new IKE SA to send
+			 * the delete notification ???
+			 */
+			dbg("%s: #%lu? no, IKEv1 SA in state %s has no ISAKMP (Phase 1) SA",
 			    __func__, st->st_serialno, st->st_state->name);
 			return false;
 		}
@@ -742,7 +741,7 @@ static bool should_send_delete(const struct state *st)
 			    __func__, st->st_serialno, st->st_state->name);
 			return false;
 		}
-		if (IS_CHILD_SA(st) && state_with_serialno(st->st_clonedfrom) == NULL) {
+		if (IS_CHILD_SA(st) && state_by_serialno(st->st_clonedfrom) == NULL) {
 			/*
 			 * Without an IKE SA sending the notify isn't
 			 * possible.
@@ -797,14 +796,14 @@ static void send_delete(struct state *st)
 
 		/* XXX: something better? */
 		struct fd *ike_whack = ike->sa.st_logger->global_whackfd;
-		ike->sa.st_logger->global_whackfd = fd_dup(st->st_logger->global_whackfd, HERE);
+		ike->sa.st_logger->global_whackfd = fd_addref(st->st_logger->global_whackfd);
 
 		record_v2_delete(ike, st);
 		send_recorded_v2_message(ike, "delete notification",
 					 MESSAGE_REQUEST);
 
 		/* XXX: something better? */
-		close_any(&ike->sa.st_logger->global_whackfd);
+		fd_delref(&ike->sa.st_logger->global_whackfd);
 		ike->sa.st_logger->global_whackfd = ike_whack;
 
 		/*
@@ -835,23 +834,29 @@ static void delete_state_tail(struct state *st);
 /* delete a state object */
 void delete_state(struct state *st)
 {
+	/*
+	 * Where to log?  IKEv2 children don't send a delete
+	 * notification, it's their IKE SA.
+	 */
 	lset_t rc_flags;
 	if (st->st_ike_version == IKEv2 && IS_CHILD_SA(st)) {
 		rc_flags = DBGP(DBG_BASE) ? DEBUG_STREAM : LEMPTY;
 	} else {
-		/*
-		 * Don't log state and connection if it is the same as
-		 * the message prefix.
-		 */
 		rc_flags = RC_LOG;
 	}
+	/*
+	 * Use heuristics to predict the send-delete decision.
+	 */
 	if (rc_flags != LEMPTY) {
-		bool del_notify = !impair.send_no_delete && should_send_delete(st);
+		bool should_notify = should_send_delete(st);
+		bool will_notify = should_notify && !impair.send_no_delete;
+		const char *impair_notify = should_notify == will_notify ? "" : "IMPAIR: ";
 		deltatime_buf dtb;
-		log_state(rc_flags, st, "deleting state (%s) aged %ss and %ssending notification",
-			  st->st_state->name,
+		log_state(rc_flags, st,
+			  "%sdeleting state (%s) aged %ss and %ssending notification",
+			  impair_notify, st->st_state->name,
 			  str_deltatime(realtimediff(realnow(), st->st_inception), &dtb),
-			  del_notify ? "" : "NOT ");
+			  will_notify ? "" : "NOT ");
 	}
 
 	delete_state_tail(st);
@@ -910,14 +915,14 @@ void delete_state_tail(struct state *st)
 	    (st->st_state->kind == STATE_V2_PARENT_I1 ||
 	     st->st_state->kind == STATE_V2_PARENT_I2)) {
 		struct connection *c = st->st_connection;
-		ipsec_spi_t failure_shunt = shunt_policy_spi(c, FALSE /* failure_shunt */);
-		ipsec_spi_t nego_shunt = shunt_policy_spi(c, TRUE /* negotiation shunt */);
+		enum shunt_policy failure_shunt = c->config->failure_shunt;
+		enum shunt_policy nego_shunt = c->config->negotiation_shunt;
 
 		dbg("OE: delete_state orphaning hold with failureshunt %s (negotiation shunt would have been %s)",
-		    enum_name_short(&policy_spi_names, failure_shunt),
-		    enum_name_short(&policy_spi_names, nego_shunt));
+		    enum_name_short(&shunt_policy_names, failure_shunt),
+		    enum_name_short(&shunt_policy_names, nego_shunt));
 
-		if (!orphan_holdpass(c, &c->spd, c->spd.this.protocol, failure_shunt, st->st_logger)) {
+		if (!orphan_holdpass(c, &c->spd, failure_shunt, st->st_logger)) {
 			log_state(RC_LOG_SERIOUS, st, "orphan_holdpass() failure ignored");
 		}
 	}
@@ -1004,18 +1009,11 @@ void delete_state_tail(struct state *st)
 	free_chunk_content(&st->st_intermediate_packet_me);
 	free_chunk_content(&st->st_intermediate_packet_peer);
 
-	event_delete(EVENT_DPD, st);
-	event_delete(EVENT_v1_SEND_XAUTH, st);
-	event_delete(EVENT_v2_LIVENESS, st);
-	event_delete(EVENT_v2_ADDR_CHANGE, st);
-	event_delete(EVENT_v2_REKEY, st);
-	event_delete(EVENT_v2_REAUTH, st);
-
 	/* if there is a suspended state transition, disconnect us */
-	struct msg_digest *md = unsuspend_md(st);
+	struct msg_digest *md = unsuspend_any_md(st);
 	if (md != NULL) {
 		dbg("disconnecting state #%lu from md", st->st_serialno);
-		release_any_md(&md);
+		md_delref(&md);
 	}
 
 	if (should_send_delete(st)) {
@@ -1030,7 +1028,15 @@ void delete_state_tail(struct state *st)
 		send_delete(st);
 	}
 
-	delete_event(st); /* delete any pending timer event */
+	/* delete any pending timer event */
+	delete_state_event(&st->st_event, HERE);
+	delete_state_event(&st->st_retransmit_event, HERE);
+	delete_state_event(&st->st_v1_send_xauth_event, HERE);
+	delete_state_event(&st->st_v1_dpd_event, HERE);
+	delete_state_event(&st->st_v2_liveness_event, HERE);
+	delete_state_event(&st->st_v2_addr_change_event, HERE);
+	delete_state_event(&st->st_v2_refresh_event, HERE);
+	delete_state_event(&st->st_v2_lifetime_event, HERE);
 	clear_retransmits(st);
 
 	/*
@@ -1064,11 +1070,18 @@ void delete_state_tail(struct state *st)
 		}
 		break;
 	case IKEv2:
-		if (IS_CHILD_SA_ESTABLISHED(st) ||
-		    /* XXX: initator; regardless of state */
-		    (st->st_sa_role == SA_INITIATOR &&
-		     st->st_establishing_sa == IPSEC_SA)) {
+		if (IS_CHILD_SA_ESTABLISHED(st)) {
 			delete_ipsec_sa(st);
+		} else if (st->st_sa_role == SA_INITIATOR &&
+			   st->st_establishing_sa == IPSEC_SA) {
+			/*
+			 * XXX: so much for dreams of becoming an
+			 * established Child SA.
+			 *
+			 * This is overkill, just the outgoing SA
+			 * needs to be deleted.
+			 */
+			delete_larval_ipsec_sa(st);
 		}
 		break;
 	}
@@ -1092,31 +1105,13 @@ void delete_state_tail(struct state *st)
 	 */
 	binlog_fake_state(st, STATE_UNDEFINED);
 
-	/* XXX: hack to avoid reference counting iface_port. */
-	if (st->st_interface != NULL && IS_IKE_SA(st) &&
-	    st->st_serialno >= st->st_connection->newest_ike_sa) {
-		/*
-		 * XXX: don't try to delete the iface port of an old
-		 * TCP IKE SA.  Its replacement will have taken
-		 * ownership.  However, do delete a TCP IKE SA when it
-		 * looks like it is getting ready for a replace.
-		 */
-		if (st->st_interface->protocol == &ip_protocol_tcp) {
-			dbg("TCP: freeing interface; release instead?");
-			struct iface_endpoint **p = (void*)&st->st_interface; /* hack const */
-			/*
-			 * XXX: The state and the event loop are
-			 * sharing EVP.  This deletes both.
-			 */
-			free_any_iface_endpoint(p);
-		}
-	}
+	iface_endpoint_delref(&st->st_interface);
 
 	/*
 	 * Release stored IKE fragments. This is a union in st so only
 	 * call one!  XXX: should be a union???
 	 */
-	switch (st->st_connection->ike_version) {
+	switch (st->st_ike_version) {
 	case IKEv1:
 #ifdef USE_IKEv1
 		free_v1_message_queues(st);
@@ -1126,14 +1121,14 @@ void delete_state_tail(struct state *st)
 		free_v2_message_queues(st);
 		break;
 	default:
-		bad_case(st->st_connection->ike_version);
+		bad_case(st->st_ike_version);
 	}
 
 	/*
 	 * This, effectively,  deletes any ISAKMP SA that this state
 	 * represents - lookups for this state no longer work.
 	 */
-	del_state_from_db(st);
+	del_db_state(st, true/*valid*/);
 
 	/*
 	 * Break the STATE->CONNECTION link.  If CONNECTION is an
@@ -1154,7 +1149,6 @@ void delete_state_tail(struct state *st)
 				  st->st_logger->global_whackfd);
 
 	pexpect(st->st_connection == NULL);
-	st->st_interface = NULL;
 
 	v2_msgid_free(st);
 
@@ -1169,12 +1163,9 @@ void delete_state_tail(struct state *st)
 #endif
 	pubkey_delref(&st->st_peer_pubkey, HERE);
 
-	/*
-	 * Free the accepted proposal first, it points into the
-	 * proposals.
-	 */
-	free_ikev2_proposal(&st->st_accepted_ike_proposal);
-	free_ikev2_proposal(&st->st_accepted_esp_or_ah_proposal);
+	free_ikev2_proposals(&st->st_v2_create_child_sa_proposals);
+	free_ikev2_proposal(&st->st_v2_accepted_proposal);
+
 	/* helper may have its own ref */
 	dh_local_secret_delref(&st->st_dh_local_secret, HERE);
 
@@ -1265,56 +1256,14 @@ bool shared_phase1_connection(const struct connection *c)
 	if (serial_us == SOS_NOBODY)
 		return false;
 
-	dbg("FOR_EACH_STATE_... in %s", __func__);
-	struct state *st = NULL;
-	FOR_EACH_STATE_NEW2OLD(st) {
+	struct state_filter sf = { .where = HERE, };
+	while (next_state_new2old(&sf)) {
+		struct state *st = sf.st;
 		if (st->st_connection != c && st->st_clonedfrom == serial_us)
 			return true;
 	}
 
 	return false;
-}
-
-/*
- * delete all states that were created for a given connection,
- * additionally delete any states for which func(st, c)
- * returns true.
- */
-static void foreach_state_by_connection_func_delete(struct connection *c,
-						    bool (*comparefunc)(
-							    struct state *st,
-							    struct connection *c))
-{
-	/* this kludge avoids an n^2 algorithm */
-
-	/* We take two passes so that we delete any ISAKMP SAs last.
-	 * This allows Delete Notifications to be sent.
-	 * ?? We could probably double the performance by caching any
-	 * ISAKMP SA states found in the first pass, avoiding a second.
-	 */
-	for (int pass = 0; pass != 2; pass++) {
-		dbg("pass %d", pass);
-		dbg("FOR_EACH_STATE_... in %s", __func__);
-		struct state *this = NULL;
-		FOR_EACH_STATE_NEW2OLD(this) {
-			dbg("state #%lu", this->st_serialno);
-
-			/* on first pass, ignore established ISAKMP SA's */
-			if (pass == 0 &&
-			    (IS_V1_ISAKMP_SA_ESTABLISHED(this) ||
-			     IS_IKE_SA_ESTABLISHED(this))) {
-				continue;
-			}
-
-			/* call comparison function */
-			if ((*comparefunc)(this, c)) {
-				/* XXX: something better? */
-				close_any(&this->st_logger->global_whackfd);
-				this->st_logger->global_whackfd = fd_dup(c->logger->global_whackfd, HERE);
-				delete_state(this);
-			}
-		}
-	}
 }
 
 /*
@@ -1324,9 +1273,9 @@ static void foreach_state_by_connection_func_delete(struct connection *c,
 
 void delete_states_dead_interfaces(struct logger *logger)
 {
-	struct state *this = NULL;
-	dbg("FOR_EACH_STATE_... in %s", __func__);
-	FOR_EACH_STATE_NEW2OLD(this) {
+	struct state_filter sf = { .where = HERE, };
+	while (next_state_new2old(&sf)) {
+		struct state *this = sf.st;
 		if (this->st_interface &&
 		    this->st_interface->ip_dev->ifd_change == IFD_DELETE) {
 			char *id_vname = NULL;
@@ -1339,8 +1288,8 @@ void delete_states_dead_interfaces(struct logger *logger)
 				    "deleting lasting state #%lu on interface (%s) which is shutting down",
 				    this->st_serialno, id_vname);
 			/* XXX: better? */
-			close_any(&this->st_logger->global_whackfd);
-			this->st_logger->global_whackfd = fd_dup(logger->global_whackfd, HERE);
+			fd_delref(&this->st_logger->global_whackfd);
+			this->st_logger->global_whackfd = fd_addref(logger->global_whackfd);
 			delete_state(this);
 			/* note: no md->v1_st to clear */
 		}
@@ -1348,47 +1297,172 @@ void delete_states_dead_interfaces(struct logger *logger)
 }
 
 /*
- * delete all states that were created for a given connection.
- * if relations == TRUE, then also delete states that share
- * the same phase 1 SA.
+ * Delete all states that were created for a given connection.
+ *
+ * In addition to the currently established Child/IKE SAs, this will
+ * also clean up larval and dying State.
  */
 
-static bool same_phase1_sa(struct state *this,
-			   struct connection *c)
+static void delete_v1_states_by_connection_bottom_up(struct connection **cp,
+						     bool siblings)
 {
-	return this->st_connection == c;
-}
-
-static bool same_phase1_sa_relations(struct state *this,
-				     struct connection *c)
-{
-	so_serial_t parent_sa = c->newest_ike_sa;
-
-	return this->st_connection == c ||
-	       (parent_sa != SOS_NOBODY &&
-		this->st_clonedfrom == parent_sa);
-}
-
-void delete_states_by_connection(struct connection *c, bool relations)
-{
-	enum connection_kind ck = c->kind;
-
-	dbg("deleting states for connection - %s",
-	    relations ? "including all other IPsec SA's of this IKE SA" :
-	    "not including other IPsec SA's");
+	struct connection *c = (*cp);
+	struct fd *whackfd = c->logger->global_whackfd;
 
 	/*
-	 * save this connection's isakmp SA,
-	 * since it will get set to later SOS_NOBODY
+	 * Stop recursive calls trying to delete this connection by
+	 * flaging this connection as going away.
 	 */
-	if (ck == CK_INSTANCE)
+	enum connection_kind ck = c->kind;
+	if (ck == CK_INSTANCE) {
 		c->kind = CK_GOING_AWAY;
+	}
 
-	foreach_state_by_connection_func_delete(c, relations ? same_phase1_sa_relations : same_phase1_sa);
+	/*
+	 * IKEv1 needs children to be deleted before the parent;
+	 * otherwise the child has no way to send its delete message.
+	 */
 
-	const struct spd_route *sr;
+	/*
+	 * Pass 0: any siblings, assuming the connection is bound to a
+	 * parent.
+	 */
 
-	for (sr = &c->spd; sr != NULL; sr = sr->spd_next) {
+	struct ike_sa *ike = ike_sa_by_serialno(c->newest_ike_sa);
+	if (siblings && ike != NULL) {
+		struct state_filter sf = {
+			.ike = ike,
+			.where = HERE,
+		};
+		while (next_state_new2old(&sf)) {
+			struct state *st = sf.st;
+			dbg("pass 0: delete "PRI_SO" which is a sibling",
+			    st->st_serialno);
+			/* XXX: something better? */
+			fd_delref(&st->st_logger->global_whackfd);
+			st->st_logger->global_whackfd = fd_addref(whackfd);
+			delete_state(st);
+		}
+	}
+
+ 	/*
+	 * We take two passes so that we delete any ISAKMP SAs last.
+	 * This allows Delete Notifications to be sent.
+	 *
+	 * XXX: need to go through all states using the connection as,
+	 * in addition to .newest_ike_sa there could be larval or
+	 * dying states hanging around.
+	 */
+	for (int pass = 1; pass <= 2; pass++) {
+		struct state_filter sf = {
+			.connection_serialno = c->serialno,
+			.where = HERE,
+		};
+		while (next_state_new2old(&sf)) {
+			struct state *this = sf.st;
+			/* on first pass, ignore established ISAKMP SA's */
+			if (pass == 1 &&
+			    IS_V1_ISAKMP_SA_ESTABLISHED(this)) {
+				continue;
+			}
+			dbg("pass %d: delete "PRI_SO" which has connection",
+			    pass, this->st_serialno);
+			pexpect(this->st_connection == (*cp));
+			/* XXX: something better? */
+			fd_delref(&this->st_logger->global_whackfd);
+			this->st_logger->global_whackfd = fd_addref(whackfd);
+			delete_state(this);
+		}
+	}
+
+	if (ck == CK_INSTANCE) {
+		c->kind = ck;
+		/* already delt with relations above!?! */
+		delete_connection(cp);
+	}
+}
+
+static void delete_v2_states_by_connection_top_down(struct connection **cp)
+{
+	/*
+	 * Capture anything useful in the connection.
+	 *
+	 * From here on out, the pointer (*cp) can't be deferenced as
+	 * the connection may have been deleted.
+	 */
+
+	co_serial_t connection_serialno = (*cp)->serialno;
+	so_serial_t newest_ike_sa = (*cp)->newest_ike_sa;
+	so_serial_t newest_child_sa = (*cp)->newest_ipsec_sa;
+	struct fd *whackfd = fd_addref((*cp)->logger->global_whackfd); /* must delref */
+
+	/*
+	 * Stop recursive calls trying to delete this connection by
+	 * flaging this connection as going away.
+	 */
+
+	struct state *sa;
+	if (newest_ike_sa != SOS_NOBODY) {
+		sa = state_by_serialno(newest_ike_sa);
+		pexpect(sa != NULL);
+	} else if (newest_child_sa != SOS_NOBODY) {
+		/* IKEv1 children can be parents! */
+		sa = state_by_serialno(newest_child_sa);
+		pexpect(sa != NULL);
+	} else {
+		sa = NULL;
+	}
+
+	if (sa != NULL) {
+		pexpect(sa->st_connection == (*cp));
+		/* XXX: something better? */
+		fd_delref(&sa->st_logger->global_whackfd);
+		sa->st_logger->global_whackfd = fd_addref(whackfd);
+		delete_state(sa);
+	}
+
+	/*
+	 * Now clean up anything left behind.
+	 */
+	struct state_filter sf = {
+		.connection_serialno = connection_serialno,
+		.where = HERE,
+	};
+	while (next_state_new2old(&sf)) {
+		struct state *st = sf.st;
+		pexpect(st->st_connection == (*cp));
+		/* XXX: something better? */
+		fd_delref(&st->st_logger->global_whackfd);
+		st->st_logger->global_whackfd = fd_addref(whackfd);
+		delete_state(st);
+	}
+
+	fd_delref(&whackfd);
+}
+
+void delete_states_by_connection(struct connection **cp)
+{
+	connection_buf cb;
+	dbg("deleting all states for connection "PRI_CONNECTION,
+	    pri_connection((*cp), &cb));
+
+	enum connection_kind ck = (*cp)->kind;
+	co_serial_t connection_serialno = (*cp)->serialno;
+
+	switch ((*cp)->config->ike_version) {
+	case IKEv1: delete_v1_states_by_connection_bottom_up(cp, /*siblings*/false); break;
+	case IKEv2: delete_v2_states_by_connection_top_down(cp); break;
+	}
+
+	/* was (*cp) deleted? */
+	struct connection *c = connection_by_serialno(connection_serialno);
+	if (c == NULL) {
+		pexpect(ck == CK_INSTANCE);
+		*cp = NULL;
+		return;
+	}
+
+	for (const struct spd_route *sr = &c->spd; sr != NULL; sr = sr->spd_next) {
 		/*
 		 * these passerts are not true currently due to mobike.
 		 * Requires some re-implementation. Use pexpect for now.
@@ -1397,10 +1471,15 @@ void delete_states_by_connection(struct connection *c, bool relations)
 		pexpect(sr->routing != RT_ROUTED_TUNNEL);
 	}
 
-	if (ck == CK_INSTANCE) {
-		c->kind = ck;
-		delete_connection(&c, relations);
-	}
+}
+
+
+void delete_v1_states_by_connection_family(struct connection **cp)
+{
+	connection_buf cb;
+	dbg("deleting states including all other IPsec SA's of this IKE SA's connection "PRI_CONNECTION,
+	    pri_connection(*cp, &cb));
+	delete_v1_states_by_connection_bottom_up(cp, /*siblings?*/true);
 }
 
 /*
@@ -1417,9 +1496,9 @@ void delete_states_by_peer(const struct fd *whackfd, const ip_address *peer)
 
 	/* first restart the phase1s */
 	for (int ph1 = 0; ph1 < 2; ph1++) {
-		struct state *this;
-		dbg("FOR_EACH_STATE_... in %s", __func__);
-		FOR_EACH_STATE_NEW2OLD(this) {
+		struct state_filter sf = { .where = HERE, };
+		while (next_state_new2old(&sf)) {
+			struct state *this = sf.st;
 			const struct connection *c = this->st_connection;
 			endpoint_buf b;
 			dbg("comparing %s to %s",
@@ -1481,14 +1560,13 @@ static struct state *duplicate_state(struct connection *c,
 	nst->quirks = st->quirks;
 	nst->hidden_variables = st->hidden_variables;
 	nst->st_remote_endpoint = st->st_remote_endpoint;
-	pexpect_st_local_endpoint(st);
 	endpoint_buf eb;
 	dbg("#%lu setting local endpoint to %s from #%ld.st_localport "PRI_WHERE,
 	    nst->st_serialno,
 	    str_endpoint(&st->st_interface->local_endpoint, &eb),
 	    st->st_serialno,pri_where(HERE));
-	nst->st_interface = st->st_interface;
-	pexpect_st_local_endpoint(nst);
+	pexpect(nst->st_interface == NULL);
+	nst->st_interface = iface_endpoint_addref(st->st_interface);
 	nst->st_clonedfrom = st->st_serialno;
 	passert(nst->st_ike_version == st->st_ike_version);
 	nst->st_ikev2_anon = st->st_ikev2_anon;
@@ -1563,24 +1641,10 @@ struct child_sa *new_v2_child_state(struct connection *c,
 	struct child_sa *child = pexpect_child_sa(cst);
 	v2_msgid_init_child(ike, child);
 	change_state(&child->sa, kind);
-	const struct v2_state_transition *transition = child->sa.st_state->v2_transitions;
+	const struct v2_state_transition *transition = child->sa.st_state->v2.transitions;
 	set_v2_transition(&child->sa, transition, HERE);
 	binlog_refresh_state(&child->sa);
 	return child;
-}
-
-void for_each_state(void (*f)(struct state *, void *data), void *data,
-		    const char *func)
-{
-	dbg("FOR_EACH_STATE_... in %s (%s)", func, __func__);
-	struct state *st = NULL;
-	FOR_EACH_STATE_NEW2OLD(st) {
-		/*
-		 * Since OLD_STATE might be deleted by f();
-		 * save/restore using serialno.
-		 */
-		(*f)(st, data);
-	}
 }
 
 #ifdef USE_IKEv1
@@ -1765,9 +1829,9 @@ struct state *find_phase2_state_to_delete(const struct state *p1st,
 	struct state *bogusst = NULL;
 
 	*bogus = false;
-	dbg("FOR_EACH_STATE_... in %s", __func__);
-	struct state *st;
-	FOR_EACH_STATE_NEW2OLD(st) {
+	struct state_filter sf = { .where = HERE, };
+	while (next_state_new2old(&sf)) {
+		struct state *st = sf.st;
 		const struct connection *c = st->st_connection;
 		if (IS_IPSEC_SA_ESTABLISHED(st) &&
 		    p1c->host_pair == c->host_pair &&
@@ -1805,7 +1869,7 @@ bool ikev2_viable_parent(const struct ike_sa *ike)
 		return true;
 
 	monotime_t now = mononow();
-	const struct state_event *ev = ike->sa.st_event;
+	const struct state_event *ev = ike->sa.st_v2_lifetime_event;
 	deltatime_t lifetime = monotimediff(ev->ev_time, now);
 
 	if (deltatime_cmp(lifetime, >, PARENT_MIN_LIFE_DELAY) &&
@@ -1831,11 +1895,11 @@ struct state *find_phase1_state(const struct connection *c, lset_t ok_states)
 {
 	struct state *best = NULL;
 
-	dbg("FOR_EACH_STATE_... in %s", __func__);
-	struct state *st;
-	FOR_EACH_STATE_NEW2OLD(st) {
+	struct state_filter sf = { .where = HERE, };
+	while (next_state_new2old(&sf)) {
+		struct state *st = sf.st;
 		if (LHAS(ok_states, st->st_state->kind) &&
-		    c->ike_version == st->st_connection->ike_version &&
+		    c->config->ike_version == st->st_ike_version &&
 		    c->host_pair == st->st_connection->host_pair &&
 		    same_peer_ids(c, st->st_connection, NULL) &&
 		    endpoint_address_eq_address(st->st_remote_endpoint, c->spd.that.host_addr) &&
@@ -1852,9 +1916,9 @@ struct state *find_phase1_state(const struct connection *c, lset_t ok_states)
 void state_eroute_usage(const ip_selector *ours, const ip_selector *peers,
 			unsigned long count, monotime_t nw)
 {
-	dbg("FOR_EACH_STATE_... in %s", __func__);
-	struct state *st = NULL;
-	FOR_EACH_STATE_NEW2OLD(st) {
+	struct state_filter sf = { .where = HERE, };
+	while (next_state_new2old(&sf)) {
+		struct state *st = sf.st;
 		struct connection *c = st->st_connection;
 
 		/* XXX spd-enum */
@@ -1874,8 +1938,8 @@ void state_eroute_usage(const ip_selector *ours, const ip_selector *peers,
 		selector_buf ourst;
 		selector_buf hist;
 		DBG_log("unknown tunnel eroute %s -> %s found in scan",
-			str_selector(ours, &ourst),
-			str_selector(peers, &hist));
+			str_selector_subnet_port(ours, &ourst),
+			str_selector_subnet_port(peers, &hist));
 	}
 }
 
@@ -1962,10 +2026,10 @@ static void show_state(struct show *s, struct state *st, const monotime_t now)
 		jam(buf, "#%lu: ", st->st_serialno);
 		jam_connection(buf, c);
 		jam(buf, ":%u", endpoint_hport(st->st_remote_endpoint));
-		if (st->st_interface->protocol == &ip_protocol_tcp) {
+		if (st->st_interface->io->protocol == &ip_protocol_tcp) {
 			jam(buf, "(tcp)");
 		}
-		jam(buf, " %s (%s)", st->st_state->name, st->st_state->story);
+		jam(buf, " %s (%s);", st->st_state->name, st->st_state->story);
 
 		/*
 		 * Hunt and peck for events (needs fixing).
@@ -1973,48 +2037,53 @@ static void show_state(struct show *s, struct state *st, const monotime_t now)
 		 * XXX: use two loops as a hack to avoid short term
 		 * output churn.  This entire function needs an
 		 * update, start listing all events then.
-		 *
-		 * Should sort the events in time order.
-		 *
 		 */
-		FOR_EACH_THING(liveness, st->st_retransmit_event, NULL) {
-			/* show all */
-			if (liveness != NULL) {
-				jam(buf, "; ");
-				jam_enum_short(buf, &event_type_names, liveness->ev_type);
-				intmax_t delta = deltasecs(monotimediff(liveness->ev_time, now));
-				jam(buf, " in %jds", delta);
+		const struct state_event *events[] = {
+			st->st_event,
+			st->st_retransmit_event,
+			st->st_v1_send_xauth_event,
+			st->st_v2_liveness_event,
+			st->st_v2_addr_change_event,
+			st->st_v2_refresh_event,
+			st->st_v2_lifetime_event,
+		};
+		/* remove NULLs */
+		unsigned nr_events = 0;
+		FOR_EACH_ELEMENT(events, event) {
+			if (*event != NULL) {
+				events[nr_events] = *event;
+				nr_events++;
 			}
 		}
-		FOR_EACH_THING(liveness, st->st_v2_rekey_event, st->st_event) {
-			/* show first */
-			if (liveness != NULL) {
-				jam(buf, "; ");
-				jam_enum_short(buf, &event_type_names, liveness->ev_type);
-				intmax_t delta = deltasecs(monotimediff(liveness->ev_time, now));
-				jam(buf, " in %jds", delta);
-				break;
-			}
+		/* sort */
+		state_event_sort(events, nr_events);
+		/* and log */
+		for (const struct state_event **event = events; event < events+nr_events; event++) {
+			jam_string(buf, " ");
+			jam_enum_short(buf, &event_type_names, (*event)->ev_type);
+			intmax_t delta = deltasecs(monotimediff((*event)->ev_time, now));
+			jam(buf, " in %jds;", delta);
 		}
 
-		if (c->newest_ike_sa == st->st_serialno) {
-			jam(buf, "; newest ISAKMP");
-		}
-
-		if (c->newest_ipsec_sa == st->st_serialno) {
-			jam(buf, "; newest IPSEC");
+		if (c->newest_ike_sa == st->st_serialno ||
+		    c->newest_ipsec_sa == st->st_serialno) {
+			jam(buf, " newest;");
 		}
 
 		/* XXX spd-enum */ /* XXX: huh? */
 		if (c->spd.eroute_owner == st->st_serialno) {
-			jam(buf, "; eroute owner");
+			jam(buf, " eroute owner;");
 		}
 
 		if (IS_IPSEC_SA_ESTABLISHED(st)) {
-			jam(buf, "; isakmp#%lu", st->st_clonedfrom);
+			enum_buf eb;
+			jam(buf, " %s "PRI_SO";",
+			    str_enum(&ike_version_parent_sa_names, st->st_ike_version, &eb),
+			    pri_so(st->st_clonedfrom));
 		} else if (st->hidden_variables.st_peer_supports_dpd) {
 			/* ??? why is printing -1 better than 0? */
-			jam(buf, "; lastdpd=%jds(seq in:%u out:%u)",
+			/* XXX: because config uses -1 for disabled? */
+			jam(buf, " lastdpd=%jds(seq in:%u out:%u);",
 			    !is_monotime_epoch(st->st_last_dpd) ?
 			    deltasecs(monotimediff(mononow(), st->st_last_dpd)) : (intmax_t)-1,
 			    st->st_dpd_seqno,
@@ -2022,26 +2091,26 @@ static void show_state(struct show *s, struct state *st, const monotime_t now)
 		} else if (dpd_active_locally(st) && (st->st_ike_version == IKEv2)) {
 			/* stats are on parent sa */
 			if (IS_CHILD_SA(st)) {
-				struct state *pst = state_with_serialno(st->st_clonedfrom);
+				struct state *pst = state_by_serialno(st->st_clonedfrom);
 				if (pst != NULL) {
-					jam(buf, "; lastlive=%jds",
+					jam(buf, " lastlive=%jds;",
 					    !is_monotime_epoch(pst->st_v2_last_liveness) ?
 					    deltasecs(monotimediff(mononow(), pst->st_v2_last_liveness)) :
 					    0);
 				}
 			}
 		} else if (st->st_ike_version == IKEv1) {
-			jam(buf, "; nodpd");
+			jam(buf, " nodpd;");
 		}
 
-		if (st->st_offloaded_task != NULL && !st->st_v1_offloaded_task_in_background) {
-			jam(buf, "; crypto_calculating");
+		if (st->st_offloaded_task != NULL &&
+		    !st->st_offloaded_task_in_background) {
+			jam(buf, " crypto_calculating;");
 		} else if (st->st_suspended_md != NULL) {
-			jam(buf, "; crypto/dns-lookup");
+			jam(buf, " crypto/dns-lookup;");
 		} else {
-			jam(buf, "; idle");
+			jam(buf, " idle;");
 		}
-		jam(buf, ";");
 	}
 }
 
@@ -2099,7 +2168,7 @@ static void show_established_child_details(struct show *s, struct state *st)
 				 &ip_protocol_comp,
 				 st->st_ipcomp.our_spi);
 		}
-#if defined(XFRM_SUPPORT)
+#if defined(KERNEL_XFRM)
 		if (st->st_ah.attrs.mode == ENCAPSULATION_MODE_TUNNEL ||
 		    st->st_esp.attrs.mode == ENCAPSULATION_MODE_TUNNEL ||
 		    st->st_ipcomp.attrs.mode == ENCAPSULATION_MODE_TUNNEL) {
@@ -2217,14 +2286,13 @@ static int state_compare_connection(const void *a, const void *b)
  * Caller is responsible for freeing the structure.
  */
 static struct state **sort_states(int (*sort_fn)(const void *, const void *),
-				  const char *func)
+				  where_t where)
 {
 	/* COUNT the number of states. */
 	int count = 0;
 	{
-		dbg("FOR_EACH_STATE_... in %s (%s)", func, __func__);
-		struct state *st;
-		FOR_EACH_STATE_NEW2OLD(st) {
+		struct state_filter sf = { .where = where, };
+		while (next_state_new2old(&sf)) {
 			count++;
 		}
 	}
@@ -2240,9 +2308,9 @@ static struct state **sort_states(int (*sort_fn)(const void *, const void *),
 	{
 		int p = 0;
 
-		dbg("FOR_EACH_STATE_... in %s", __func__);
-		struct state *st;
-		FOR_EACH_STATE_NEW2OLD(st) {
+		struct state_filter sf = { .where = where, };
+		while (next_state_new2old(&sf)) {
+			struct state *st = sf.st;
 			passert(st != NULL);
 			array[p++] = st;
 		}
@@ -2272,8 +2340,7 @@ static int show_newest_state_traffic(struct connection *c,
 void show_traffic_status(struct show *s, const char *name)
 {
 	if (name == NULL) {
-		struct state **array = sort_states(state_compare_serial,
-						   __func__);
+		struct state **array = sort_states(state_compare_serial, HERE);
 
 		/* now print sorted results */
 		if (array != NULL) {
@@ -2331,8 +2398,7 @@ void show_brief_status(struct show *s)
 void show_states(struct show *s)
 {
 	show_separator(s);
-	struct state **array = sort_states(state_compare_connection,
-					   __func__);
+	struct state **array = sort_states(state_compare_connection, HERE);
 
 	if (array != NULL) {
 		monotime_t now = mononow();
@@ -2370,9 +2436,9 @@ void find_my_cpi_gap(cpi_t *latest_cpi, cpi_t *first_busy_cpi)
 
 startover:
 	closest = ~0;   /* not close at all */
-	dbg("FOR_EACH_STATE_... in %s", __func__);
-	struct state *st;
-	FOR_EACH_STATE_NEW2OLD(st) {
+	struct state_filter sf = { .where = HERE, };
+	while (next_state_new2old(&sf)) {
+		struct state *st = sf.st;
 		if (st->st_ipcomp.present) {
 			cpi_t c = ntohl(st->st_ipcomp.our_spi) - base;
 
@@ -2424,9 +2490,9 @@ ipsec_spi_t uniquify_peer_cpi(ipsec_spi_t cpi, const struct state *st, int tries
 	 * Make sure that the result is unique.
 	 * Hard work.  If there is no unique value, we'll loop forever!
 	 */
-	dbg("FOR_EACH_STATE_... in %s", __func__);
-	struct state *s;
-	FOR_EACH_STATE_NEW2OLD(s) {
+	struct state_filter sf = { .where = HERE, };
+	while (next_state_new2old(&sf)) {
+		struct state *s = sf.st;
 		if (s->st_ipcomp.present &&
 		    sameaddr(&s->st_connection->spd.that.host_addr,
 			     &st->st_connection->spd.that.host_addr) &&
@@ -2477,8 +2543,8 @@ void update_ike_endpoints(struct ike_sa *ike,
 	    ike->sa.st_interface != NULL ? str_endpoint(&ike->sa.st_interface->local_endpoint, &eb1) : "<none>",
 	    str_endpoint(&md->iface->local_endpoint, &eb2),
 	    pri_where(HERE));
-	ike->sa.st_interface = md->iface;
-	pexpect_st_local_endpoint(&ike->sa);
+	iface_endpoint_delref(&ike->sa.st_interface);
+	ike->sa.st_interface = iface_endpoint_addref(md->iface);
 }
 
 /*
@@ -2514,7 +2580,6 @@ bool update_mobike_endpoints(struct ike_sa *ike, const struct msg_digest *md)
 	switch (md_role) {
 	case MESSAGE_RESPONSE:
 		/* MOBIKE inititor processing response */
-		pexpect_st_local_endpoint(&ike->sa);
 		old_endpoint = ike->sa.st_interface->local_endpoint;
 
 		child->sa.st_mobike_local_endpoint = ike->sa.st_mobike_local_endpoint;
@@ -2558,8 +2623,8 @@ bool update_mobike_endpoints(struct ike_sa *ike, const struct msg_digest *md)
 		}
 	}
 
-	if (!migrate_ipsec_sa(&child->sa)) {
-		log_state(RC_LOG, &ike->sa, "%s FAILED", buf);
+	if (!migrate_ipsec_sa(child)) {
+		llog_sa(RC_LOG, ike, "%s FAILED", buf);
 		return false;
 	}
 
@@ -2573,8 +2638,6 @@ bool update_mobike_endpoints(struct ike_sa *ike, const struct msg_digest *md)
 		    c->spd.this.host_port, endpoint_hport(child->sa.st_mobike_local_endpoint));
 		c->spd.this.host_port = endpoint_hport(child->sa.st_mobike_local_endpoint);
 		c->spd.this.host_nexthop = child->sa.st_mobike_host_nexthop;
-
-		ike->sa.st_interface = child->sa.st_interface = md->iface;
 		break;
 	case MESSAGE_REQUEST:
 		/* MOBIKE responder processing request */
@@ -2585,13 +2648,14 @@ bool update_mobike_endpoints(struct ike_sa *ike, const struct msg_digest *md)
 
 		/* for the consistency, correct output in ipsec status */
 		child->sa.st_remote_endpoint = ike->sa.st_remote_endpoint = md->sender;
-		child->sa.st_interface = ike->sa.st_interface = md->iface;
 		break;
 	default:
 		bad_case(md_role);
 	}
-	pexpect_st_local_endpoint(&ike->sa);
-	pexpect_st_local_endpoint(&child->sa);
+	iface_endpoint_delref(&ike->sa.st_interface);
+	iface_endpoint_delref(&child->sa.st_interface);
+	ike->sa.st_interface = iface_endpoint_addref(md->iface);
+	child->sa.st_interface = iface_endpoint_addref(md->iface);
 
 	/* reset liveness */
 	ike->sa.st_v2_last_liveness = monotime_epoch;
@@ -2706,30 +2770,33 @@ static bool delete_ike_family_child(struct state *st, void *unused_context UNUSE
 	 * child can also log its demise; better abstraction?
 	 */
 	if (fd_p(ike->sa.st_logger->global_whackfd)) {
-		close_any(&st->st_logger->global_whackfd);
-		st->st_logger->global_whackfd = fd_dup(ike->sa.st_logger->global_whackfd, HERE);
+		fd_delref(&st->st_logger->global_whackfd);
+		st->st_logger->global_whackfd = fd_addref(ike->sa.st_logger->global_whackfd);
 	}
 	switch (st->st_ike_version) {
 
 	case IKEv1:
 	{
 		struct connection *const c = st->st_connection;
-		bool del_notify = !impair.send_no_delete && should_send_delete(st);
+		bool should_notify = should_send_delete(st);
+		bool will_notify = should_notify && !impair.send_no_delete;
+		const char *impair_notify = should_notify == will_notify ? "" : "IMPAIR: ";
 		if (ike->sa.st_connection == st->st_connection) {
 			deltatime_buf dtb;
-			llog_sa(RC_LOG, ike, "deleting other state #%lu (%s) aged %ss and %ssending notification",
-				st->st_serialno, st->st_state->name,
+			llog_sa(RC_LOG, ike,
+				"%sdeleting other state #%lu (%s) aged %ss and %ssending notification",
+				impair_notify, st->st_serialno, st->st_state->name,
 				str_deltatime(realtimediff(realnow(), st->st_inception), &dtb),
-				del_notify ? "" : "NOT ");
+				will_notify ? "" : "NOT ");
 		} else {
 			deltatime_buf dtb;
 			connection_buf cib;
 			llog_sa(RC_LOG, ike,
-				"deleting other state #%lu connection (%s) "PRI_CONNECTION" aged %ss and %ssending notification",
-				st->st_serialno, st->st_state->name,
+				"%sdeleting other state #%lu connection (%s) "PRI_CONNECTION" aged %ss and %ssending notification",
+				impair_notify, st->st_serialno, st->st_state->name,
 				pri_connection(c, &cib),
 				str_deltatime(realtimediff(realnow(), st->st_inception), &dtb),
-				del_notify ? "" : "NOT ");
+				will_notify ? "" : "NOT ");
 		}
 		break;
 	}
@@ -2743,8 +2810,11 @@ static bool delete_ike_family_child(struct state *st, void *unused_context UNUSE
 	return false; /* keep going */
 }
 
-void delete_ike_family(struct ike_sa *ike, enum send_delete send_delete)
+void delete_ike_family(struct ike_sa **ikep, enum send_delete send_delete)
 {
+	struct ike_sa *ike = (*ikep);
+	(*ikep) = NULL;
+
 	/*
 	 * We are a parent: delete our children and
 	 * then prepare to delete ourself.
@@ -2772,14 +2842,32 @@ void delete_ike_family(struct ike_sa *ike, enum send_delete send_delete)
  * an offloaded task.
  */
 
-struct msg_digest *unsuspend_md(struct state *st)
+void suspend_any_md_where(struct state *st, struct msg_digest *md, where_t where)
+{
+	if (md != NULL) {
+		dbg("suspend: saving MD@%p in state "PRI_SO" "PRI_WHERE,
+		    md, (st)->st_serialno, pri_where(where));
+		passert(st->st_suspended_md == NULL);
+		st->st_suspended_md = md_addref_where(md, where);
+		passert(state_is_busy(st));
+	} else {
+		dbg("suspend: no MD to save in state "PRI_SO" "PRI_WHERE,
+		    st->st_serialno, pri_where(where));
+	}
+}
+
+struct msg_digest *unsuspend_any_md_where(struct state *st, where_t where)
 {
 	/* don't assume it is non-NULL */
 	struct msg_digest *md = st->st_suspended_md;
-	st->st_suspended_md = NULL;
-	st->st_suspended_md_func = NULL;
-	st->st_suspended_md_line = 0;
-	dbg("unsuspending #%lu MD %p", st->st_serialno, md);
+	if (md != NULL) {
+		dbg("suspend: restoring MD@%p from state "PRI_SO" "PRI_WHERE,
+		    md, st->st_serialno, pri_where(where));
+		st->st_suspended_md = NULL;
+	} else {
+		dbg("suspend: no MD saved in state "PRI_SO" "PRI_WHERE,
+		    st->st_serialno, pri_where(where));
+	}
 	return md;
 }
 
@@ -2797,12 +2885,12 @@ bool state_is_busy(const struct state *st)
 	 *
 	 * See comments in state.h.
 	 *
-	 * ST_SUSPENDED_MD acts as a poor proxy for indicating a busy
+	 * ST_SUSPENDED.MD acts as a poor proxy for indicating a busy
 	 * state.  For instance, the initial initiator (both IKEv1 and
 	 * IKEv2) doesn't have a suspended MD.  To get around this a
 	 * 'fake_md' MD is created.
 	 *
-	 * XXX: what about xauth? It sets ST_SUSPENDED_MD.
+	 * XXX: what about xauth? It sets ST_SUSPENDED.MD.
 	 */
 	if (st->st_suspended_md != NULL) {
 		dbg("#%lu is busy; has suspended MD %p",
@@ -2813,7 +2901,7 @@ bool state_is_busy(const struct state *st)
 	 * If IKEv1 is doing something in the background then the
 	 * state isn't busy.
 	 */
-	if (st->st_v1_offloaded_task_in_background) {
+	if (st->st_offloaded_task_in_background) {
 		pexpect(st->st_offloaded_task != NULL);
 		dbg("#%lu is idle; has background offloaded task",
 		    st->st_serialno);
@@ -2975,14 +3063,11 @@ static void list_state_event(struct show *s, struct state *st,
 	if (pe != NULL) {
 		pexpect(st == pe->ev_state);
 		SHOW_JAMBUF(RC_COMMENT, s, buf) {
-			jam(buf, "event %s is ", pe->ev_name);
-			if (pe->ev_type == EVENT_NULL) {
-				jam(buf, "not timer based");
-			} else {
-				jam(buf, "schd: %jd (in %jds)",
-				    monosecs(pe->ev_time),
-				    deltasecs(monotimediff(pe->ev_time, now)));
-			}
+			jam(buf, "event ");
+			jam_enum_short(buf, &event_type_names, pe->ev_type);
+			jam(buf, "schd: %jd (in %jds)",
+			    monosecs(pe->ev_time),
+			    deltasecs(monotimediff(pe->ev_time, now)));
 			if (st->st_connection != NULL) {
 				connection_buf cib;
 				jam(buf, " "PRI_CONNECTION, pri_connection(st->st_connection, &cib));
@@ -2994,14 +3079,19 @@ static void list_state_event(struct show *s, struct state *st,
 
 void list_state_events(struct show *s, monotime_t now)
 {
-	dbg("FOR_EACH_STATE_... in %s", __func__);
-	struct state *st = NULL;
-	FOR_EACH_STATE_OLD2NEW(st) {
+	struct state_filter sf = {
+		.where = HERE,
+	};
+	while (next_state_old2new(&sf)) {
+		struct state *st = sf.st;
 		list_state_event(s, st, st->st_event, now);
-		list_state_event(s, st, st->st_v2_liveness_event, now);
 		list_state_event(s, st, st->st_v1_send_xauth_event, now);
+		list_state_event(s, st, st->st_v1_dpd_event, now);
+		/* order makes no sense */
+		list_state_event(s, st, st->st_v2_lifetime_event, now);
+		list_state_event(s, st, st->st_v2_liveness_event, now);
 		list_state_event(s, st, st->st_v2_addr_change_event, now);
-		list_state_event(s, st, st->st_dpd_event, now);
+		/*list_state_event(s, st, st->st_v2_refresh_event, now);*/
 	}
 }
 
@@ -3055,3 +3145,36 @@ void switch_md_st(struct msg_digest *md, struct state *st, where_t where)
 	}
 	md->v1_st = st;
 }
+
+void check_state(struct state *st, where_t where)
+{
+	check_db_state(st, st->st_logger, where);
+	check_connection(st->st_connection, where);
+}
+
+/*
+ * Every time a state's connection is changed, the following need to happen:
+ *
+ * - update the connection->state hash table
+ *
+ * - discard the old connection when not in use
+ */
+
+void connswitch_state_and_log(struct state *st, struct connection *new)
+{
+	struct connection *old = st->st_connection;
+	passert(old != NULL);
+	passert(new != NULL);
+
+	passert(old != new);
+	passert(old != NULL);
+
+	connection_buf nb;
+	log_state(RC_LOG, st, "switched to "PRI_CONNECTION,
+		  pri_connection(new, &nb));
+	st->st_connection = new;
+	rehash_state_connection(st);
+	connection_delete_unused_instance(&old, st,
+					  st->st_logger->global_whackfd);
+}
+

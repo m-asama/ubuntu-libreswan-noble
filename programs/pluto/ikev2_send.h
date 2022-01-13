@@ -29,13 +29,41 @@ enum payload_security;
 
 struct v2_incoming_fragment {
 	chunk_t text;		/* cipher or plain - decrypt in place */
-	chunk_t plain;		/* read-only; points into cipher text */
+	chunk_t plain;		/* read-only; points into decrypted plain text */
 	size_t iv_offset;	/* into text */
 };
 
 struct v2_incoming_fragments {
 	unsigned total;
 	unsigned count;
+	enum isakmp_xchg_type xchg;
+	/*
+	 * A fragment.
+	 *
+	 * - initially it contains the first fragment to arrive (which
+	 *   may not be fragment 1)
+	 *
+	 *   on the responder, should there be a problem during
+	 *   SKEYSEED then the saved message is used to construct the
+	 *   headers for the un-protected error response
+	 *
+	 * - when fragment 1 arrives, it replaces any previously saved
+         *   fragment
+	 *
+	 *   once all fragments have arrived, fragment 1 with its
+	 *   protected, but not encrypted, payloads, is used to
+	 *   reconstitute the message
+	 *
+	 * Additionally:
+	 *
+	 * - on the responder, while waiting for SKEYSEED to be
+         *   calculated, it can contain the first secured message
+         *   (instead of a fragment)
+	 *
+	 * Note: until all fragments have arrived and been decrypted,
+	 * the saved fragment should not be trusted.
+	 */
+	struct msg_digest *md;
 	/*
 	 * Next-Payload from first fragment.
 	 */

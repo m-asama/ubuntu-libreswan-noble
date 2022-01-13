@@ -80,6 +80,7 @@
 #include "ikev1_hash.h"
 #include "impair.h"
 #include "ikev1_message.h"
+#include "connection_db.h"		/* for clone_spd_route() */
 
 /* forward declarations */
 static stf_status xauth_client_ackstatus(struct state *st,
@@ -530,7 +531,7 @@ static stf_status modecfg_send_set(struct state *st)
 	/* Transmit */
 	record_and_send_v1_ike_msg(st, &reply, "ModeCfg set");
 
-	if (*state_event(st, EVENT_RETRANSMIT) == NULL) {
+	if (*state_event_slot(st, EVENT_RETRANSMIT) == NULL) {
 		delete_event(st);
 		clear_retransmits(st);
 		start_retransmits(st);
@@ -663,7 +664,7 @@ stf_status xauth_send_request(struct state *st)
 		}
 	}
 
-	if (*state_event(st, EVENT_RETRANSMIT) == NULL) {
+	if (*state_event_slot(st, EVENT_RETRANSMIT) == NULL) {
 		delete_event(st);
 		clear_retransmits(st);
 		start_retransmits(st);
@@ -761,7 +762,7 @@ stf_status modecfg_send_request(struct state *st)
 	/* Transmit */
 	record_and_send_v1_ike_msg(st, &reply, "modecfg: req");
 
-	if (*state_event(st, EVENT_RETRANSMIT) == NULL) {
+	if (*state_event_slot(st, EVENT_RETRANSMIT) == NULL) {
 		delete_event(st);
 		clear_retransmits(st);
 		start_retransmits(st);
@@ -1199,7 +1200,7 @@ static void xauth_launch_authent(struct state *st,
 			  arg_name);
 		pam_auth_fork_request(st, arg_name, arg_password,
 				      "XAUTH", ikev1_xauth_callback);
-		event_schedule(EVENT_PAM_TIMEOUT, EVENT_PAM_TIMEOUT_DELAY, st);
+		event_schedule(EVENT_v1_PAM_TIMEOUT, EVENT_v1_PAM_TIMEOUT_DELAY, st);
 		break;
 #endif
 
@@ -1801,6 +1802,7 @@ stf_status modecfg_inR1(struct state *st, struct msg_digest *md)
 					passert(c->spd.spd_next == NULL);
 					c->spd.that.has_client = true;
 					c->spd.that.client = ipv4_info.selector.all;
+					rehash_db_spd_route_remote_client(&c->spd);
 				}
 
 				while (pbs_left(&strattr) > 0) {
@@ -1833,8 +1835,7 @@ stf_status modecfg_inR1(struct state *st, struct msg_digest *md)
 						  "Received subnet %s",
 						  pretty_subnet.buf);
 
-					struct spd_route *sr;
-					for (sr = &c->spd; ; sr = sr->spd_next) {
+					for (struct spd_route *sr = &c->spd; ; sr = sr->spd_next) {
 						if (selector_range_eq_selector_range(wire_selector, sr->that.client)) {
 							/* duplicate entry: ignore */
 							log_state(RC_INFORMATIONAL, st,
@@ -1843,25 +1844,9 @@ stf_status modecfg_inR1(struct state *st, struct msg_digest *md)
 							break;
 						} else if (sr->spd_next == NULL) {
 							/* new entry: add at end*/
-							sr = sr->spd_next = clone_thing(c->spd,
-								"remote subnets policies");
-							sr->spd_next = NULL;
-
-							sr->this.id.name = EMPTY_CHUNK;
-							sr->that.id.name = EMPTY_CHUNK;
-
-							sr->this.host_addr_name = NULL;
+							sr->spd_next = clone_spd_route(c, HERE);
 							sr->that.client = wire_selector;
-
-							sr->this.ca = EMPTY_CHUNK;
-							sr->that.ca = EMPTY_CHUNK;
-
-							/* unshare pointers */
-							sr->this.virt = NULL;
-							sr->that.virt = NULL;
-
-							unshare_connection_end(&sr->this);
-							unshare_connection_end(&sr->that);
+							rehash_db_spd_route_remote_client(sr);
 							break;
 						}
 					}
@@ -2287,11 +2272,9 @@ stf_status xauth_inI0(struct state *st, struct msg_digest *md)
 
 		/* must have gotten a status */
 		if (status != XAUTH_STATUS_FAIL && stat == STF_OK) {
-			st->hidden_variables.st_xauth_client_done =
-				TRUE;
+			st->hidden_variables.st_xauth_client_done = true;
 			log_state(RC_LOG, st, "XAUTH: Successfully Authenticated");
 			st->st_oakley.doing_xauth = false;
-
 			return STF_OK;
 		} else {
 			log_state(RC_LOG, st, "xauth: xauth_client_ackstatus() returned %s",
@@ -2314,13 +2297,13 @@ stf_status xauth_inI0(struct state *st, struct msg_digest *md)
 			XAUTHLELEM(XAUTH_USER_NAME) |
 			XAUTHLELEM(XAUTH_USER_PASSWORD)))
 		{
-			if (st->st_connection->spd.this.xauth_client) {
+			if (st->st_connection->local->host.xauth.client) {
 				log_state(RC_LOG, st,
 					"XAUTH: No username or password request was received.");
 				return STF_IGNORE;
 			}
 		} else {
-			if (!st->st_connection->spd.this.xauth_client) {
+			if (!st->st_connection->local->host.xauth.client) {
 				log_state(RC_LOG, st,
 					"XAUTH: Username or password request was received, but XAUTH client mode not enabled.");
 				return STF_IGNORE;

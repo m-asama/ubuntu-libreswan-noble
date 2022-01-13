@@ -199,7 +199,12 @@ struct hidden_variables {
 	int st_xauth_client_attempt;
 	bool st_modecfg_server_done;
 	bool st_modecfg_vars_set;
-	bool st_got_certrequest;
+	/*
+	 * XXX: suspect this is redundant and instead .st_requested_ca
+	 * ca be chedk.  One possible got-ya is if IKEv1 sets this in
+	 * the ISAKMP SA but tests it in a cloned IPsec SA.
+	 */
+	bool st_v1_got_certrequest;
 	bool st_modecfg_started;
 	bool st_skeyid_calculated;
 	bool st_peer_supports_dpd;              /* Peer supports DPD/IKEv2 Liveness
@@ -213,40 +218,17 @@ struct hidden_variables {
 	ip_address st_natd;
 };
 
-struct msg_digest *unsuspend_md(struct state *st);
-
 /*
  * On entry to this macro, when crypto has been off loaded then
- * st_offloaded_task is non-NULL.  However, with XAUTH immediate,
+ * st_offloaded.job is non-NULL.  However, with XAUTH immediate,
  * there's nothing to check.
  */
 
-#define suspend_any_md(ST, MD)						\
-	{								\
-		if (MD != NULL) {					\
-			dbg("suspending state #%lu and saving MD %p",	\
-			    (ST)->st_serialno, MD);			\
-			passert((ST)->st_suspended_md == NULL);		\
-			(ST)->st_suspended_md = md_addref(MD, HERE);	\
-			(ST)->st_suspended_md_func = __func__;		\
-			(ST)->st_suspended_md_line = __LINE__;		\
-			passert(state_is_busy(ST));			\
-		} else {						\
-			dbg("no MD to suspend");			\
-		}							\
-	}
+struct msg_digest *unsuspend_any_md_where(struct state *st, where_t where);
+#define unsuspend_any_md(ST) unsuspend_any_md_where(ST, HERE)
 
-/*
- * All the hash tables states are stored in.
- */
-enum state_hash_tables {
-	STATE_SERIALNO_HASH_TABLE,
-	STATE_CONNECTION_HASH_TABLE,
-	STATE_REQID_HASH_TABLE,
-	STATE_IKE_SPIS_HASH_TABLE,
-	STATE_IKE_INITIATOR_SPI_HASH_TABLE,
-	STATE_HASH_TABLES_ROOF,
-};
+void suspend_any_md_where(struct state *st, struct msg_digest *md, where_t where);
+#define suspend_any_md(ST, MD) suspend_any_md_where(ST, MD, HERE)
 
 /*
  * For auditing, why an SA is being deleted.
@@ -293,10 +275,21 @@ struct finite_state {
 	const char *name;
 	const char *short_name;
 	const char *story;
-	lset_t flags;
 	enum state_category category;
-	const struct state_v1_microcode *v1_transitions;
-	const struct v2_state_transition *v2_transitions;
+	enum ike_version ike_version; /* discriminator */
+	union {
+		struct {
+			lset_t flags;
+			const struct state_v1_microcode *transitions;
+		} v1;
+		struct {
+			const struct v2_state_transition *transitions;
+			bool secured; /* hence, exchanges must be integrity protected */
+#if 0
+			bool authenticated;
+#endif
+		} v2;
+	};
 	size_t nr_transitions;
 };
 
@@ -335,7 +328,7 @@ struct state {
 	 * XXX: Can these attributes be made "const".  Probably,
 	 * new_state() could use clone_thing(const state on stack).
 	 */
-#define st_ike_version st_connection->ike_version /* XXX: DBD */
+#define st_ike_version st_connection->config->ike_version
 	/*const*/ enum sa_type st_establishing_sa;	/* where is this state going? */
 
 	bool st_ikev2_anon;                     /* is this an anonymous IKEv2 state? */
@@ -350,8 +343,6 @@ struct state {
 	struct ipsec_proto_info st_esp;
 	struct ipsec_proto_info st_ipcomp;
 
-	IPsecSAref_t st_ref;                    /* our kernel name for our incoming SA */
-	IPsecSAref_t st_ref_peer;                 /* our kernel name for our outgoing SA */
 	reqid_t st_reqid;			/* bundle of 4 (out,in, compout,compin */
 
 	bool st_outbound_done;			/* if true, then outgoing SA already installed */
@@ -367,17 +358,17 @@ struct state {
 	 * connection->interface
 	 *
 	 * XXX: It seems that .st_interface starts out the same as the
-	 * connection's interface but then be changed by NAT.  For
-	 * instance, when the initial request is sent on :500 but the
-	 * response comes back on :4500, .st_interface will switch.
+	 * connection's interface but then be changed by NAT and/or
+	 * TCP.  For instance, when the initial request is sent on
+	 * :500 but the response comes back on :4500, and when
+	 * negotiation falls back to TCP, .st_interface will switch.
 	 *
-	 * XXX: It looks like there's redundancy, or at least there
-	 * should be consistency between this.{addr,port} and the
-	 * local endpoint.  pexpect_st_local_endpoint() is a place
-	 * holder as that idear gets explored.
+	 * XXX: both .st_interface and iface_endpoint are misleading
+	 * names: a network interface can have more than one port but
+	 * this for just one; and iface_endpoint isn't really like a
+	 * simple ip_endpoint.
 	 */
-	const struct iface_endpoint *st_interface;  /* where to send from */
-#define pexpect_st_local_endpoint(ST) /* see above */
+	struct iface_endpoint *st_interface;  /* where to send from */
 
 	bool st_mobike_del_src_ip;		/* for mobike migrate unroute */
 	/* IKEv2 MOBIKE probe copies */
@@ -436,8 +427,8 @@ struct state {
 	struct v2_incoming_fragments *st_v2_incoming[MESSAGE_ROLE_ROOF];
 
 	bool st_viable_parent;	/* can initiate new CERAET_CHILD_SA */
-	struct ikev2_proposal *st_accepted_ike_proposal;
-	struct ikev2_proposal *st_accepted_esp_or_ah_proposal;
+	struct ikev2_proposal *st_v2_accepted_proposal;
+	struct ikev2_proposals *st_v2_create_child_sa_proposals;
 
 	enum sa_role st_sa_role;			/* who initiated the SA */
 
@@ -504,15 +495,15 @@ struct state {
 	/*
 	 * Handle on all the certs extracted from the cert payload and
 	 * then verified using the CAs in the NSS Certificate DB.
-	 * When the state is deleted do they get released.  We suspect
-	 * that they need to lurk in the NSS DB so that the CRL code
-	 * can find them.  The first cert in the list is always the
-	 * end or EE cert.
+	 * When the state is deleted they get released.
+	 *
+	 * We suspect that they continue to lurk in NSS so that the
+	 * CRL code can find them.  The first cert in the list is
+	 * always the end or EE cert.
 	 */
-	bool st_v1_peer_alt_id;	/* scratchpad for writing we found alt peer id in CERT */
 	struct {
 		bool processed;		/* do this once, may not be any */
-		bool harmless;		/* something nasty */
+		bool harmless;		/* vs something nasty */
 		struct certs *verified;	/* list; first is EE */
 		struct pubkey_list *pubkey_db;
 	} st_remote_certs;
@@ -647,11 +638,9 @@ struct state {
 	 * have also served as a state-is-busy marker.
 	 */
 	struct job *st_offloaded_task;
-	bool st_v1_offloaded_task_in_background;
+	bool st_offloaded_task_in_background;
 
-	struct msg_digest *st_suspended_md;     /* suspended state-transition */
-	const char        *st_suspended_md_func;
-	int st_suspended_md_line;
+	struct msg_digest *st_suspended_md;  /* suspended state-transition */
 
 	chunk_t st_p1isa;	/* v1 Phase 1 initiator SA (Payload) for HASH */
 
@@ -690,11 +679,15 @@ struct state {
 	PK11SymKey *st_sk_pr_no_ppk;
 	PK11SymKey *st_enc_key_nss;	/* Oakley Encryption key */
 
-	/* state list entry */
-	struct list_entry st_serialno_list_entry;
-
 	/* all the hash table entries */
-	struct list_entry st_hash_table_entries[STATE_HASH_TABLES_ROOF];
+	struct {
+		struct list_entry list;
+		struct list_entry serialno;
+		struct list_entry connection_serialno;
+		struct list_entry reqid;
+		struct list_entry ike_spis;
+		struct list_entry ike_initiator_spi;
+	} hash_table_entries;
 
 	struct hidden_variables hidden_variables;
 
@@ -706,7 +699,7 @@ struct state {
 	 * IKEv2, some are not.
 	 */
 
-	struct state_event *st_event;			/* generic timer event for this state object */
+	struct state_event *st_event;			/* generic timer event for one-off events */
 
 	struct state_event *st_retransmit_event;
 
@@ -715,8 +708,8 @@ struct state {
 	monotime_t st_v2_last_liveness;			/* Time of last v2 informational (0 means never?) */
 	struct state_event *st_v2_liveness_event;
 	struct state_event *st_v2_addr_change_event;
-	struct state_event *st_v2_rekey_event;
-	struct state_event *st_v2_reauth_event;
+	struct state_event *st_v2_refresh_event;	/* REKEY / REAUTH */
+	struct state_event *st_v2_lifetime_event;	/* REPLACE / EXPIRE (not DISCARD) */
 
 	/* RFC 3706 Dead Peer Detection */
 	monotime_t st_last_dpd;			/* Time of last DPD transmit (0 means never?) */
@@ -724,7 +717,7 @@ struct state {
 	uint32_t st_dpd_expectseqno;           /* Next R_U_THERE_ACK to receive */
 	uint32_t st_dpd_peerseqno;             /* global variables */
 	uint32_t st_dpd_rdupcount;		/* openbsd isakmpd bug workaround */
-	struct state_event *st_dpd_event;	/* backpointer for IKEv1 DPD events */
+	struct state_event *st_v1_dpd_event;	/* backpointer for IKEv1 DPD events */
 
 	bool st_seen_nortel_vid;                /* To work around a nortel bug */
 	struct isakmp_quirks quirks;            /* work arounds for faults in other products */
@@ -820,15 +813,18 @@ extern void release_any_whack(struct state *st, where_t where, const char *why);
 extern void state_eroute_usage(const ip_selector *ours, const ip_selector *peers,
 			       unsigned long count, monotime_t nw);
 extern void delete_state(struct state *st);
-extern void delete_states_by_connection(struct connection *c, bool relations);
+extern void delete_v1_states_by_connection_family(struct connection **c);
+extern void delete_states_by_connection(struct connection **c);
 extern void rekey_p2states_by_connection(struct connection *c);
-extern void delete_ike_family(struct ike_sa *ike, enum send_delete send_delete);
+extern void delete_ike_family(struct ike_sa **ikep, enum send_delete send_delete);
 
-extern struct state
-	*state_with_serialno(so_serial_t sn),
-	*find_phase2_state_to_delete(const struct state *p1st, uint8_t protoid,
-			     ipsec_spi_t spi, bool *bogus),
-	*find_phase1_state(const struct connection *c, lset_t ok_states);
+struct state *state_by_serialno(so_serial_t serialno);
+struct ike_sa *ike_sa_by_serialno(so_serial_t serialno);
+struct child_sa *child_sa_by_serialno(so_serial_t serialno);
+
+struct state *find_phase2_state_to_delete(const struct state *p1st, uint8_t protoid,
+					  ipsec_spi_t spi, bool *bogus);
+struct state *find_phase1_state(const struct connection *c, lset_t ok_states);
 
 struct state *find_state_ikev1(const ike_spis_t *ike_spis, msgid_t msgid);
 struct state *find_state_ikev1_init(const ike_spi_t *ike_initiator_spi,
@@ -856,16 +852,13 @@ extern void show_states(struct show *s);
 
 void v2_migrate_children(struct ike_sa *from, struct child_sa *to);
 
-void for_each_state(void (*f)(struct state *, void *data), void *data,
-		    const char *func);
-
 extern void find_my_cpi_gap(cpi_t *latest_cpi, cpi_t *first_busy_cpi);
 extern ipsec_spi_t uniquify_peer_cpi(ipsec_spi_t cpi, const struct state *st, int tries);
 
 extern void delete_states_by_peer(const struct fd *whackfd, const ip_address *peer);
 extern void replace_states_by_peer(const ip_address *peer);
-extern void v1_delete_state_by_username(struct state *st, void *name);
-extern void delete_state_by_id_name(struct state *st, void *name);
+extern void v1_delete_state_by_username(struct state *st, const char *name);
+extern void delete_state_by_id_name(struct state *st, const char *name);
 
 extern void delete_cryptographic_continuation(struct state *st);
 extern void delete_states_dead_interfaces(struct logger *logger);
@@ -900,5 +893,41 @@ void suppress_delete_notify(const struct ike_sa *ike,
 			    const char *what, so_serial_t so);
 
 void list_state_events(struct show *s, monotime_t now);
+
+void check_state(struct state *st, where_t where);
+
+void connswitch_state_and_log(struct state *st, struct connection *c);
+
+/*
+ * For iterating over the state DB.
+ *
+ * - parameters are only matched when non-NULL or non-zero
+ * - .st can be deleted between calls
+ * - some filters have been optimized using hashing, but
+ * - worst case is it scans through all states
+ *
+ * Note: the ORDER is based on insertion; so when an entry gets
+ * re-hashed (i.e., deleted and then inserted) it also becomes the
+ * newest entry.
+ */
+
+struct state_filter {
+	/* filters */
+	enum ike_version ike_version;
+	const ike_spis_t *ike_spis;	/* hashed */
+	const struct ike_sa *ike;
+	co_serial_t connection_serialno;
+	/* current result (can be safely deleted) */
+	struct state *st;
+	/* internal: handle on next entry */
+	struct list_entry *internal;
+	/* internal: total matches so far */
+	unsigned count;
+	/* .where MUST BE LAST (See GCC bug 102288) */
+	where_t where;
+};
+
+bool next_state_new2old(struct state_filter *query);
+bool next_state_old2new(struct state_filter *query);
 
 #endif /* _STATE_H */

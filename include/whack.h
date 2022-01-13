@@ -101,8 +101,6 @@ struct whack_end {
 	ip_subnet client;
 	ip_protoport protoport;
 
-	bool has_client;
-
 	bool key_from_DNS_on_demand;
 	char *updown;		/* string */
 	char *virt;
@@ -114,6 +112,7 @@ struct whack_end {
 	bool modecfg_client;
 	bool cat;		/* IPv4 Client Address Translation */
 	enum certpolicy sendcert;
+	enum eap_options eap;
 	bool send_ca;
 	enum ike_cert_type certtype;
 
@@ -171,8 +170,13 @@ struct whack_message {
 	bool whack_async;
 
 	enum ike_version ike_version;
+
 	lset_t policy;
 	lset_t sighash_policy;
+	enum shunt_policy prospective_shunt;
+	enum shunt_policy negotiation_shunt;
+	enum shunt_policy failure_shunt;
+
 	deltatime_t sa_ike_life_seconds;
 	deltatime_t sa_ipsec_life_seconds;
 	deltatime_t sa_rekey_margin;

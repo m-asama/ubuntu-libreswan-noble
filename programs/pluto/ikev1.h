@@ -54,28 +54,12 @@ extern void aggr_outI1(struct fd *whack_sock,
 
 extern void send_v1_delete(struct state *st);
 
-/*
- * note: ikev1_decode_peer_id may change which connection is referenced by
- * md->st->st_connection.
- * But only if we are a Main Mode Responder.
- */
-extern bool ikev1_decode_peer_id(struct msg_digest *md, bool initiator,
-			   bool aggrmode);
-
 struct hash_signature v1_sign_hash_RSA(const struct connection *c,
 				       const struct crypt_mac *hash,
 				       struct logger *logger);
 
 struct crypt_mac main_mode_hash(struct state *st, enum sa_role role,
 				const pb_stream *idpl);  /* ID payload, as PBS; cur must be at end */
-
-/*
- * Note: oakley_id_and_auth may switch the connection being used!
- * But only if we are a Main Mode Responder.
- */
-extern stf_status oakley_id_and_auth(struct msg_digest *md,
-				     bool initiator,                    /* are we the Initiator? */
-				     bool aggrmode);                     /* aggressive mode? */
 
 extern bool ikev1_ship_chain(chunk_t *chain, int n, pb_stream *outs,
 			     uint8_t type);

@@ -55,6 +55,8 @@
 #include "unpack.h"
 #include "pending.h"
 #include "ipsec_doi.h"			/* for capture_child_rekey_policy */
+#include "ike_alg_dh.h"			/* for ike_alg_dh_none */
+#include "ikev2_proposals.h"
 
 static ikev2_state_transition_fn process_v2_CREATE_CHILD_SA_request;
 static ikev2_state_transition_fn process_v2_CREATE_CHILD_SA_child_response;
@@ -118,78 +120,79 @@ stf_status queue_v2_CREATE_CHILD_SA_initiator(struct state *larval_sa,
 	pexpect(larval->sa.st_state->nr_transitions == 1);
 	v2_msgid_queue_initiator(ike, larval, &larval->sa,
 				 ISAKMP_v2_CREATE_CHILD_SA,
-				 larval->sa.st_state->v2_transitions);
+				 larval->sa.st_state->v2.transitions);
 
 	return STF_SUSPEND;
 }
 
-static bool ikev2_rekey_child_resp(struct ike_sa *ike, struct child_sa *child,
-				   struct msg_digest *md)
+static struct child_sa *find_v2N_REKEY_SA_child(struct ike_sa *ike,
+						struct msg_digest *md)
 {
 	/*
 	 * Previously found by the state machine.
 	 */
 	const struct payload_digest *rekey_sa_payload = md->pd[PD_v2N_REKEY_SA];
 	if (rekey_sa_payload == NULL) {
-		pexpect_fail(child->sa.st_logger, HERE,
+		pexpect_fail(ike->sa.st_logger, HERE,
 			     "rekey child can't find its rekey_sa payload");
-		return STF_INTERNAL_ERROR;
+		return NULL;
 	}
 #if 0
 	/* XXX: this would require a separate .pd_next link? */
 	if (rekey_sa_payload->next != NULL) {
 		/* will tolerate multiple */
-		log_state(RC_LOG_SERIOUS, &child->sa,
+		log_state(RC_LOG_SERIOUS, &ike->sa,
 			  "ignoring duplicate v2N_REKEY_SA in exchange");
 	}
 #endif
 
-	const struct ikev2_notify *rekey_notify = &rekey_sa_payload->payload.v2n;
 	/*
 	 * find old state to rekey
 	 */
+
+	const struct ikev2_notify *rekey_notify = &rekey_sa_payload->payload.v2n;
 	esb_buf b;
 	dbg("CREATE_CHILD_SA IPsec SA rekey Protocol %s",
 	    enum_show(&ikev2_notify_protocol_id_names, rekey_notify->isan_protoid, &b));
 
 	if (rekey_notify->isan_spisize != sizeof(ipsec_spi_t)) {
-		log_state(RC_LOG, &child->sa,
+		log_state(RC_LOG, &ike->sa,
 			  "CREATE_CHILD_SA IPsec SA rekey invalid spi size %u",
 			  rekey_notify->isan_spisize);
-		record_v2N_response(child->sa.st_logger, ike, md, v2N_INVALID_SYNTAX,
+		record_v2N_response(ike->sa.st_logger, ike, md, v2N_INVALID_SYNTAX,
 				    NULL/*empty data*/, ENCRYPTED_PAYLOAD);
-		return false;
+		return NULL;
 	}
 
 	ipsec_spi_t spi = 0;
 	struct pbs_in rekey_pbs = rekey_sa_payload->pbs;
 	diag_t d = pbs_in_raw(&rekey_pbs, &spi, sizeof(spi), "SPI");
 	if (d != NULL) {
-		llog_diag(RC_LOG, child->sa.st_logger, &d, "%s", "");
-		record_v2N_response(child->sa.st_logger, ike, md, v2N_INVALID_SYNTAX,
+		llog_diag(RC_LOG, ike->sa.st_logger, &d, "%s", "");
+		record_v2N_response(ike->sa.st_logger, ike, md, v2N_INVALID_SYNTAX,
 				    NULL/*empty data*/, ENCRYPTED_PAYLOAD);
-		return false; /* cannot happen; XXX: why? */
+		return NULL; /* cannot happen; XXX: why? */
 	}
 
 	if (spi == 0) {
-		log_state(RC_LOG, &child->sa,
+		log_state(RC_LOG, &ike->sa,
 			  "CREATE_CHILD_SA IPsec SA rekey contains zero SPI");
-		record_v2N_response(child->sa.st_logger, ike, md, v2N_INVALID_SYNTAX,
+		record_v2N_response(ike->sa.st_logger, ike, md, v2N_INVALID_SYNTAX,
 				    NULL/*empty data*/, ENCRYPTED_PAYLOAD);
-		return false;
+		return NULL;
 	}
 
 	if (rekey_notify->isan_protoid != PROTO_IPSEC_ESP &&
 	    rekey_notify->isan_protoid != PROTO_IPSEC_AH) {
 		esb_buf b;
-		log_state(RC_LOG, &child->sa,
+		log_state(RC_LOG, &ike->sa,
 			  "CREATE_CHILD_SA IPsec SA rekey invalid Protocol ID %s",
 			  enum_show(&ikev2_notify_protocol_id_names, rekey_notify->isan_protoid, &b));
-		record_v2N_spi_response(child->sa.st_logger, ike, md,
+		record_v2N_spi_response(ike->sa.st_logger, ike, md,
 					rekey_notify->isan_protoid, &spi,
 					v2N_CHILD_SA_NOT_FOUND,
 					NULL/*empty data*/, ENCRYPTED_PAYLOAD);
-		return false;
+		return NULL;
 	}
 
 	esb_buf protoesb;
@@ -209,27 +212,24 @@ static bool ikev2_rekey_child_resp(struct ike_sa *ike, struct child_sa *child,
 	struct child_sa *replaced_child = find_v2_child_sa_by_outbound_spi(ike, rekey_notify->isan_protoid, spi);
 	if (replaced_child == NULL) {
 		esb_buf b;
-		log_state(RC_LOG, &child->sa,
+		log_state(RC_LOG, &ike->sa,
 			  "CREATE_CHILD_SA no such IPsec SA to rekey SA(0x%08" PRIx32 ") Protocol %s",
 			  ntohl((uint32_t) spi),
 			  enum_show(&ikev2_notify_protocol_id_names, rekey_notify->isan_protoid, &b));
-		record_v2N_spi_response(child->sa.st_logger, ike, md,
+		record_v2N_spi_response(ike->sa.st_logger, ike, md,
 					rekey_notify->isan_protoid, &spi,
 					v2N_CHILD_SA_NOT_FOUND,
 					NULL/*empty data*/, ENCRYPTED_PAYLOAD);
-		return false;
+		return NULL;
 	}
 
-	child->sa.st_ipsec_pred = replaced_child->sa.st_serialno;
-
 	connection_buf cb;
-	dbg("#%lu rekey request for "PRI_CONNECTION" #%lu TSi TSr",
-	    child->sa.st_serialno,
+	dbg("#%lu hasa a rekey request for "PRI_CONNECTION" #%lu TSi TSr",
+	    ike->sa.st_serialno,
 	    pri_connection(replaced_child->sa.st_connection, &cb),
 	    replaced_child->sa.st_serialno);
-	update_state_connection(&child->sa, replaced_child->sa.st_connection);
 
-	return true;
+	return replaced_child;
 }
 
 static bool record_v2_rekey_ike_message(struct ike_sa *ike,
@@ -241,8 +241,6 @@ static bool record_v2_rekey_ike_message(struct ike_sa *ike,
 	pexpect((request_md == NULL) == (larval_ike->sa.st_state->kind == STATE_V2_REKEY_IKE_I0));
 	pexpect((request_md != NULL) == (larval_ike->sa.st_state->kind == STATE_V2_REKEY_IKE_R0));
 
-	struct connection *c = larval_ike->sa.st_connection;
-
 	struct v2_payload payload;
 	if (!open_v2_payload("CREATE_CHILD_SA rekey ike",
 			     ike, larval_ike->sa.st_logger,
@@ -253,22 +251,21 @@ static bool record_v2_rekey_ike_message(struct ike_sa *ike,
 	}
 
 	/*
-	 * Send all proposals; or agreed proposal.
-	 *
-	 * XXX: bug: initiator should only send send previously
-	 * negotiated proposal (changing it isn't desirable).
+	 * Emit the proposal, there's only one.
 	 */
 
 	switch (larval_ike->sa.st_sa_role) {
 	case SA_INITIATOR:
 	{
+		/*
+		 * Emit the proposal from the old exchange rebuilt to
+		 * work as a fresh proposal.
+		 */
 		shunk_t local_spi = THING_AS_SHUNK(larval_ike->sa.st_ike_rekey_spis.initiator);
-		struct ikev2_proposals *ike_proposals =
-			get_v2_ike_proposals(c, "IKE SA initiating rekey",
-					     larval_ike->sa.st_logger);
-
 		/* send v2 IKE SAs*/
-		if (!ikev2_emit_sa_proposals(payload.pbs, ike_proposals, local_spi)) {
+		if (!ikev2_emit_sa_proposals(payload.pbs,
+					     larval_ike->sa.st_v2_create_child_sa_proposals,
+					     local_spi)) {
 			llog_sa(RC_LOG, larval_ike, "outsa fail");
 			return false;
 		}
@@ -276,9 +273,12 @@ static bool record_v2_rekey_ike_message(struct ike_sa *ike,
 	}
 	case SA_RESPONDER:
 	{
+		/*
+		 * Emit the agreed to proposal.
+		 */
 		shunk_t local_spi = THING_AS_SHUNK(larval_ike->sa.st_ike_rekey_spis.responder);
 		/* send selected v2 IKE SA */
-		if (!ikev2_emit_sa_proposal(payload.pbs, larval_ike->sa.st_accepted_ike_proposal, local_spi)) {
+		if (!ikev2_emit_sa_proposal(payload.pbs, larval_ike->sa.st_v2_accepted_proposal, local_spi)) {
 			llog_sa(RC_LOG, larval_ike, "outsa fail");
 			return false;
 		}
@@ -359,32 +359,12 @@ struct child_sa *submit_v2_CREATE_CHILD_SA_rekey_child(struct ike_sa *ike,
 	larval_child->sa.st_try = 1;
 	larval_child->sa.st_ipsec_pred = child_being_replaced->sa.st_serialno;
 
-	/*
-	 * Use the CREATE_CHILD_SA proposal suite - the
-	 * proposal generated during IKE_AUTH will have been
-	 * stripped of DH.
-	 *
-	 * XXX: If the IKE SA's DH changes, then the child
-	 * proposals will be re-generated.  Should the child
-	 * proposals instead be somehow stored in state and
-	 * dragged around?
-	 *
-	 * XXX: this choice of default_dh is wrong: It should use the
-	 * Child SA's DH (assuming child was established using
-	 * CREATE_CHILD_SA and negotiated DH) or the IKE SA's DH
-	 * (assuming this is the child negotiated using IKE_AUTH), or
-	 * ?
-	 */
-	const struct dh_desc *default_dh =
-		c->policy & POLICY_PFS ? ike->sa.st_oakley.ta_dh : NULL;
-	struct ikev2_proposals *child_proposals =
-		get_v2_create_child_proposals(c,
-					      "ESP/AH rekey Child SA initiator emitting proposals",
-					      default_dh, logger);
-	/* see emit_v2_child_sa_request_payloads */
-	passert(c->v2_create_child_proposals != NULL);
-
-	larval_child->sa.st_pfs_group = ikev2_proposals_first_dh(child_proposals, logger);
+	larval_child->sa.st_v2_create_child_sa_proposals =
+		get_v2_CREATE_CHILD_SA_rekey_child_proposals(ike,
+							     child_being_replaced->sa.st_v2_accepted_proposal,
+							     larval_child);
+	larval_child->sa.st_pfs_group =
+		ikev2_proposals_first_dh(larval_child->sa.st_v2_create_child_sa_proposals);
 
 	policy_buf pb;
 	dbg("#%lu submitting crypto needed to rekey Child SA #%lu using IKE SA #%lu policy=%s pfs=%s sec_label="PRI_SHUNK,
@@ -424,7 +404,7 @@ stf_status initiate_v2_CREATE_CHILD_SA_rekey_child_request(struct ike_sa *ike,
 		 * - the old Child SA rekey timer expires trigging a
 		 *   replace
 		 *
-		 *   Certainly plausable; assuming nothing else
+		 *   Certainly plausible; assuming nothing else
 		 *   happens earlier.
 		 *
 		 * - the IKE SA is deleted causing the old child to
@@ -514,19 +494,8 @@ stf_status initiate_v2_CREATE_CHILD_SA_rekey_child_request(struct ike_sa *ike,
 		}
 	}
 
-	/*
-	 * HACK: Use the CREATE_CHILD_SA proposal suite
-	 * hopefully generated during the CHILD SA's
-	 * initiation.
-	 *
-	 * XXX: this code should be either using get_v2...()
-	 * (hard to figure out what DEFAULT_DH is) or saving
-	 * the proposal in the state.
-	 */
-	pexpect(cc->v2_create_child_proposals != NULL);
-
 	if (!emit_v2_child_request_payloads(larval_child,
-					    cc->v2_create_child_proposals,
+					    larval_child->sa.st_v2_create_child_sa_proposals,
 					    request.pbs)) {
 		return STF_INTERNAL_ERROR;
 	}
@@ -542,20 +511,32 @@ stf_status process_v2_CREATE_CHILD_SA_rekey_child_request(struct ike_sa *ike,
 							  struct child_sa *larval_child,
 							  struct msg_digest *md)
 {
-	pexpect(larval_child != NULL);
 
-	pexpect(larval_child->sa.st_ipsec_pred == SOS_NOBODY); /* TBD */
-	if (!ikev2_rekey_child_resp(ike, larval_child, md)) {
+	struct child_sa *predecessor = find_v2N_REKEY_SA_child(ike, md);
+	if (predecessor == NULL) {
 		/* already logged; already recorded */
-		return STF_FAIL;
+		return STF_OK; /*IKE*/
 	}
-	pexpect(larval_child->sa.st_ipsec_pred != SOS_NOBODY);
+
+	pexpect(larval_child == NULL);
+	larval_child = new_v2_child_state(predecessor->sa.st_connection,
+					  ike, IPSEC_SA, SA_RESPONDER,
+					  STATE_V2_REKEY_CHILD_R0,
+					  null_fd);
+	ike->sa.st_v2_larval_responder_sa = larval_child;
+	larval_child->sa.st_ipsec_pred = predecessor->sa.st_serialno;
+	larval_child->sa.st_v2_create_child_sa_proposals =
+		get_v2_CREATE_CHILD_SA_rekey_child_proposals(ike,
+							     predecessor->sa.st_v2_accepted_proposal,
+							     larval_child);
 
 	if (!child_rekey_responder_ts_verify(larval_child, md)) {
 		record_v2N_response(ike->sa.st_logger, ike, md,
 				    v2N_TS_UNACCEPTABLE, NULL/*no data*/,
 				    ENCRYPTED_PAYLOAD);
-		return STF_FAIL;
+		delete_state(&larval_child->sa);
+		ike->sa.st_v2_larval_responder_sa = NULL;
+		return STF_OK; /*IKE*/
 	}
 
 	return process_v2_CREATE_CHILD_SA_request(ike, larval_child, md);
@@ -577,54 +558,36 @@ void submit_v2_CREATE_CHILD_SA_new_child(struct ike_sa *ike,
 					 lset_t policy, int try,
 					 struct fd *whackfd)
 {
-	struct child_sa *child = new_v2_child_state(c, ike, IPSEC_SA,
-						    SA_INITIATOR,
-						    STATE_V2_NEW_CHILD_I0,
-						    whackfd);
+	struct child_sa *larval_child = new_v2_child_state(c, ike, IPSEC_SA,
+							   SA_INITIATOR,
+							   STATE_V2_NEW_CHILD_I0,
+							   whackfd);
 
-	free_chunk_content(&child->sa.st_ni); /* this is from the parent. */
-	free_chunk_content(&child->sa.st_nr); /* this is from the parent. */
-	child->sa.st_try = try;
+	free_chunk_content(&larval_child->sa.st_ni); /* this is from the parent. */
+	free_chunk_content(&larval_child->sa.st_nr); /* this is from the parent. */
+	larval_child->sa.st_try = try;
 
 	/* share the love; XXX: something better? */
-	close_any(&ike->sa.st_logger->object_whackfd);
-	ike->sa.st_logger->object_whackfd = fd_dup(whackfd, HERE);
-	child->sa.st_policy = policy;
+	fd_delref(&ike->sa.st_logger->object_whackfd);
+	ike->sa.st_logger->object_whackfd = fd_addref(whackfd);
+	larval_child->sa.st_policy = policy;
 
-	llog_sa(RC_LOG, child,
+	llog_sa(RC_LOG, larval_child,
 		"initiating Child SA using IKE SA #%lu", ike->sa.st_serialno);
 
-
-	/*
-	 * Use the CREATE_CHILD_SA proposal suite - the
-	 * proposal generated during IKE_AUTH will have been
-	 * stripped of DH.
-	 *
-	 * XXX: If the IKE SA's DH changes, then the child
-	 * proposals will be re-generated.  Should the child
-	 * proposals instead be somehow stored in state and
-	 * dragged around?
-	 */
-	const struct dh_desc *default_dh =
-		c->policy & POLICY_PFS ? ike->sa.st_oakley.ta_dh : NULL;
-	struct ikev2_proposals *child_proposals =
-		get_v2_create_child_proposals(c,
-					      "ESP/AH initiator emitting proposals",
-					      default_dh,
-					      child->sa.st_logger);
-	/* see emit_v2_child_sa_request_payloads */
-	passert(c->v2_create_child_proposals != NULL);
-
-	child->sa.st_pfs_group = ikev2_proposals_first_dh(child_proposals, child->sa.st_logger);
+	larval_child->sa.st_v2_create_child_sa_proposals =
+		get_v2_CREATE_CHILD_SA_new_child_proposals(ike, larval_child);
+	larval_child->sa.st_pfs_group =
+		ikev2_proposals_first_dh(larval_child->sa.st_v2_create_child_sa_proposals);
 
 	policy_buf pb;
 	dbg("#%lu submitting crypto needed to initiate Child SA using IKE SA #%lu policy=%s pfs=%s",
-	    child->sa.st_serialno,
+	    larval_child->sa.st_serialno,
 	    ike->sa.st_serialno,
 	    str_policy(policy, &pb),
-	    child->sa.st_pfs_group == NULL ? "no-pfs" : child->sa.st_pfs_group->common.fqn);
+	    larval_child->sa.st_pfs_group == NULL ? "no-pfs" : larval_child->sa.st_pfs_group->common.fqn);
 
-	submit_ke_and_nonce(&child->sa, child->sa.st_pfs_group /*possibly-null*/,
+	submit_ke_and_nonce(&larval_child->sa, larval_child->sa.st_pfs_group /*possibly-null*/,
 			    queue_v2_CREATE_CHILD_SA_initiator,
 			    "Child Initiator KE? and nonce");
 }
@@ -633,8 +596,6 @@ stf_status initiate_v2_CREATE_CHILD_SA_new_child_request(struct ike_sa *ike,
 							 struct child_sa *larval_child,
 							 struct msg_digest *null_md UNUSED)
 {
-	struct connection *cc = larval_child->sa.st_connection;
-
 	if (!ike->sa.st_viable_parent) {
 		/*
 		 * This return will delete the larval child.
@@ -675,19 +636,8 @@ stf_status initiate_v2_CREATE_CHILD_SA_new_child_request(struct ike_sa *ike,
 		return STF_INTERNAL_ERROR;
 	}
 
-	/*
-	 * HACK: Use the CREATE_CHILD_SA proposal suite
-	 * hopefully generated during the CHILD SA's
-	 * initiation.
-	 *
-	 * XXX: this code should be either using get_v2...()
-	 * (hard to figure out what DEFAULT_DH is) or saving
-	 * the proposal in the state.
-	 */
-	pexpect(cc->v2_create_child_proposals != NULL);
-
 	if (!emit_v2_child_request_payloads(larval_child,
-					    cc->v2_create_child_proposals,
+					    larval_child->sa.st_v2_create_child_sa_proposals,
 					    request.pbs)) {
 		return STF_INTERNAL_ERROR;
 	}
@@ -703,7 +653,14 @@ stf_status process_v2_CREATE_CHILD_SA_new_child_request(struct ike_sa *ike,
 							struct child_sa *larval_child,
 							struct msg_digest *md)
 {
-	pexpect(larval_child != NULL);
+	pexpect(larval_child == NULL);
+	larval_child = new_v2_child_state(ike->sa.st_connection,
+					  ike, IPSEC_SA, SA_RESPONDER,
+					  STATE_V2_NEW_CHILD_R0,
+					  null_fd);
+	ike->sa.st_v2_larval_responder_sa = larval_child;
+	larval_child->sa.st_v2_create_child_sa_proposals =
+		get_v2_CREATE_CHILD_SA_new_child_proposals(ike, larval_child);
 
 	/* state m/c created CHILD SA */
 	pexpect(larval_child->sa.st_ipsec_pred == SOS_NOBODY);
@@ -712,7 +669,9 @@ stf_status process_v2_CREATE_CHILD_SA_new_child_request(struct ike_sa *ike,
 		/* already logged */
 		record_v2N_response(larval_child->sa.st_logger, ike, md,
 				    n, NULL/*no-data*/, ENCRYPTED_PAYLOAD);
-		return STF_FAIL;
+		delete_state(&larval_child->sa);
+		ike->sa.st_v2_larval_responder_sa = NULL;
+		return STF_OK; /*IKE*/
 	}
 
 	return process_v2_CREATE_CHILD_SA_request(ike, larval_child, md);
@@ -733,7 +692,9 @@ stf_status process_v2_CREATE_CHILD_SA_request(struct ike_sa *ike,
 					      struct child_sa *larval_child,
 					      struct msg_digest *md)
 {
-	pexpect(larval_child != NULL);
+	v2_notification_t n;
+
+	pexpect(larval_child != NULL); /* created by caller */
 
 	free_chunk_content(&larval_child->sa.st_ni); /* this is from the parent. */
 	free_chunk_content(&larval_child->sa.st_nr); /* this is from the parent. */
@@ -747,20 +708,21 @@ stf_status process_v2_CREATE_CHILD_SA_request(struct ike_sa *ike,
 		record_v2N_response(ike->sa.st_logger, ike, md,
 				    v2N_INVALID_SYNTAX, NULL/*no-data*/,
 				    ENCRYPTED_PAYLOAD);
+		delete_state(&larval_child->sa);
+		ike->sa.st_v2_larval_responder_sa = NULL;
 		return STF_FATAL; /* invalid syntax means we're dead */
 	}
 
-	stf_status ps = process_v2_childs_sa_payload("CREATE_CHILD_SA request",
-						     ike, larval_child, md,
-						     /*expect-accepted-proposal?*/false);
-	if (ps > STF_FAIL) {
-		v2_notification_t n = ps - STF_FAIL;
+	n = process_v2_childs_sa_payload("CREATE_CHILD_SA request",
+					 ike, larval_child, md,
+					 larval_child->sa.st_v2_create_child_sa_proposals,
+					 /*expect-accepted-proposal?*/false);
+	if (n != v2N_NOTHING_WRONG) {
 		record_v2N_response(ike->sa.st_logger, ike, md,
 				    n, NULL/*no-data*/, ENCRYPTED_PAYLOAD);
-		return STF_FAIL; /* CHILD, NOT IKE */
-	}
-	if (ps != STF_OK) {
-		return ps;
+		delete_state(&larval_child->sa);
+		ike->sa.st_v2_larval_responder_sa = NULL;
+		return v2_notification_fatal(n) ? STF_FATAL : STF_OK; /*IKE*/
 	}
 
 	/*
@@ -777,7 +739,9 @@ stf_status process_v2_CREATE_CHILD_SA_request(struct ike_sa *ike,
 			       md->chain[ISAKMP_NEXT_v2KE], larval_child->sa.st_logger)) {
 			record_v2N_response(larval_child->sa.st_logger, ike, md, v2N_INVALID_SYNTAX,
 					    NULL/*no data*/, ENCRYPTED_PAYLOAD);
-			return STF_FAIL;
+			delete_state(&larval_child->sa);
+			ike->sa.st_v2_larval_responder_sa = NULL;
+			return STF_OK; /*IKE*/
 		}
 	}
 
@@ -787,7 +751,7 @@ stf_status process_v2_CREATE_CHILD_SA_request(struct ike_sa *ike,
 	 * acting more like a flag or perhaps, even though DH
 	 * was negotiated it can be ignored?
 	 */
-	submit_ke_and_nonce(&larval_child->sa,
+	submit_ke_and_nonce(&ike->sa,
 			    larval_child->sa.st_pfs_group != NULL ? larval_child->sa.st_oakley.ta_dh : NULL,
 			    process_v2_CREATE_CHILD_SA_request_continue_1,
 			    "Child Rekey Responder KE and nonce nr");
@@ -830,14 +794,14 @@ static bool record_v2_child_response(struct ike_sa *ike, struct child_sa *child,
 	return true;
 }
 
-static stf_status process_v2_CREATE_CHILD_SA_request_continue_1(struct state *larval_child_sa,
+static stf_status process_v2_CREATE_CHILD_SA_request_continue_1(struct state *ike_sa,
 								struct msg_digest *request_md,
 								struct dh_local_secret *local_secret,
 								chunk_t *nonce)
 {
 	/* responder processing request */
-	struct child_sa *larval_child = pexpect_child_sa(larval_child_sa);
-	struct ike_sa *ike = ike_sa(&larval_child->sa, HERE);
+	struct ike_sa *ike = pexpect_ike_sa(ike_sa);
+	struct child_sa *larval_child = ike->sa.st_v2_larval_responder_sa;
 	pexpect(v2_msg_role(request_md) == MESSAGE_REQUEST); /* i.e., MD!=NULL */
 	pexpect(larval_child->sa.st_sa_role == SA_RESPONDER);
 	dbg("%s() for #%lu %s",
@@ -867,7 +831,7 @@ static stf_status process_v2_CREATE_CHILD_SA_request_continue_1(struct state *la
 	if (local_secret != NULL) {
 		unpack_KE_from_helper(&larval_child->sa, local_secret, &larval_child->sa.st_gr);
 		/* initiate calculation of g^xy */
-		submit_dh_shared_secret(&larval_child->sa, larval_child->sa.st_gi,
+		submit_dh_shared_secret(&ike->sa, &larval_child->sa, larval_child->sa.st_gi,
 					process_v2_CREATE_CHILD_SA_request_continue_2,
 					HERE);
 		return STF_SUSPEND;
@@ -878,7 +842,9 @@ static stf_status process_v2_CREATE_CHILD_SA_request_continue_1(struct state *la
 		/* already logged */
 		record_v2N_response(larval_child->sa.st_logger, ike, request_md,
 				    n, NULL/*no-data*/, ENCRYPTED_PAYLOAD);
-		return v2_notification_fatal(n) ? STF_FATAL : STF_FAIL;
+		delete_state(&larval_child->sa);
+		ike->sa.st_v2_larval_responder_sa = NULL;
+		return v2_notification_fatal(n) ? STF_FATAL : STF_OK; /*IKE*/
 	}
 
 	/* install inbound and outbound SPI info */
@@ -887,21 +853,19 @@ static stf_status process_v2_CREATE_CHILD_SA_request_continue_1(struct state *la
 		record_v2N_response(larval_child->sa.st_logger, ike, request_md,
 				    v2N_TS_UNACCEPTABLE, NULL/*no-data*/,
 				    ENCRYPTED_PAYLOAD);
-		return STF_FAIL;
+		delete_state(&larval_child->sa);
+		ike->sa.st_v2_larval_responder_sa = NULL;
+		return STF_OK; /*IKE*/
 	}
 
 	/*
-	 * Check to see if we need to release an old instance
-	 * Note that this will call delete on the old
-	 * connection we should do this after installing
-	 * ipsec_sa, but that will give us a "eroute in use"
-	 * error.
+	 * Mark that the connection has an established Child SA
+	 * associated with it.
 	 *
-	 * XXX: useless?
+	 * (The IKE SA's connection may not be the same as the Child
+	 * SAs connection).
 	 */
-	ike->sa.st_connection->newest_ike_sa = ike->sa.st_serialno;
-
-	/* mark the connection as now having an IPsec SA associated with it. */
+	pexpect(ike->sa.st_connection->newest_ike_sa == ike->sa.st_serialno);
 	set_newest_ipsec_sa(enum_name(&ikev2_exchange_names, request_md->hdr.isa_xchg),
 			    &larval_child->sa);
 
@@ -909,15 +873,24 @@ static stf_status process_v2_CREATE_CHILD_SA_request_continue_1(struct state *la
 		return STF_INTERNAL_ERROR;
 	}
 
+	/*
+	 * XXX: fudge a state transition.
+	 *
+	 * Code extracted and simplified from
+	 * success_v2_state_transition(); suspect very similar code
+	 * will appear in the initiator.
+	 */
+	v2_child_sa_established(ike, larval_child);
+
 	return STF_OK;
 }
 
-static stf_status process_v2_CREATE_CHILD_SA_request_continue_2(struct state *larval_child_sa,
+static stf_status process_v2_CREATE_CHILD_SA_request_continue_2(struct state *ike_sa,
 								struct msg_digest *request_md)
 {
 	/* 'child' responding to request */
-	struct child_sa *larval_child = pexpect_child_sa(larval_child_sa);
-	struct ike_sa *ike = ike_sa(&larval_child->sa, HERE);
+	struct ike_sa *ike = pexpect_ike_sa(ike_sa);
+	struct child_sa *larval_child = ike->sa.st_v2_larval_responder_sa;
 	passert(v2_msg_role(request_md) == MESSAGE_REQUEST); /* i.e., MD!=NULL */
 	passert(larval_child->sa.st_sa_role == SA_RESPONDER);
 	dbg("%s() for #%lu %s",
@@ -936,8 +909,9 @@ static stf_status process_v2_CREATE_CHILD_SA_request_continue_2(struct state *la
 		pexpect_fail(larval_child->sa.st_logger, HERE,
 			     "sponsoring child state #%lu has no parent state #%lu",
 			     larval_child->sa.st_serialno, larval_child->sa.st_clonedfrom);
-		/* XXX: release child? */
-		return STF_FATAL;
+		delete_state(&larval_child->sa);
+		ike->sa.st_v2_larval_responder_sa = NULL;
+		return STF_OK; /*IKE*/
 	}
 
 	if (larval_child->sa.st_dh_shared_secret == NULL) {
@@ -945,7 +919,9 @@ static stf_status process_v2_CREATE_CHILD_SA_request_continue_2(struct state *la
 		record_v2N_response(larval_child->sa.st_logger, ike, request_md,
 				    v2N_INVALID_SYNTAX, NULL,
 				    ENCRYPTED_PAYLOAD);
-		return STF_FATAL; /* kill family */
+		delete_state(&larval_child->sa);
+		ike->sa.st_v2_larval_responder_sa = NULL;
+		return STF_FATAL; /* kill IKE family */
 	}
 
 	v2_notification_t n = process_v2_child_request_payloads(ike, larval_child, request_md);
@@ -953,7 +929,9 @@ static stf_status process_v2_CREATE_CHILD_SA_request_continue_2(struct state *la
 		/* already logged */
 		record_v2N_response(larval_child->sa.st_logger, ike, request_md,
 				    n, NULL/*no-data*/, ENCRYPTED_PAYLOAD);
-		return v2_notification_fatal(n) ? STF_FATAL : STF_FAIL;
+		delete_state(&larval_child->sa);
+		ike->sa.st_v2_larval_responder_sa = NULL;
+		return v2_notification_fatal(n) ? STF_FATAL : STF_OK; /*IKE*/
 	}
 
 
@@ -963,21 +941,19 @@ static stf_status process_v2_CREATE_CHILD_SA_request_continue_2(struct state *la
 		record_v2N_response(larval_child->sa.st_logger, ike, request_md,
 				    v2N_TS_UNACCEPTABLE, NULL/*no-data*/,
 				    ENCRYPTED_PAYLOAD);
-		return STF_FAIL;
+		delete_state(&larval_child->sa);
+		ike->sa.st_v2_larval_responder_sa = NULL;
+		return STF_OK; /*IKE*/
 	}
 
 	/*
-	 * Check to see if we need to release an old instance
-	 * Note that this will call delete on the old
-	 * connection we should do this after installing
-	 * ipsec_sa, but that will give us a "eroute in use"
-	 * error.
+	 * Mark that the connection has an established Child SA
+	 * associated with it.
 	 *
-	 * XXX: useless?
+	 * (The IKE SA's connection may not be the same as the Child
+	 * SAs connection).
 	 */
-	ike->sa.st_connection->newest_ike_sa = ike->sa.st_serialno;
-
-	/* mark the connection as now having an IPsec SA associated with it. */
+	pexpect(ike->sa.st_connection->newest_ike_sa == ike->sa.st_serialno);
 	set_newest_ipsec_sa(enum_name(&ikev2_exchange_names, request_md->hdr.isa_xchg),
 			    &larval_child->sa);
 
@@ -985,7 +961,16 @@ static stf_status process_v2_CREATE_CHILD_SA_request_continue_2(struct state *la
 		return STF_INTERNAL_ERROR;
 	}
 
-	return STF_OK;
+	/*
+	 * XXX: fudge a state transition.
+	 *
+	 * Code extracted and simplified from
+	 * success_v2_state_transition(); suspect very similar code
+	 * will appear in the initiator.
+	 */
+	v2_child_sa_established(ike, larval_child);
+
+	return STF_OK; /*IKE*/
 }
 
 /*
@@ -999,6 +984,7 @@ stf_status process_v2_CREATE_CHILD_SA_child_response(struct ike_sa *ike,
 						     struct child_sa *larval_child,
 						     struct msg_digest *response_md)
 {
+	v2_notification_t n;
 	pexpect(larval_child != NULL);
 
 	/* Ni in */
@@ -1015,16 +1001,18 @@ stf_status process_v2_CREATE_CHILD_SA_child_response(struct ike_sa *ike,
 		return STF_FATAL;
 	}
 
-	stf_status ps = process_v2_childs_sa_payload("CREATE_CHILD_SA responder matching remote ESP/AH proposals",
-						     ike, larval_child, response_md,
-						     /*expect-accepted-proposal?*/true);
-	if (ps != STF_OK) {
+	n = process_v2_childs_sa_payload("CREATE_CHILD_SA responder matching remote ESP/AH proposals",
+					 ike, larval_child, response_md,
+					 larval_child->sa.st_v2_create_child_sa_proposals,
+					 /*expect-accepted-proposal?*/true);
+	if (n != v2N_NOTHING_WRONG) {
 		/*
-		 * Kill the child, but not the IKE SA.
+		 * Kill the child, but not the IKE SA?
 		 *
-		 * XXX: initiator; need to initiate a delete exchange.
+		 * XXX: initiator; need to initiate a delete
+		 * exchange.
 		 */
-		return STF_FAIL;
+		return v2_notification_fatal(n) ? STF_FATAL : STF_FAIL;
 	}
 
 	/*
@@ -1032,21 +1020,17 @@ stf_status process_v2_CREATE_CHILD_SA_child_response(struct ike_sa *ike,
 	 */
 	if (larval_child->sa.st_pfs_group == NULL) {
 		v2_notification_t n = process_v2_child_response_payloads(ike, larval_child, response_md);
-		if (v2_notification_fatal(n)) {
+		if (n != v2N_NOTHING_WRONG) {
 			/*
-			 * XXX: initiator; need to initiate a fatal
-			 * error notification exchange.
-			 */
-			return STF_FATAL;
-		} else if (n != v2N_NOTHING_WRONG) {
-			/*
+			 * Kill the child, but not the IKE SA?
+			 *
 			 * XXX: initiator; need to initiate a delete
 			 * exchange.
 			 */
-			return STF_FAIL;
-		} else {
-			return STF_OK;
+			return v2_notification_fatal(n) ? STF_FATAL : STF_FAIL;
 		}
+		llog_v2_child_sa_established(ike, larval_child);
+		return STF_OK;
 	}
 
 	/*
@@ -1065,7 +1049,7 @@ stf_status process_v2_CREATE_CHILD_SA_child_response(struct ike_sa *ike,
 		return STF_FAIL; /* XXX: STF_FATAL? */
 	}
 	chunk_t remote_ke = larval_child->sa.st_gr;
-	submit_dh_shared_secret(&larval_child->sa, remote_ke,
+	submit_dh_shared_secret(&larval_child->sa, &larval_child->sa, remote_ke,
 				process_v2_CREATE_CHILD_SA_child_response_continue_1, HERE);
 	return STF_SUSPEND;
 }
@@ -1113,15 +1097,16 @@ static stf_status process_v2_CREATE_CHILD_SA_child_response_continue_1(struct st
 		 * notification exchange.
 		 */
 		return STF_FATAL;
-	} else if (n != v2N_NOTHING_WRONG) {
+	}
+
+	if (n != v2N_NOTHING_WRONG) {
 		/*
 		 * XXX: initiator; need to intiate a delete exchange.
 		 */
 		return STF_FAIL;
-	} else {
-		return STF_OK;
 	}
 
+	llog_v2_child_sa_established(ike, larval_child);
 	return STF_OK;
 }
 
@@ -1148,6 +1133,8 @@ struct child_sa *submit_v2_CREATE_CHILD_SA_rekey_ike(struct ike_sa *ike)
 	larval_ike->sa.st_ike_pred = ike->sa.st_serialno;
 	larval_ike->sa.st_try = 1;
 	larval_ike->sa.st_policy = LEMPTY;
+	larval_ike->sa.st_v2_create_child_sa_proposals =
+		ikev2_proposals_from_proposal("rekeying ike", ike->sa.st_v2_accepted_proposal);
 
 	free_chunk_content(&larval_ike->sa.st_ni); /* this is from the parent. */
 	free_chunk_content(&larval_ike->sa.st_nr); /* this is from the parent. */
@@ -1181,8 +1168,15 @@ stf_status process_v2_CREATE_CHILD_SA_rekey_ike_request(struct ike_sa *ike,
 							struct child_sa *larval_ike,
 							struct msg_digest *request_md)
 {
-	pexpect(larval_ike != NULL); /* not yet emancipated */
-	pexpect(ike != NULL);
+	v2_notification_t n;
+
+	pexpect(larval_ike == NULL);
+	larval_ike = new_v2_child_state(ike->sa.st_connection,
+					ike, IKE_SA, SA_RESPONDER,
+					STATE_V2_REKEY_IKE_R0,
+					null_fd);
+	ike->sa.st_v2_larval_responder_sa = larval_ike;
+
 	struct connection *c = larval_ike->sa.st_connection;
 
 	free_chunk_content(&larval_ike->sa.st_ni); /* this is from the parent. */
@@ -1193,51 +1187,59 @@ stf_status process_v2_CREATE_CHILD_SA_rekey_ike_request(struct ike_sa *ike,
 		/*
 		 * Presumably not our fault.  A syntax error response
 		 * implicitly kills the entire family.
+		 *
+		 * Already logged?
 		 */
 		record_v2N_response(ike->sa.st_logger, ike, request_md,
 				    v2N_INVALID_SYNTAX, NULL/*no-data*/,
 				    ENCRYPTED_PAYLOAD);
-		return STF_FATAL; /* we're doomed */
+		delete_state(&larval_ike->sa);
+		ike->sa.st_v2_larval_responder_sa = NULL;
+		return STF_FATAL; /* IKE family is doomed */
 	}
 
 	/* Get the proposals ready. */
-	struct ikev2_proposals *ike_proposals =
-		get_v2_ike_proposals(c, "IKE SA responding to rekey", ike->sa.st_logger);
+	const struct ikev2_proposals *ike_proposals = c->config->v2_ike_proposals;
 
 	struct payload_digest *const sa_pd = request_md->chain[ISAKMP_NEXT_v2SA];
-	stf_status ret = ikev2_process_sa_payload("IKE Rekey responder child",
-						  &sa_pd->pbs,
-						  /*expect_ike*/ true,
-						  /*expect_spi*/ true,
-						  /*expect_accepted*/ false,
-						  LIN(POLICY_OPPORTUNISTIC, c->policy),
-						  &larval_ike->sa.st_accepted_ike_proposal,
-						  ike_proposals, larval_ike->sa.st_logger);
-	if (ret != STF_OK) {
+	n = ikev2_process_sa_payload("IKE Rekey responder child",
+				     &sa_pd->pbs,
+				     /*expect_ike*/ true,
+				     /*expect_spi*/ true,
+				     /*expect_accepted*/ false,
+				     LIN(POLICY_OPPORTUNISTIC, c->policy),
+				     &larval_ike->sa.st_v2_accepted_proposal,
+				     ike_proposals, larval_ike->sa.st_logger);
+	if (n != v2N_NOTHING_WRONG) {
 		pexpect(larval_ike->sa.st_sa_role == SA_RESPONDER);
-		pexpect(ret > STF_FAIL);
-		record_v2N_response(larval_ike->sa.st_logger, ike, request_md, ret - STF_FAIL, NULL,
-				    ENCRYPTED_PAYLOAD);
-		return STF_FAIL;
+		record_v2N_response(larval_ike->sa.st_logger, ike, request_md,
+				    n, NULL, ENCRYPTED_PAYLOAD);
+		delete_state(&larval_ike->sa);
+		ike->sa.st_v2_larval_responder_sa = NULL;
+		return v2_notification_fatal(n) ? STF_FATAL : STF_OK; /* IKE */
 	}
 
 	if (DBGP(DBG_BASE)) {
 		DBG_log_ikev2_proposal("accepted IKE proposal",
-				       larval_ike->sa.st_accepted_ike_proposal);
+				       larval_ike->sa.st_v2_accepted_proposal);
 	}
 
-	if (!ikev2_proposal_to_trans_attrs(larval_ike->sa.st_accepted_ike_proposal,
+	if (!ikev2_proposal_to_trans_attrs(larval_ike->sa.st_v2_accepted_proposal,
 					   &larval_ike->sa.st_oakley, larval_ike->sa.st_logger)) {
 		llog_sa(RC_LOG_SERIOUS, larval_ike,
 			"IKE responder accepted an unsupported algorithm");
-		return STF_FATAL;
+		delete_state(&larval_ike->sa);
+		ike->sa.st_v2_larval_responder_sa = NULL;
+		return STF_FATAL; /* IKE family is doomed */
 	}
 
 	if (!v2_accept_ke_for_proposal(ike, &larval_ike->sa, request_md,
 				       larval_ike->sa.st_oakley.ta_dh,
 				       ENCRYPTED_PAYLOAD)) {
 		/* passert(reply-recorded) */
-		return STF_FAIL;
+		delete_state(&larval_ike->sa);
+		ike->sa.st_v2_larval_responder_sa = NULL;
+		return STF_OK; /* IKE */
 	}
 
 	/*
@@ -1250,26 +1252,29 @@ stf_status process_v2_CREATE_CHILD_SA_rekey_ike_request(struct ike_sa *ike,
 	pexpect(larval_ike->sa.st_pfs_group == NULL);
 	if (!unpack_KE(&larval_ike->sa.st_gi, "Gi", larval_ike->sa.st_oakley.ta_dh,
 		       request_md->chain[ISAKMP_NEXT_v2KE], larval_ike->sa.st_logger)) {
+		/* Already logged */
 		record_v2N_response(ike->sa.st_logger, ike, request_md,
 				    v2N_INVALID_SYNTAX, NULL/*no data*/,
 				    ENCRYPTED_PAYLOAD);
-		return STF_FATAL; /* kill family */
+		delete_state(&larval_ike->sa);
+		ike->sa.st_v2_larval_responder_sa = NULL;
+		return STF_FATAL; /* IKE family is doomed */
 	}
 
-	submit_ke_and_nonce(&larval_ike->sa, larval_ike->sa.st_oakley.ta_dh,
+	submit_ke_and_nonce(&ike->sa, larval_ike->sa.st_oakley.ta_dh,
 			    process_v2_CREATE_CHILD_SA_rekey_ike_request_continue_1,
 			    "IKE rekey KE response gir");
 	return STF_SUSPEND;
 }
 
-static stf_status process_v2_CREATE_CHILD_SA_rekey_ike_request_continue_1(struct state *larval_ike_sa,
+static stf_status process_v2_CREATE_CHILD_SA_rekey_ike_request_continue_1(struct state *ike_sa,
 									  struct msg_digest *request_md,
 									  struct dh_local_secret *local_secret,
 									  chunk_t *nonce)
 {
 	/* responder processing request */
-	struct child_sa *larval_ike = pexpect_child_sa(larval_ike_sa); /* not yet emancipated */
-	struct ike_sa *ike = ike_sa(&larval_ike->sa, HERE);
+	struct ike_sa *ike = pexpect_ike_sa(ike_sa);
+	struct child_sa *larval_ike = ike->sa.st_v2_larval_responder_sa; /* not yet emancipated */
 	pexpect(v2_msg_role(request_md) == MESSAGE_REQUEST); /* i.e., MD!=NULL */
 	pexpect(larval_ike->sa.st_sa_role == SA_RESPONDER);
 	pexpect(larval_ike->sa.st_state->kind == STATE_V2_REKEY_IKE_R0);
@@ -1293,23 +1298,23 @@ static stf_status process_v2_CREATE_CHILD_SA_rekey_ike_request_continue_1(struct
 	/* initiate calculation of g^xy */
 	passert(ike_spi_is_zero(&larval_ike->sa.st_ike_rekey_spis.initiator));
 	passert(ike_spi_is_zero(&larval_ike->sa.st_ike_rekey_spis.responder));
-	ikev2_copy_cookie_from_sa(larval_ike->sa.st_accepted_ike_proposal,
+	ikev2_copy_cookie_from_sa(larval_ike->sa.st_v2_accepted_proposal,
 				  &larval_ike->sa.st_ike_rekey_spis.initiator);
 	larval_ike->sa.st_ike_rekey_spis.responder = ike_responder_spi(&request_md->sender,
 								       larval_ike->sa.st_logger);
-	submit_dh_shared_secret(&larval_ike->sa, larval_ike->sa.st_gi/*responder needs initiator KE*/,
+	submit_dh_shared_secret(&ike->sa, &larval_ike->sa, larval_ike->sa.st_gi/*responder needs initiator KE*/,
 				process_v2_CREATE_CHILD_SA_rekey_ike_request_continue_2,
 				HERE);
 
 	return STF_SUSPEND;
 }
 
-static stf_status process_v2_CREATE_CHILD_SA_rekey_ike_request_continue_2(struct state *larval_ike_sa,
+static stf_status process_v2_CREATE_CHILD_SA_rekey_ike_request_continue_2(struct state *ike_sa,
 									  struct msg_digest *request_md)
 {
 	/* 'child' responding to request */
-	struct child_sa *larval_ike = pexpect_child_sa(larval_ike_sa); /* not yet emancipated */
-	struct ike_sa *ike = ike_sa(&larval_ike->sa, HERE);
+	struct ike_sa *ike = pexpect_ike_sa(ike_sa);
+	struct child_sa *larval_ike = ike->sa.st_v2_larval_responder_sa; /* not yet emancipated */
 	passert(v2_msg_role(request_md) == MESSAGE_REQUEST); /* i.e., MD!=NULL */
 	passert(larval_ike->sa.st_sa_role == SA_RESPONDER);
 	pexpect(larval_ike->sa.st_state->kind == STATE_V2_REKEY_IKE_R0);
@@ -1329,7 +1334,9 @@ static stf_status process_v2_CREATE_CHILD_SA_rekey_ike_request_continue_2(struct
 		record_v2N_response(ike->sa.st_logger, ike, request_md,
 				    v2N_INVALID_SYNTAX, NULL,
 				    ENCRYPTED_PAYLOAD);
-		return STF_FATAL; /* kill family */
+		delete_state(&larval_ike->sa);
+		ike->sa.st_v2_larval_responder_sa = NULL;
+		return STF_FATAL; /* IKE family is doomed */
 	}
 
 	calc_v2_keymat(&larval_ike->sa,
@@ -1344,7 +1351,30 @@ static stf_status process_v2_CREATE_CHILD_SA_rekey_ike_request_continue_2(struct
 		return STF_INTERNAL_ERROR;
 	}
 
-	return STF_OK;
+	ikev2_child_emancipate(ike, larval_ike);
+	/* Emancipated ST answers to no one - it's an IKE SA */
+	v2_msgid_schedule_next_initiator(pexpect_ike_sa(&larval_ike->sa));
+
+	/*
+	 * Announce this to the world.
+	 */
+	LLOG_JAMBUF(RC_LOG_SERIOUS, larval_ike->sa.st_logger, buf) {
+		jam(buf, "rekeyed IKE SA "PRI_SO" ", ike->sa.st_serialno);
+		jam_v2_ike_details(buf, &larval_ike->sa);
+	}
+
+	/*
+	 * Count successful transition into an established
+	 * state.
+	 */
+	pstat_sa_established(&larval_ike->sa);
+	release_any_whack(&larval_ike->sa, HERE, "IKEv2 transitions finished");
+
+	/* Schedule for whatever timeout is specified */
+	delete_event(&larval_ike->sa); /* relying on replace */
+	schedule_v2_replace_event(&larval_ike->sa);
+
+	return STF_OK; /* IKE */
 }
 
 /*
@@ -1355,6 +1385,7 @@ stf_status process_v2_CREATE_CHILD_SA_rekey_ike_response(struct ike_sa *ike,
 							 struct child_sa *larval_ike,
 							 struct msg_digest *response_md)
 {
+	v2_notification_t n;
 	pexpect(larval_ike != NULL);
 	struct state *st = &larval_ike->sa;
 	pexpect(ike != NULL);
@@ -1371,36 +1402,36 @@ stf_status process_v2_CREATE_CHILD_SA_rekey_ike_response(struct ike_sa *ike,
 		return STF_FATAL; /* NEED RESTART? */
 	}
 
-	/* Get the proposals ready. */
-	struct ikev2_proposals *ike_proposals =
-		get_v2_ike_proposals(c, "IKE SA accept response to rekey",
-				     larval_ike->sa.st_logger);
-
+	/*
+	 * Parse the proposal, determining what was accepted, and confirm
+	 * that it matches the rekey proposal originally sent.
+	 */
 	struct payload_digest *const sa_pd = response_md->chain[ISAKMP_NEXT_v2SA];
-	stf_status ret = ikev2_process_sa_payload("IKE initiator (accepting)",
-						  &sa_pd->pbs,
-						  /*expect_ike*/ true,
-						  /*expect_spi*/ true,
-						  /*expect_accepted*/ true,
-						  LIN(POLICY_OPPORTUNISTIC, c->policy),
-						  &larval_ike->sa.st_accepted_ike_proposal,
-						  ike_proposals, larval_ike->sa.st_logger);
-	if (ret != STF_OK) {
+	n = ikev2_process_sa_payload("IKE initiator (accepting)",
+				     &sa_pd->pbs,
+				     /*expect_ike*/ true,
+				     /*expect_spi*/ true,
+				     /*expect_accepted*/ true,
+				     LIN(POLICY_OPPORTUNISTIC, c->policy),
+				     &larval_ike->sa.st_v2_accepted_proposal,
+				     larval_ike->sa.st_v2_create_child_sa_proposals,
+				     larval_ike->sa.st_logger);
+	if (n != v2N_NOTHING_WRONG) {
 		dbg("failed to accept IKE SA, REKEY, response, in process_v2_CREATE_CHILD_SA_rekey_ike_response");
-		return ret; /* initiator; no response */
+		return v2_notification_fatal(n) ? STF_FATAL : STF_FAIL; /* initiator; no response */
 	}
 
 	if (DBGP(DBG_BASE)) {
 		DBG_log_ikev2_proposal("accepted IKE proposal",
-				       larval_ike->sa.st_accepted_ike_proposal);
+				       larval_ike->sa.st_v2_accepted_proposal);
 	}
-	if (!ikev2_proposal_to_trans_attrs(larval_ike->sa.st_accepted_ike_proposal,
+	if (!ikev2_proposal_to_trans_attrs(larval_ike->sa.st_v2_accepted_proposal,
 					   &larval_ike->sa.st_oakley, larval_ike->sa.st_logger)) {
 		llog_sa(RC_LOG_SERIOUS, larval_ike,
 			"IKE responder accepted an unsupported algorithm");
 		/* free early return items */
-		free_ikev2_proposal(&larval_ike->sa.st_accepted_ike_proposal);
-		passert(larval_ike->sa.st_accepted_ike_proposal == NULL);
+		free_ikev2_proposal(&larval_ike->sa.st_v2_accepted_proposal);
+		passert(larval_ike->sa.st_v2_accepted_proposal == NULL);
 		return STF_FATAL;
 	}
 
@@ -1419,11 +1450,11 @@ stf_status process_v2_CREATE_CHILD_SA_rekey_ike_response(struct ike_sa *ike,
 	/* fill in the missing responder SPI */
 	passert(!ike_spi_is_zero(&larval_ike->sa.st_ike_rekey_spis.initiator));
 	passert(ike_spi_is_zero(&larval_ike->sa.st_ike_rekey_spis.responder));
-	ikev2_copy_cookie_from_sa(larval_ike->sa.st_accepted_ike_proposal,
+	ikev2_copy_cookie_from_sa(larval_ike->sa.st_v2_accepted_proposal,
 				  &larval_ike->sa.st_ike_rekey_spis.responder);
 
 	/* initiate calculation of g^xy for rekey */
-	submit_dh_shared_secret(&larval_ike->sa, larval_ike->sa.st_gr/*initiator needs responder's KE*/,
+	submit_dh_shared_secret(&larval_ike->sa, &larval_ike->sa, larval_ike->sa.st_gr/*initiator needs responder's KE*/,
 				process_v2_CREATE_CHILD_SA_rekey_ike_response_continue_1,
 				HERE);
 	return STF_SUSPEND;
@@ -1481,15 +1512,12 @@ stf_status process_v2_CREATE_CHILD_SA_failure_response(struct ike_sa *ike,
 
 	for (struct payload_digest *ntfy = md->chain[ISAKMP_NEXT_v2N]; ntfy != NULL; ntfy = ntfy->next) {
 		v2_notification_t n = ntfy->payload.v2n.isan_type;
-		/* same scope */
-		esb_buf esb;
-		const char *name = enum_show_short(&ikev2_notify_names, n, &esb);
-
 		if (n < v2N_ERROR_PSTATS_ROOF) {
 			pstat(ikev2_recv_notifies_e, n);
+			enum_buf esb;
 			llog_sa(RC_LOG_SERIOUS, child,
 				"CREATE_CHILD_SA failed with error notification %s",
-				name);
+				str_enum_short(&v2_notification_names, n, &esb));
 			dbg("re-add child to pending queue with exponential back-off?");
 			break;
 		}

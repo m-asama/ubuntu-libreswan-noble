@@ -38,7 +38,6 @@
 #include "ip_address.h"
 #include "ip_range.h"
 #include "log.h"
-#include "state_db.h"
 
 #define SENTINEL (unsigned)-1
 #define ENTRY_UNUSED (unsigned)-2
@@ -336,11 +335,13 @@ static bool can_reuse_lease(const struct connection *c)
 	 * Cannot share with PSK - it either uses GroupID or
 	 * a non-unique ID_IP* due to clients using pre-NAT IP address
 	 */
-	if (((c->policy & POLICY_PSK) != LEMPTY) || c->spd.that.authby == AUTHBY_PSK)
+	if (((c->policy & POLICY_PSK) != LEMPTY) ||
+	    c->spd.that.host->config->authby == AUTHBY_PSK)
 		return false;
 
 	/* Cannot share with NULL authentication */
-	if (((c->policy & POLICY_AUTH_NULL) != LEMPTY) || c->spd.that.authby == AUTHBY_NULL)
+	if (((c->policy & POLICY_AUTH_NULL) != LEMPTY) ||
+	    c->spd.that.host->config->authby == AUTHBY_NULL)
 		return false;
 
 	/* Cannot share NULL/NONE ID. Also cannot share ID_IP* due to NAT and dynamic IP */
@@ -550,7 +551,7 @@ err_t lease_that_address(struct connection *c, const struct state *st)
 		DBG_pool(false, pool, "requesting %s lease for connection "PRI_CONNECTION" with '%s' and old address %s",
 			 reusable ? "reusable" : "one-time",
 			 pri_connection(c, &cb), thatstr,
-			 str_selector(&c->spd.that.client, &b));
+			 str_selector_subnet_port(&c->spd.that.client, &b));
 	}
 
 	struct lease *new_lease = NULL;
@@ -646,6 +647,7 @@ err_t lease_that_address(struct connection *c, const struct state *st)
 	c->spd.that.has_lease = true;
 	c->spd.that.has_client = true;
 	c->spd.that.client = selector_from_address(ia);
+	rehash_db_spd_route_remote_client(&c->spd);
 	new_lease->assigned_to = c->serialno;
 
 	if (DBGP(DBG_BASE)) {
@@ -658,7 +660,7 @@ err_t lease_that_address(struct connection *c, const struct state *st)
 			  pri_connection(c, &cb),
 			  pri_co(new_lease->assigned_to),
 			  thatstr,
-			  str_selector(&c->spd.that.client, &a));
+			  str_selector_subnet_port(&c->spd.that.client, &a));
 	}
 
 	return NULL;

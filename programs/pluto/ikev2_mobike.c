@@ -182,12 +182,12 @@ void mobike_possibly_send_recorded(struct ike_sa *ike, struct msg_digest *md)
 	if (mobike_check_established(&ike->sa) &&
 	    !LHAS(ike->sa.hidden_variables.st_nat_traversal, NATED_HOST) &&
 	    !endpoint_eq_endpoint(md->sender, ike->sa.st_remote_endpoint)) {
-		/* remember the established/old address and interface */
-		ip_endpoint remote = ike->sa.st_remote_endpoint;
-		const struct iface_endpoint *interface = ike->sa.st_interface;
-		/* set temp one and after the message sent reset it */
-		ike->sa.st_remote_endpoint = md->sender;
-		ike->sa.st_interface = md->iface;
+		/* swap out the remote-endpoint; restored below */
+		ip_endpoint old_remote = ike->sa.st_remote_endpoint;
+		ike->sa.st_remote_endpoint = md->sender; /* tmp */
+		/* swap out the interface; restored below */
+		struct iface_endpoint *old_interface = ike->sa.st_interface;
+		ike->sa.st_interface = md->iface; /* tmp-new */
 		/*
 		 * XXX: hopefully this call doesn't muddle the IKE
 		 * Message IDs.
@@ -195,9 +195,8 @@ void mobike_possibly_send_recorded(struct ike_sa *ike, struct msg_digest *md)
 		send_recorded_v2_message(ike, "reply packet for process_encrypted_informational_ikev2",
 					 MESSAGE_RESPONSE);
 		/* restore established address and interface */
-		ike->sa.st_remote_endpoint = remote;
-		ike->sa.st_interface = interface;
-		pexpect_st_local_endpoint(st);
+		ike->sa.st_remote_endpoint = old_remote;
+		ike->sa.st_interface = old_interface; /* restore-old */
 	}
 }
 
@@ -213,7 +212,7 @@ bool add_mobike_response_payloads(shunk_t cookie2, struct msg_digest *md,
 		(cookie2.len == 0 || emit_v2N_hunk(v2N_COOKIE2, cookie2, pbs)));
 }
 
-#ifdef XFRM_SUPPORT
+#ifdef KERNEL_XFRM
 static payload_emitter_fn add_mobike_payloads;
 static bool add_mobike_payloads(struct state *st, pb_stream *pbs)
 {
@@ -225,61 +224,31 @@ static bool add_mobike_payloads(struct state *st, pb_stream *pbs)
 }
 #endif
 
-static void ikev2_record_newaddr(struct state *st, void *arg_ip)
-{
-	ip_address *ip = arg_ip;
-
-	if (!mobike_check_established(st))
-		return;
-
-	if (address_is_specified(st->st_deleted_local_addr)) {
-		/*
-		 * A work around for delay between new address and new route
-		 * A better fix would be listen to RTM_NEWROUTE, RTM_DELROUTE
-		 */
-		if (st->st_v2_addr_change_event == NULL) {
-			event_schedule(EVENT_v2_ADDR_CHANGE,
-				       RTM_NEWADDR_ROUTE_DELAY, st);
-		} else {
-			address_buf b;
-			dbg("#%lu MOBIKE ignore address %s change pending previous",
-			    st->st_serialno, str_address_sensitive(ip, &b));
-		}
-	}
-}
-
 void record_newaddr(ip_address *ip, char *a_type)
 {
 	address_buf ip_str;
 	dbg("XFRM RTM_NEWADDR %s %s", str_address(ip, &ip_str), a_type);
-	for_each_state(ikev2_record_newaddr, ip, __func__);
-}
+	struct state_filter sf = { .where = HERE, };
+	while (next_state_new2old(&sf)) {
+		struct state *st = sf.st;
 
-static void ikev2_record_deladdr(struct state *st, void *arg_ip)
-{
-	ip_address *ip = arg_ip;
+		if (!mobike_check_established(st))
+			continue;
 
-	if (!mobike_check_established(st))
-		return;
-
-	pexpect_st_local_endpoint(st);
-	ip_address local_address = endpoint_address(st->st_interface->local_endpoint);
-	/* ignore port */
-	if (sameaddr(ip, &local_address)) {
-		ip_address ip_p = st->st_deleted_local_addr;
-		st->st_deleted_local_addr = local_address;
-		struct state *cst = state_with_serialno(st->st_connection->newest_ipsec_sa);
-		migration_down(cst->st_connection, cst);
-		unroute_connection(st->st_connection);
-
-		event_delete(EVENT_v2_LIVENESS, cst);
-
-		if (st->st_v2_addr_change_event == NULL) {
-			event_schedule(EVENT_v2_ADDR_CHANGE, deltatime(0), st);
-		} else {
-			ipstr_buf o, n;
-			dbg("#%lu MOBIKE new RTM_DELADDR %s pending previous %s",
-			    st->st_serialno, ipstr(ip, &n), ipstr(&ip_p, &o));
+		if (address_is_specified(st->st_deleted_local_addr)) {
+			/*
+			 * A work around for delay between new address
+			 * and new route A better fix would be listen
+			 * to RTM_NEWROUTE, RTM_DELROUTE
+			 */
+			if (st->st_v2_addr_change_event == NULL) {
+				event_schedule(EVENT_v2_ADDR_CHANGE,
+					       RTM_NEWADDR_ROUTE_DELAY, st);
+			} else {
+				address_buf b;
+				dbg("#%lu MOBIKE ignore address %s change pending previous",
+				    st->st_serialno, str_address_sensitive(ip, &b));
+			}
 		}
 	}
 }
@@ -288,12 +257,38 @@ void record_deladdr(ip_address *ip, char *a_type)
 {
 	address_buf ip_str;
 	dbg("XFRM RTM_DELADDR %s %s", str_address(ip, &ip_str), a_type);
-	for_each_state(ikev2_record_deladdr, ip, __func__);
+	struct state_filter sf = { .where = HERE, };
+	while (next_state_new2old(&sf)) {
+		struct state *st = sf.st;
+
+		if (!mobike_check_established(st))
+			continue;
+
+		ip_address local_address = endpoint_address(st->st_interface->local_endpoint);
+		/* ignore port */
+		if (sameaddr(ip, &local_address)) {
+			ip_address ip_p = st->st_deleted_local_addr;
+			st->st_deleted_local_addr = local_address;
+			struct state *cst = state_by_serialno(st->st_connection->newest_ipsec_sa);
+			migration_down(cst->st_connection, cst);
+			unroute_connection(st->st_connection);
+
+			event_delete(EVENT_v2_LIVENESS, cst);
+
+			if (st->st_v2_addr_change_event == NULL) {
+				event_schedule(EVENT_v2_ADDR_CHANGE, deltatime(0), st);
+			} else {
+				ipstr_buf o, n;
+				dbg("#%lu MOBIKE new RTM_DELADDR %s pending previous %s",
+				    st->st_serialno, ipstr(ip, &n), ipstr(&ip_p, &o));
+			}
+		}
+	}
 }
 
-#ifdef XFRM_SUPPORT
+#ifdef KERNEL_XFRM
 static void initiate_mobike_probe(struct state *st, struct starter_end *this,
-				  const struct iface_endpoint *iface)
+				  struct iface_endpoint *new_iface)
 {
 	struct ike_sa *ike = ike_sa(st, HERE);
 	/*
@@ -307,7 +302,6 @@ static void initiate_mobike_probe(struct state *st, struct starter_end *this,
 	    st->st_serialno, ipstr(&this->addr, &s),
 	    str_endpoint(&st->st_remote_endpoint, &b),
 	    ipstr(&this->nexthop, &g));
-	pexpect_st_local_endpoint(st);
 	/*
 	 * XXX: why not local_endpoint or is this redundant?
 	 *
@@ -316,12 +310,12 @@ static void initiate_mobike_probe(struct state *st, struct starter_end *this,
 	 */
 	ip_port port = endpoint_port(st->st_interface->local_endpoint);
 	st->st_mobike_local_endpoint = endpoint_from_address_protocol_port(this->addr,
-									   st->st_interface->protocol,
+									   st->st_interface->io->protocol,
 									   port);
 	st->st_mobike_host_nexthop = this->nexthop; /* for updown, after xfrm migration */
-	const struct iface_endpoint *o_iface = st->st_interface;
 	/* notice how it gets set back below */
-	st->st_interface = iface;
+	struct iface_endpoint *old_iface = st->st_interface;
+	st->st_interface = new_iface; /* tmp-new */
 
 	stf_status e = record_v2_informational_request("mobike informational request",
 						       ike, st/*sender*/,
@@ -337,22 +331,20 @@ static void initiate_mobike_probe(struct state *st, struct starter_end *this,
 			     __func__);
 		v2_msgid_update_sent(ike, &ike->sa, NULL /* new exchange */, MESSAGE_REQUEST);
 	}
-	st->st_interface = o_iface;
-	pexpect_st_local_endpoint(st);
+	st->st_interface = old_iface; /* restore-old */
 }
 #endif
 
-#ifdef XFRM_SUPPORT
-static const struct iface_endpoint *ikev2_src_iface(struct state *st,
-						    struct starter_end *this)
+#ifdef KERNEL_XFRM
+static struct iface_endpoint *ikev2_src_iface(struct state *st,
+					      struct starter_end *this)
 {
 	/* success found a new source address */
-	pexpect_st_local_endpoint(st);
 	ip_port port = endpoint_port(st->st_interface->local_endpoint);
 	ip_endpoint local_endpoint = endpoint_from_address_protocol_port(this->addr,
-									 st->st_interface->protocol,
+									 st->st_interface->io->protocol,
 									 port);
-	const struct iface_endpoint *iface = find_iface_endpoint_by_local_endpoint(local_endpoint);
+	struct iface_endpoint *iface = find_iface_endpoint_by_local_endpoint(local_endpoint);
 	if (iface == NULL) {
 		endpoint_buf b;
 		dbg("#%lu no interface for %s try to initialize",
@@ -373,7 +365,7 @@ void ikev2_addr_change(struct state *st)
 	if (!mobike_check_established(st))
 		return;
 
-#ifdef XFRM_SUPPORT
+#ifdef KERNEL_XFRM
 
 	/* let's re-discover local address */
 
@@ -433,7 +425,7 @@ void ikev2_addr_change(struct state *st)
 
 		case RESOLVE_SUCCESS:
 		{
-			const struct iface_endpoint *iface = ikev2_src_iface(st, &this);
+			struct iface_endpoint *iface = ikev2_src_iface(st, &this);
 			if (iface != NULL)
 				initiate_mobike_probe(st, &this, iface);
 			break;
@@ -455,7 +447,7 @@ void ikev2_addr_change(struct state *st)
 		break;
 	}
 
-#else /* !defined(XFRM_SUPPORT) */
+#else /* !defined(KERNEL_XFRM) */
 
 	log_state(RC_LOG, st, "without NETKEY we cannot ikev2_addr_change()");
 

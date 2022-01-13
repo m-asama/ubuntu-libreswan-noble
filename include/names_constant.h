@@ -6,10 +6,9 @@
 
 extern enum_names ip_protocol_id_names;	/* aka ipproto_*; in ip_protocol.c */
 
-extern enum_names kern_interface_names;
-
+extern enum_names sa_policy_bit_names;
 extern enum_names dpd_action_names;
-#ifdef XFRM_SUPPORT
+#ifdef KERNEL_XFRM
 extern enum_names netkey_sa_dir_names;
 #endif
 extern enum_names sd_action_names;
@@ -20,6 +19,7 @@ extern const enum_names debug_names;
 extern const enum_names debug_help;
 extern const struct lmod_info debug_lmod_info;
 
+extern enum_names shunt_policy_names;
 extern enum_names connection_kind_names;
 extern enum_names routing_story;
 extern enum_names certpolicy_type_names;
@@ -82,7 +82,7 @@ extern enum_names ikev2_trans_type_esn_names;
 extern enum_names ikev2_trans_attr_descs;
 extern enum_enum_names v2_transform_ID_enums;
 extern enum_names ikev2_cert_type_names;
-extern enum_names ikev2_notify_names;
+extern enum_names v2_notification_names;
 extern enum_names ikev2_ts_type_names;
 extern enum_names ikev2_cp_type_names;
 extern enum_names ikev2_cp_attribute_type_names;

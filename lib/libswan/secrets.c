@@ -94,9 +94,6 @@ static err_t builddiag(const char *fmt, ...)
 	return mydiag_space;
 }
 
-/* this does not belong here, but leave it here for now */
-const struct id empty_id;	/* ID_NONE */
-
 struct fld {
 	const char *name;
 	ssize_t offset;
@@ -432,7 +429,7 @@ static struct hash_signature ECDSA_sign_hash(const struct private_key_stuff *pks
 		return (struct hash_signature) { .len = 0, };
 	}
 
-	SECItem encoded_signature;
+	SECItem encoded_signature = {0,};	/* must be initialized*/
 	if (DSAU_EncodeDerSigWithLen(&encoded_signature, &raw_signature,
 				     raw_signature.len) != SECSuccess) {
 		/* PR_GetError() returns the thread-local error */
@@ -617,7 +614,7 @@ struct secret *lsw_find_secret_by_id(struct secret *secrets,
 
 				for (i = s->ids; i != NULL; i = i->next) {
 					idnum++;
-					if (any_id(&i->id)) {
+					if (id_is_any(&i->id)) {
 						/*
 						 * match any will
 						 * automatically match
@@ -809,14 +806,13 @@ static err_t process_psk_secret(struct file_lex_position *flp, chunk_t *psk)
 {
 	err_t ugh = NULL;
 
-	if (flp->tok[0] == '"' || flp->tok[0] == '\'') {
-		size_t len = flp->cur - flp->tok - 2;
-
+	if (flp->quote == '"' || flp->quote == '\'') {
+		size_t len = strlen(flp->tok);
 		if (len < 8) {
 			llog(RC_LOG_SERIOUS, flp->logger,
-				    "WARNING: using a weak secret (PSK)");
+			     "WARNING: using a weak secret (PSK)");
 		}
-		*psk = clone_bytes_as_chunk(flp->tok + 1, len, "PSK");
+		*psk = clone_bytes_as_chunk(flp->tok, len, "PSK");
 		shift(flp);
 	} else {
 		char buf[RSA_MAX_ENCODING_BYTES];	/*
@@ -853,9 +849,8 @@ static err_t process_xauth_secret(struct file_lex_position *flp, chunk_t *xauth)
 {
 	err_t ugh = NULL;
 
-	if (flp->tok[0] == '"' || flp->tok[0] == '\'') {
-		*xauth = clone_bytes_as_chunk(flp->tok + 1, flp->cur - flp->tok - 2,
-					      "XAUTH");
+	if (flp->quote == '"' || flp->quote == '\'') {
+		*xauth = clone_bytes_as_chunk(flp->tok, strlen(flp->tok), "XAUTH");
 		shift(flp);
 	} else {
 		char buf[RSA_MAX_ENCODING_BYTES];	/*
@@ -893,10 +888,8 @@ static err_t process_ppk_static_secret(struct file_lex_position *flp,
 {
 	err_t ugh = NULL;
 
-	if (flp->tok[0] == '"' || flp->tok[0] == '\'') {
-		size_t len = flp->cur - flp->tok - 2;
-
-		*ppk_id = clone_bytes_as_chunk(flp->tok + 1, len, "PPK ID");
+	if (flp->quote == '"' || flp->quote == '\'') {
+		*ppk_id = clone_bytes_as_chunk(flp->tok, strlen(flp->tok), "PPK ID");
 	} else {
 		ugh = "No quotation marks found. PPK ID should be in quotation marks";
 		return ugh;
@@ -908,10 +901,8 @@ static err_t process_ppk_static_secret(struct file_lex_position *flp,
 		return ugh;
 	}
 
-	if (*flp->tok == '"' || *flp->tok == '\'') {
-		size_t len = flp->cur - flp->tok - 2;
-
-		*ppk = clone_bytes_as_chunk(flp->tok + 1, len, "PPK");
+	if (flp->quote == '"' || flp->quote == '\'') {
+		*ppk = clone_bytes_as_chunk(flp->tok, strlen(flp->tok), "PPK");
 		shift(flp);
 	} else {
 		char buf[RSA_MAX_ENCODING_BYTES];	/*
@@ -1034,17 +1025,17 @@ static void process_secret(struct file_lex_position *flp,
 {
 	err_t ugh = NULL;
 
-	if (tokeqword("psk")) {
+	if (tokeqword(flp, "psk")) {
 		s->pks.kind = PKK_PSK;
 		/* preshared key: quoted string or ttodata format */
 		ugh = !shift(flp) ? "ERROR: unexpected end of record in PSK" :
 			process_psk_secret(flp, &s->pks.u.preshared_secret);
-	} else if (tokeqword("xauth")) {
+	} else if (tokeqword(flp, "xauth")) {
 		/* xauth key: quoted string or ttodata format */
 		s->pks.kind = PKK_XAUTH;
 		ugh = !shift(flp) ? "ERROR: unexpected end of record in PSK" :
 			process_xauth_secret(flp, &s->pks.u.preshared_secret);
-	} else if (tokeqword("ppks")) {
+	} else if (tokeqword(flp, "ppks")) {
 		s->pks.kind = PKK_PPK;
 		ugh = !shift(flp) ? "ERROR: unexpected end of record in static PPK" :
 			process_ppk_static_secret(flp, &s->pks.ppk, &s->pks.ppk_id);
@@ -1087,7 +1078,7 @@ static void process_secret_records(struct file_lex_position *flp,
 		flp->bdry = B_none;	/* eat the Record Boundary */
 		shift(flp);	/* get real first token */
 
-		if (tokeqword("include")) {
+		if (tokeqword(flp, "include")) {
 			/* an include directive */
 			char fn[MAX_TOK_LEN];	/*
 						 * space for filename
@@ -1152,7 +1143,7 @@ static void process_secret_records(struct file_lex_position *flp,
 				struct id id;
 				err_t ugh;
 
-				if (tokeq(":")) {
+				if (tokeq(flp, ":")) {
 					/* found key part */
 					shift(flp);	/* eat ":" */
 					process_secret(flp, psecrets, s);
@@ -1164,12 +1155,12 @@ static void process_secret_records(struct file_lex_position *flp,
 				 * See RFC2407 IPsec Domain of
 				 * Interpretation 4.6.2
 				 */
-				if (tokeq("%any")) {
+				if (tokeq(flp, "%any")) {
 					id = empty_id;
 					id.kind = ID_IPV4_ADDR;
 					id.ip_addr = ipv4_info.address.any;
 					ugh = NULL;
-				} else if (tokeq("%any6")) {
+				} else if (tokeq(flp, "%any6")) {
 					id = empty_id;
 					id.kind = ID_IPV6_ADDR;
 					id.ip_addr = ipv6_info.address.any;
@@ -1322,7 +1313,7 @@ void lsw_load_preshared_secrets(struct secret **psecrets, const char *secrets_fi
 
 struct pubkey *pubkey_addref(struct pubkey *pk, where_t where)
 {
-	return addref(pk, where);
+	return addref_where(pk, where);
 }
 
 /*
@@ -1340,7 +1331,7 @@ static void free_public_key(void *obj, where_t where UNUSED)
 
 void pubkey_delref(struct pubkey **pkp, where_t where)
 {
-	delref(pkp, where);
+	delref_where(pkp, where);
 }
 
 /*

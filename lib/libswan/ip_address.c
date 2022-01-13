@@ -120,7 +120,7 @@ size_t jam_address(struct jambuf *buf, const ip_address *address)
 		return jam_string(buf, "<unknown-address>");
 	}
 
-	return afi->jam_address(buf, afi, &address->bytes);
+	return afi->address.jam(buf, afi, &address->bytes);
 }
 
 size_t jam_address_sensitive(struct jambuf *buf, const ip_address *address)
@@ -262,8 +262,6 @@ void pexpect_address(const ip_address *a, where_t where)
 
 	if (a->is_set == false ||
 	    a->version == 0) {
-		address_buf b;
-		log_pexpect(where, "invalid address: "PRI_ADDRESS,
-			    pri_address(a, &b));
+		log_pexpect(where, "invalid address: "PRI_ADDRESS, pri_address(a));
 	}
 }

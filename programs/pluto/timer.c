@@ -9,7 +9,7 @@
  * Copyright (C) 2012-2019 Paul Wouters <pwouters@redhat.com>
  * Copyright (C) 2013 Matt Rogers <mrogers@redhat.com>
  * Copyright (C) 2017 Antony Antony <antony@phenome.org>
- * Copyright (C) 2017-2020 Andrew Cagney <cagney@gnu.org>
+ * Copyright (C) 2017-2021 Andrew Cagney
  *
  * This program is free software; you can redistribute it and/or modify it
  * under the terms of the GNU General Public License as published by the
@@ -70,47 +70,68 @@
 #include "ikev2_mobike.h"
 #include "ikev2_delete.h"		/* for submit_v2_delete_exchange() */
 
-struct state_event **state_event(struct state *st, enum event_type type)
+static int state_event_cmp(const void *lp, const void *rp)
+{
+	const struct state_event *const *le = lp;
+	const struct state_event *const *re = rp;
+	monotime_t l = (*le)->ev_time;
+	monotime_t r = (*re)->ev_time;
+	int sign = monotime_sub_sign(l, r);
+	monotime_buf lb, rb;
+	dbg("%s - %s = %d", str_monotime(l, &lb), str_monotime(r, &rb), sign);
+	return sign;
+}
+
+void state_event_sort(const struct state_event **events, unsigned nr_events)
+{
+	qsort(events, nr_events, sizeof(*events), state_event_cmp);
+}
+
+
+struct state_event **state_event_slot(struct state *st, enum event_type type)
 {
 	/*
 	 * Return a pointer to the event in the state object.
 	 *
 	 * XXX: why not just have an array and index it by KIND?
+	 *
+	 * Because events come in groups.  For instance, for IKEv2,
+	 * only one of REPLACE / EXPIRE or REKEY / REAUTH are ever
+	 * scheduled.
 	 */
 	switch (type) {
 
 	case EVENT_v1_SEND_XAUTH:
 		return &st->st_v1_send_xauth_event;
+	case EVENT_v1_DPD:
+	case EVENT_v1_DPD_TIMEOUT:
+		return &st->st_v1_dpd_event;
 
 	case EVENT_v2_LIVENESS:
 		return &st->st_v2_liveness_event;
 
 	case EVENT_v2_ADDR_CHANGE:
 		return &st->st_v2_addr_change_event;
-		break;
 
 	case EVENT_v2_REKEY:
-		return &st->st_v2_rekey_event;
-		break;
-
 	case EVENT_v2_REAUTH:
-		return &st->st_v2_reauth_event;
-		break;
-
-	case EVENT_DPD:
-	case EVENT_DPD_TIMEOUT:
-		return &st->st_dpd_event;
+		return &st->st_v2_refresh_event;
 
 	case EVENT_RETRANSMIT:
 		return &st->st_retransmit_event;
 
-	case EVENT_SA_DISCARD:
 	case EVENT_SA_REPLACE:
 	case EVENT_SA_EXPIRE:
+		switch (st->st_ike_version) {
+		case IKEv1: return &st->st_event;
+		case IKEv2: return &st->st_v2_lifetime_event;
+		}
+		break;
+
+	case EVENT_SA_DISCARD:
 	case EVENT_v1_REPLACE_IF_USED:
 	case EVENT_CRYPTO_TIMEOUT:
-	case EVENT_PAM_TIMEOUT:
-	case EVENT_v2_REDIRECT:
+	case EVENT_v1_PAM_TIMEOUT:
 		/*
 		 * Many of these don't make sense - however that's
 		 * what happens when (the replaced) default: is used.
@@ -124,6 +145,28 @@ struct state_event **state_event(struct state *st, enum event_type type)
 	bad_case(type);
 }
 
+void delete_state_event(struct state_event **evp, where_t where)
+{
+	struct state_event *e = (*evp);
+	if (e == NULL) {
+		return;
+	}
+
+	passert(e->ev_state != NULL);
+
+	dbg("#%lu deleting %s",
+	    e->ev_state->st_serialno,
+	    enum_name(&event_type_names, e->ev_type));
+
+	/* first the event */
+	destroy_timeout(&e->timeout);
+	/* then the structure */
+	dbg_free("state-event", e, where);
+	pfree(e);
+	*evp = NULL;
+
+}
+
 /*
  * This file has the event handling routines. Events are
  * kept as a linked list of event structures. These structures
@@ -133,11 +176,8 @@ struct state_event **state_event(struct state *st, enum event_type type)
 
 static void dispatch_event(struct state *st, enum event_type event_type,
 			   deltatime_t event_delay);
-static event_callback_routine timer_event_cb;
 
-static void timer_event_cb(evutil_socket_t unused_fd UNUSED,
-			   const short unused_event UNUSED,
-			   void *arg)
+static void timer_event_cb(void *arg, struct logger *logger)
 {
 	/*
 	 * Start billing before state is found.
@@ -157,34 +197,34 @@ static void timer_event_cb(evutil_socket_t unused_fd UNUSED,
 		struct state_event *ev = arg;
 		passert(ev != NULL);
 		event_type = ev->ev_type;
-		event_name = enum_name_short(&event_type_names, event_type);
+		event_name = enum_name(&event_type_names, event_type);
 		event_delay = ev->ev_delay;
 		st = ev->ev_state;	/* note: *st might be changed; XXX: why? */
 		passert(st != NULL);
 		passert(event_name != NULL);
 
-		dbg("%s: processing %s-event@%p for %s SA #%lu in state %s",
-		    __func__, event_name, ev,
-		    IS_IKE_SA(st) ? "IKE" : "CHILD",
-		    st->st_serialno, st->st_state->short_name);
+		ldbg(logger, "%s: processing %s-event@%p for %s SA #%lu in state %s",
+		     __func__, event_name, ev,
+		     IS_IKE_SA(st) ? "IKE" : "CHILD",
+		     st->st_serialno, st->st_state->short_name);
 
-		struct state_event **evp = state_event(st, event_type);
+		struct state_event **evp = state_event_slot(st, event_type);
 		if (evp == NULL) {
-			pexpect_fail(st->st_logger, HERE,
+			llog_pexpect(st->st_logger, HERE,
 				     "#%lu has no .st_event field for %s",
 				     st->st_serialno, event_name);
 			return;
 		}
 
 		if (*evp != ev) {
-			pexpect_fail(st->st_logger, HERE,
+			llog_pexpect(st->st_logger, HERE,
 				     "#%lu .st_event is %p but should be %s-pe@%p",
 				     st->st_serialno, *evp, event_name, ev);
 			return;
 		}
 
 		/* everything useful has been extracted */
-		delete_pluto_event(evp);
+		delete_state_event(evp, HERE);
 		arg = ev = *evp = NULL; /* all gone */
 	}
 
@@ -298,8 +338,7 @@ static void dispatch_event(struct state *st, enum event_type event_type,
 				ipsecdoi_replace(st, 1);
 			}
 
-			event_delete(EVENT_v2_LIVENESS, st);
-			event_delete(EVENT_DPD, st);
+			event_delete(EVENT_v1_DPD, st);
 			event_schedule(EVENT_SA_EXPIRE, st->st_replace_margin, st);
 			break;
 		default:
@@ -353,7 +392,7 @@ static void dispatch_event(struct state *st, enum event_type event_type,
 				/* IKEv2 parent, delete children too */
 				dbg("IKEv2 SA expired, delete whole family");
 				passert(&ike->sa == st);
-				delete_ike_family(ike, PROBABLY_SEND_DELETE);
+				delete_ike_family(&ike, PROBABLY_SEND_DELETE);
 				/* note: no md->st to clear */
 				st = NULL;
 			} else if (IS_IKE_SA_ESTABLISHED(&ike->sa)) {
@@ -409,21 +448,17 @@ static void dispatch_event(struct state *st, enum event_type event_type,
 		delete_state(st);
 		break;
 
-	case EVENT_v2_REDIRECT:
-		initiate_redirect(st);
-		break;
-
 #ifdef USE_IKEv1
-	case EVENT_DPD:
+	case EVENT_v1_DPD:
 		dpd_event(st);
 		break;
 
-	case EVENT_DPD_TIMEOUT:
+	case EVENT_v1_DPD_TIMEOUT:
 		dpd_timeout(st);
 		break;
 
 #ifdef USE_PAM_AUTH
-	case EVENT_PAM_TIMEOUT:
+	case EVENT_v1_PAM_TIMEOUT:
 		dbg("PAM thread timeout on state #%lu", st->st_serialno);
 		pam_auth_abort(st, "timeout");
 		/*
@@ -466,33 +501,16 @@ static void dispatch_event(struct state *st, enum event_type event_type,
  * independently.  This is why the retransmit timer has been split
  * off.
  */
+
 void delete_event(struct state *st)
 {
-	struct liveness {
-		const char *name;
-		struct state_event **event;
-	} events[] = {
-		{ "st_event", &st->st_event, },
-	};
-	for (unsigned e = 0; e < elemsof(events); e++) {
-		struct liveness *l = &events[e];
-		if (*(l->event) == NULL) {
-			dbg("state #%lu has no .%s to delete", st->st_serialno,
-			    l->name);
-		} else {
-			esb_buf b;
-			dbg("state #%lu deleting .%s %s",
-			    st->st_serialno, l->name,
-			    enum_show(&event_type_names, (*l->event)->ev_type, &b));
-			delete_pluto_event(l->event);
-		}
-	}
+	delete_state_event(&st->st_event, HERE);
 }
 
 /*
  * This routine schedules a state event.
  */
-void event_schedule(enum event_type type, deltatime_t delay, struct state *st)
+void event_schedule_where(enum event_type type, deltatime_t delay, struct state *st, where_t where)
 {
 	passert(st != NULL);
 	/*
@@ -501,30 +519,28 @@ void event_schedule(enum event_type type, deltatime_t delay, struct state *st)
 	 */
 	pexpect(deltasecs(delay) < secs_per_day * 31);
 
-	const char *en = enum_name(&event_type_names, type);
+	const char *event_name = enum_name(&event_type_names, type);
 
-	struct state_event **evp = state_event(st, type);
+	struct state_event **evp = state_event_slot(st, type);
 	if (evp == NULL) {
-		pexpect_fail(st->st_logger, HERE,
+		pexpect_fail(st->st_logger, where,
 			     "#%lu has no .st_*event field for %s",
-			     st->st_serialno,
-			     enum_name(&event_type_names, type));
+			     st->st_serialno, event_name);
 		return;
 	}
 
 	if (*evp != NULL) {
 		/* help debugging by stumbling on */
-		pexpect_fail(st->st_logger, HERE,
-			     "#%lu already has a scheduled %s; forcing replacement",
+		pexpect_fail(st->st_logger, where,
+			     "#%lu already has %s scheduled; forcing %s",
 			     st->st_serialno,
-			     enum_name(&event_type_names, type));
-		delete_pluto_event(evp);
+			     enum_name(&event_type_names, (*evp)->ev_type),
+			     event_name);
+		delete_state_event(evp, where);
 	}
 
-	struct state_event *ev = alloc_thing(struct state_event, en);
-	dbg("%s: newref %s-pe@%p", __func__, en, ev);
+	struct state_event *ev = alloc_thing(struct state_event, event_name);
 	ev->ev_type = type;
-	ev->ev_name = en;
 	ev->ev_state = st;
 	ev->ev_epoch = mononow();
 	ev->ev_delay = delay;
@@ -532,30 +548,31 @@ void event_schedule(enum event_type type, deltatime_t delay, struct state *st)
 	*evp = ev;
 
 	deltatime_buf buf;
-	dbg("inserting event %s, timeout in %s seconds for #%lu",
-	    en, str_deltatime(delay, &buf),
+	dbg("%s: newref %s-pe@%p timeout in %s seconds for #%lu",
+	    __func__, event_name, ev, str_deltatime(delay, &buf),
 	    ev->ev_state->st_serialno);
 
-	fire_timer_photon_torpedo(&ev->ev, timer_event_cb, ev, delay);
+	schedule_timeout(event_name, &ev->timeout, delay, timer_event_cb, ev);
 }
 
 /*
  * Delete a state backlinked event (if any); leave *evp == NULL.
  */
-void event_delete(enum event_type type, struct state *st)
+void event_delete_where(enum event_type type, struct state *st, where_t where)
 {
-	struct state_event **evp = state_event(st, type);
+	struct state_event **evp = state_event_slot(st, type);
 	if (evp == NULL) {
-		pexpect_fail(st->st_logger, HERE,
+		pexpect_fail(st->st_logger, where,
 			     "#%lu has no .st_event field for %s",
 			     st->st_serialno, enum_name(&event_type_names, type));
 		return;
 	}
 	if (*evp != NULL) {
-		dbg("#%lu requesting %s-pe@%p be deleted",
-		    st->st_serialno, enum_name(&event_type_names, (*evp)->ev_type), *evp);
+		dbg("#%lu requesting %s-event@%p be deleted "PRI_WHERE,
+		    st->st_serialno, enum_name(&event_type_names, (*evp)->ev_type),
+		    *evp, pri_where(where));
 		pexpect(st == (*evp)->ev_state);
-		delete_pluto_event(evp);
+		delete_state_event(evp, where);
 		pexpect((*evp) == NULL);
 	};
 }
@@ -577,7 +594,7 @@ void call_state_event_handler(struct logger *logger, struct state *st,
 	}
 
 	/* sanity checks */
-	struct state_event **evp = state_event(st, event_type);
+	struct state_event **evp = state_event_slot(st, event_type);
 	if (evp == NULL) {
 		llog(RC_COMMENT, logger, "%s is not a valid event", event_name);
 		return;
@@ -596,13 +613,13 @@ void call_state_event_handler(struct logger *logger, struct state *st,
 		     "deleting existing %s event occupying the slot shared with %s",
 		     enum_name(&event_type_names, (*evp)->ev_type),
 		     event_name);
-		delete_pluto_event(evp);
+		delete_state_event(evp, HERE);
 	} else {
 		llog(RC_COMMENT, logger,
 		     "deleting existing %s event",
 		     event_name);
 		event_delay = (*evp)->ev_delay;
-		delete_pluto_event(evp);
+		delete_state_event(evp, HERE);
 	}
 
 	llog(RC_COMMENT, logger, "calling %s event handler", event_name);

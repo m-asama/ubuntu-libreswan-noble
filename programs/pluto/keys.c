@@ -387,7 +387,7 @@ static bool try_all_keys(const char *cert_origin,
 		}
 
 		int wildcards; /* value ignored */
-		if (!match_id(&key->id, &s->remote->id, &wildcards)) {
+		if (!match_id("  ", &key->id, &s->remote->id, &wildcards)) {
 			id_buf printkid;
 			dbg("  skipping '%s' with wrong ID",
 			    str_id(&key->id, &printkid));
@@ -395,7 +395,7 @@ static bool try_all_keys(const char *cert_origin,
 		}
 
 		int pl;	/* value ignored */
-		if (!trusted_ca_nss(key->issuer, s->remote->ca, &pl)) {
+		if (!trusted_ca_nss(key->issuer, s->remote->host->config->ca, &pl)) {
 			id_buf printkid;
 			dn_buf buf;
 			dbg("  skipping '%s' with untrusted CA '%s'",
@@ -490,7 +490,7 @@ diag_t authsig_and_log_using_pubkey(struct ike_sa *ike,
 
 	dn_buf buf;
 	dbg("required %s CA is '%s'", type->name,
-	    str_dn_or_null(c->spd.that.ca, "%any", &buf));
+	    str_dn_or_null(c->remote->host.ca, "%any", &buf));
 
 	passert(ike->sa.st_remote_certs.processed);
 
@@ -720,8 +720,8 @@ const struct private_key_stuff *get_connection_private_key(const struct connecti
 							   struct logger *logger)
 {
 	/* is there a certificate assigned to this connection? */
-	if (c->spd.this.cert.nss_cert != NULL) {
-		const char *nickname = cert_nickname(&c->spd.this.cert);
+	if (c->local->host.cert.nss_cert != NULL) {
+		const char *nickname = cert_nickname(&c->local->host.cert);
 
 		id_buf this_buf, that_buf;
 		dbg("%s() using certificate %s to find private key for %s->%s of kind %s",
@@ -732,7 +732,7 @@ const struct private_key_stuff *get_connection_private_key(const struct connecti
 
 		const struct private_key_stuff *pks = NULL;
 		bool load_needed;
-		err_t err = find_or_load_private_key_by_cert(&pluto_secrets, &c->spd.this.cert,
+		err_t err = find_or_load_private_key_by_cert(&pluto_secrets, &c->local->host.cert,
 							     &pks, &load_needed, logger);
 		if (err != NULL) {
 			dbg("private key for certificate %s not found in NSS DB",
@@ -763,24 +763,24 @@ const struct private_key_stuff *get_connection_private_key(const struct connecti
 	}
 
 	/* is there a CKAID assigned to this connection? */
-	if (c->spd.this.ckaid != NULL) {
+	if (c->local->host.ckaid != NULL) {
 		ckaid_buf ckb;
 		id_buf this_buf, that_buf;
 		dbg("%s() using CKAID %s to find private key for %s->%s of kind %s",
-		    __func__, str_ckaid(c->spd.this.ckaid, &ckb),
+		    __func__, str_ckaid(c->local->host.ckaid, &ckb),
 		    str_id(&c->spd.this.id, &this_buf),
 		    str_id(&c->spd.that.id, &that_buf),
 		    type->name);
 
 		const struct private_key_stuff *pks;
 		bool load_needed;
-		err_t err = find_or_load_private_key_by_ckaid(&pluto_secrets, c->spd.this.ckaid,
+		err_t err = find_or_load_private_key_by_ckaid(&pluto_secrets, c->local->host.ckaid,
 							      &pks, &load_needed, logger);
 		if (err != NULL) {
 			ckaid_buf ckb;
 			llog(RC_LOG_SERIOUS, logger,
 				    "private key matching CKAID '%s' not found: %s",
-				    str_ckaid(c->spd.this.ckaid, &ckb), err);
+				    str_ckaid(c->local->host.ckaid, &ckb), err);
 			return NULL;
 		} else if (load_needed) {
 			/*
@@ -795,7 +795,7 @@ const struct private_key_stuff *get_connection_private_key(const struct connecti
 			ckaid_buf ckb;
 			llog(RC_LOG|LOG_STREAM/*not-whack-grr*/, logger,
 				    "reloaded private key matching %s CKAID %s",
-				    c->spd.this.config->leftright, str_ckaid(c->spd.this.ckaid, &ckb));
+				    c->spd.this.config->leftright, str_ckaid(c->local->host.ckaid, &ckb));
 		}
 
 

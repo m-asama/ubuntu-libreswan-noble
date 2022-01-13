@@ -20,11 +20,11 @@ west #
 1v2 "aes128" #1: sent IKE_SA_INIT request
 1v2 "aes128" #1: sent IKE_AUTH request {cipher=AES_CBC_128 integ=HMAC_SHA1_96 prf=HMAC_SHA1 group=MODP2048}
 003 "aes128" #1: established IKE SA; authenticated using authby=secret and peer ID_FQDN '@east'
-004 "aes128" #2: established Child SA; IPsec tunnel [192.0.1.0-192.0.1.255:0-65535 0] -> [192.0.2.0-192.0.2.255:0-65535 0] {ESP=>0xESPESP <0xESPESP xfrm=AES_CBC_128-HMAC_SHA1_96 NATOA=none NATD=none DPD=passive}
-destination -I 192.0.1.254 192.0.2.254 is alive
+004 "aes128" #2: established Child SA using #1; IPsec tunnel [192.0.1.0-192.0.1.255:0-65535 0] -> [192.0.2.0-192.0.2.255:0-65535 0] {ESP/ESN=>0xESPESP <0xESPESP xfrm=AES_CBC_128-HMAC_SHA1_96 DPD=passive}
+up
 002 "aes128": terminating SAs using this connection
-005 "aes128" #2: ESP traffic information: in=84B out=84B
 002 "aes128" #1: deleting state (STATE_V2_ESTABLISHED_IKE_SA) and sending notification
+005 "aes128" #2: ESP traffic information: in=84B out=84B
 002 "aes128": terminating SAs using this connection
 west #
  ipsec whack --impair none
@@ -75,11 +75,11 @@ west #
 1v2 "aes128" #7: sent IKE_SA_INIT request
 1v2 "aes128" #7: sent IKE_AUTH request {cipher=AES_CBC_128 integ=HMAC_SHA1_96 prf=HMAC_SHA1 group=MODP2048}
 003 "aes128" #7: established IKE SA; authenticated using authby=secret and peer ID_FQDN '@east'
-004 "aes128" #8: established Child SA; IPsec tunnel [192.0.1.0-192.0.1.255:0-65535 0] -> [192.0.2.0-192.0.2.255:0-65535 0] {ESP=>0xESPESP <0xESPESP xfrm=AES_CBC_128-HMAC_SHA1_96 NATOA=none NATD=none DPD=passive}
-destination -I 192.0.1.254 192.0.2.254 is alive
+004 "aes128" #8: established Child SA using #7; IPsec tunnel [192.0.1.0-192.0.1.255:0-65535 0] -> [192.0.2.0-192.0.2.255:0-65535 0] {ESP/ESN=>0xESPESP <0xESPESP xfrm=AES_CBC_128-HMAC_SHA1_96 DPD=passive}
+up
 002 "aes128": terminating SAs using this connection
-005 "aes128" #8: ESP traffic information: in=84B out=84B
 002 "aes128" #7: deleting state (STATE_V2_ESTABLISHED_IKE_SA) and sending notification
+005 "aes128" #8: ESP traffic information: in=84B out=84B
 002 "aes128": terminating SAs using this connection
 west #
  ipsec whack --impair none
@@ -95,11 +95,11 @@ west #
 002 "aes128" #9: IMPAIR: duplicating key-length attribute
 1v2 "aes128" #9: sent IKE_AUTH request {cipher=AES_CBC_128 integ=HMAC_SHA1_96 prf=HMAC_SHA1 group=MODP2048}
 003 "aes128" #9: established IKE SA; authenticated using authby=secret and peer ID_FQDN '@east'
-004 "aes128" #10: established Child SA; IPsec tunnel [192.0.1.0-192.0.1.255:0-65535 0] -> [192.0.2.0-192.0.2.255:0-65535 0] {ESP=>0xESPESP <0xESPESP xfrm=AES_CBC_128-HMAC_SHA1_96 NATOA=none NATD=none DPD=passive}
-destination -I 192.0.1.254 192.0.2.254 is alive
+004 "aes128" #10: established Child SA using #9; IPsec tunnel [192.0.1.0-192.0.1.255:0-65535 0] -> [192.0.2.0-192.0.2.255:0-65535 0] {ESP/ESN=>0xESPESP <0xESPESP xfrm=AES_CBC_128-HMAC_SHA1_96 DPD=passive}
+up
 002 "aes128": terminating SAs using this connection
-005 "aes128" #10: ESP traffic information: in=84B out=84B
 002 "aes128" #9: deleting state (STATE_V2_ESTABLISHED_IKE_SA) and sending notification
+005 "aes128" #10: ESP traffic information: in=84B out=84B
 002 "aes128": terminating SAs using this connection
 west #
  ipsec whack --impair none
@@ -187,18 +187,18 @@ west #
 1v2 "3des" #19: sent IKE_SA_INIT request
 1v2 "3des" #19: sent IKE_AUTH request {cipher=3DES_CBC_192 integ=HMAC_SHA1_96 prf=HMAC_SHA1 group=MODP2048}
 003 "3des" #19: established IKE SA; authenticated using authby=secret and peer ID_FQDN '@east'
-004 "3des" #20: established Child SA; IPsec tunnel [192.0.1.0-192.0.1.255:0-65535 0] -> [192.0.2.0-192.0.2.255:0-65535 0] {ESP=>0xESPESP <0xESPESP xfrm=3DES_CBC-HMAC_SHA1_96 NATOA=none NATD=none DPD=passive}
-destination -I 192.0.1.254 192.0.2.254 is alive
+004 "3des" #20: established Child SA using #19; IPsec tunnel [192.0.1.0-192.0.1.255:0-65535 0] -> [192.0.2.0-192.0.2.255:0-65535 0] {ESP/ESN=>0xESPESP <0xESPESP xfrm=3DES_CBC-HMAC_SHA1_96 DPD=passive}
+up
 002 "3des": terminating SAs using this connection
-005 "3des" #20: ESP traffic information: in=84B out=84B
 002 "3des" #19: deleting state (STATE_V2_ESTABLISHED_IKE_SA) and sending notification
+005 "3des" #20: ESP traffic information: in=84B out=84B
 002 "3des": terminating SAs using this connection
 west #
  ipsec whack --impair none
 west #
- # send 3DES_0; should fail
+ # send 3DES_0; should fail (but doesn't)
 west #
- ipsec whack --impair delete-on-retransmit
+ ipsec whack --impair suppress-retransmits
 west #
  ipsec whack --impair ike-key-length-attribute:0
 west #
@@ -209,16 +209,16 @@ west #
 1v2 "3des" #21: sent IKE_SA_INIT request
 1v2 "3des" #21: sent IKE_AUTH request {cipher=3DES_CBC_192 integ=HMAC_SHA1_96 prf=HMAC_SHA1 group=MODP2048}
 003 "3des" #21: established IKE SA; authenticated using authby=secret and peer ID_FQDN '@east'
-004 "3des" #22: established Child SA; IPsec tunnel [192.0.1.0-192.0.1.255:0-65535 0] -> [192.0.2.0-192.0.2.255:0-65535 0] {ESP=>0xESPESP <0xESPESP xfrm=3DES_CBC-HMAC_SHA1_96 NATOA=none NATD=none DPD=passive}
-destination -I 192.0.1.254 192.0.2.254 is alive
+004 "3des" #22: established Child SA using #21; IPsec tunnel [192.0.1.0-192.0.1.255:0-65535 0] -> [192.0.2.0-192.0.2.255:0-65535 0] {ESP/ESN=>0xESPESP <0xESPESP xfrm=3DES_CBC-HMAC_SHA1_96 DPD=passive}
+up
 002 "3des": terminating SAs using this connection
-005 "3des" #22: ESP traffic information: in=84B out=84B
 002 "3des" #21: deleting state (STATE_V2_ESTABLISHED_IKE_SA) and sending notification
+005 "3des" #22: ESP traffic information: in=84B out=84B
 002 "3des": terminating SAs using this connection
 west #
  ipsec whack --impair none
 west #
- # send 3DES_192; should work?
+ # send 3DES_192; should work (but doesn't)
 west #
  ipsec whack --impair delete-on-retransmit
 west #

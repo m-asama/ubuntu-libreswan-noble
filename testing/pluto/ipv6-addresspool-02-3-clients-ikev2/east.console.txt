@@ -9,16 +9,16 @@ east #
 002 "east": added IKEv2 connection
 east #
  ipsec auto --status | grep east
-000 "east": 2001:db8:0:2::/64===2001:db8:1:2::23<2001:db8:1:2::23>[@east,MS+S=C]...%any[+MC+S=C]; unrouted; eroute owner: #0
+000 "east": 2001:db8:0:2::/64===2001:db8:1:2::23[@east,MS+S=C]...%any[+MC+S=C]; unrouted; eroute owner: #0
 000 "east":     oriented; my_ip=unset; their_ip=unset; my_updown=ipsec _updown;
 000 "east":   xauth us:none, xauth them:none,  my_username=[any]; their_username=[any]
-000 "east":   our auth:secret, their auth:secret
+000 "east":   our auth:secret, their auth:secret, our autheap:none, their autheap:none;
 000 "east":   modecfg info: us:server, them:client, modecfg policy:push, dns:unset, domains:unset, cat:unset;
 000 "east":   sec_label:unset;
-000 "east":   ike_life: 28800s; ipsec_life: 28800s; replay_window: 32; rekey_margin: 540s; rekey_fuzz: 100%; keyingtries: 0;
+000 "east":   ike_life: 28800s; ipsec_life: 28800s; replay_window: 128; rekey_margin: 540s; rekey_fuzz: 100%; keyingtries: 0;
 000 "east":   retransmit-interval: 9999ms; retransmit-timeout: 99s; iketcp:no; iketcp-port:4500;
 000 "east":   initial-contact:no; cisco-unity:no; fake-strongswan:no; send-vendorid:no; send-no-esp-tfc:no;
-000 "east":   policy: IKEv2+PSK+ENCRYPT+TUNNEL+PFS+IKEV2_ALLOW_NARROWING+IKE_FRAG_ALLOW+ESN_NO;
+000 "east":   policy: IKEv2+PSK+ENCRYPT+TUNNEL+PFS+IKEV2_ALLOW_NARROWING+IKE_FRAG_ALLOW+ESN_NO+ESN_YES;
 000 "east":   v2-auth-hash-policy: none;
 000 "east":   conn_prio: 64,0; interface: eth1; metric: 0; mtu: unset; sa_prio:auto; sa_tfc:none;
 000 "east":   nflog-group: unset; mark: unset; vti-iface:unset; vti-routing:no; vti-shared:no; nic-offload:auto;
@@ -34,17 +34,17 @@ east NOW
 XFRM state:
 XFRM policy:
 src ::/0 dst ::/0 proto ipv6-icmp type 135
-	dir fwd priority 1 ptype main
+	dir fwd priority PRIORITY ptype main
 src ::/0 dst ::/0 proto ipv6-icmp type 135
-	dir in priority 1 ptype main
+	dir in priority PRIORITY ptype main
 src ::/0 dst ::/0 proto ipv6-icmp type 135
-	dir out priority 1 ptype main
+	dir out priority PRIORITY ptype main
 src ::/0 dst ::/0 proto ipv6-icmp type 136
-	dir fwd priority 1 ptype main
+	dir fwd priority PRIORITY ptype main
 src ::/0 dst ::/0 proto ipv6-icmp type 136
-	dir in priority 1 ptype main
+	dir in priority PRIORITY ptype main
 src ::/0 dst ::/0 proto ipv6-icmp type 136
-	dir out priority 1 ptype main
+	dir out priority PRIORITY ptype main
 XFRM done
 IPSEC mangle TABLES
 NEW_IPSEC_CONN mangle TABLES

@@ -63,52 +63,21 @@
 #include "ikev2_delete.h"		/* for submit_v2_delete_exchange() */
 
 static stf_status process_v2_IKE_AUTH_request_tail(struct state *st,
-							  struct msg_digest *md,
-							  bool pam_status);
+						   struct msg_digest *md,
+						   bool pam_status);
 
-static stf_status ikev2_in_IKE_SA_INIT_R_or_IKE_INTERMEDIATE_R_out_IKE_AUTH_I_signature_continue(struct ike_sa *ike,
-												 struct msg_digest *md,
-												 const struct hash_signature *sig);
+static stf_status initiate_v2_IKE_AUTH_request_signature_continue(struct ike_sa *ike,
+								  struct msg_digest *md,
+								  const struct hash_signature *sig);
 
-
-stf_status ikev2_in_IKE_SA_INIT_R_or_IKE_INTERMEDIATE_R_out_IKE_AUTH_I_continue(struct state *ike_st,
-										struct msg_digest *md)
+stf_status initiate_v2_IKE_AUTH_request(struct ike_sa *ike, struct msg_digest *md)
 {
-	struct ike_sa *ike = pexpect_ike_sa(ike_st);
 	pexpect(ike->sa.st_sa_role == SA_INITIATOR);
 	pexpect(v2_msg_role(md) == MESSAGE_RESPONSE); /* i.e., MD!=NULL */
 	dbg("%s() for #%lu %s: g^{xy} calculated, sending IKE_AUTH",
 	    __func__, ike->sa.st_serialno, ike->sa.st_state->name);
 
 	struct connection *const pc = ike->sa.st_connection;	/* parent connection */
-
-	if (!(md->hdr.isa_xchg == ISAKMP_v2_IKE_INTERMEDIATE)) {
-		if (ike->sa.st_dh_shared_secret == NULL) {
-			/*
-			* XXX: this is the initiator so returning a
-			* notification is kind of useless.
-			*/
-			pstat_sa_failed(&ike->sa, REASON_CRYPTO_FAILED);
-			return STF_FAIL;
-		}
-		calc_v2_keymat(&ike->sa, NULL, NULL, /*no old keymat*/
-			       &ike->sa.st_ike_rekey_spis);
-	}
-
-	/*
-	 * All systems are go.
-	 *
-	 * Since DH succeeded, a secure (but unauthenticated) SA
-	 * (channel) is available.  From this point on, should things
-	 * go south, the state needs to be abandoned (but it shouldn't
-	 * happen).
-	 */
-
-	/*
-	 * Since systems are go, start updating the state, starting
-	 * with SPIr.
-	 */
-	rehash_state(&ike->sa, &md->hdr.isa_ike_responder_spi);
 
 	/*
 	 * If we and responder are willing to use a PPK, we need to
@@ -193,7 +162,7 @@ stf_status ikev2_in_IKE_SA_INIT_R_or_IKE_INTERMEDIATE_R_out_IKE_AUTH_I_continue(
 						     hash_algo, LOCAL_PERSPECTIVE);
 			if (!submit_v2_auth_signature(ike, &hash_to_sign, hash_algo,
 						      authby, auth_method,
-						      ikev2_in_IKE_SA_INIT_R_or_IKE_INTERMEDIATE_R_out_IKE_AUTH_I_signature_continue)) {
+						      initiate_v2_IKE_AUTH_request_signature_continue)) {
 				dbg("submit_v2_auth_signature() died, fatal");
 				return STF_FATAL;
 			}
@@ -210,7 +179,7 @@ stf_status ikev2_in_IKE_SA_INIT_R_or_IKE_INTERMEDIATE_R_out_IKE_AUTH_I_continue(
 						     hash_algo, LOCAL_PERSPECTIVE);
 			if (!submit_v2_auth_signature(ike, &hash_to_sign, hash_algo,
 						      authby, auth_method,
-						      ikev2_in_IKE_SA_INIT_R_or_IKE_INTERMEDIATE_R_out_IKE_AUTH_I_signature_continue)) {
+						      initiate_v2_IKE_AUTH_request_signature_continue)) {
 				dbg("submit_v2_auth_signature() died, fatal");
 				return STF_FATAL;
 			}
@@ -220,7 +189,7 @@ stf_status ikev2_in_IKE_SA_INIT_R_or_IKE_INTERMEDIATE_R_out_IKE_AUTH_I_continue(
 		case IKEv2_AUTH_NULL:
 		{
 			struct hash_signature sig = { .len = 0, };
-			return ikev2_in_IKE_SA_INIT_R_or_IKE_INTERMEDIATE_R_out_IKE_AUTH_I_signature_continue(ike, md, &sig);
+			return initiate_v2_IKE_AUTH_request_signature_continue(ike, md, &sig);
 		}
 		default:
 			log_state(RC_LOG, &ike->sa,
@@ -231,9 +200,9 @@ stf_status ikev2_in_IKE_SA_INIT_R_or_IKE_INTERMEDIATE_R_out_IKE_AUTH_I_continue(
 	}
 }
 
-static stf_status ikev2_in_IKE_SA_INIT_R_or_IKE_INTERMEDIATE_R_out_IKE_AUTH_I_signature_continue(struct ike_sa *ike,
-												 struct msg_digest *md,
-												 const struct hash_signature *auth_sig)
+stf_status initiate_v2_IKE_AUTH_request_signature_continue(struct ike_sa *ike,
+							   struct msg_digest *md,
+							   const struct hash_signature *auth_sig)
 {
 	struct connection *const pc = ike->sa.st_connection;	/* parent connection */
 	ikev2_log_parentSA(&ike->sa);
@@ -332,7 +301,7 @@ static stf_status ikev2_in_IKE_SA_INIT_R_or_IKE_INTERMEDIATE_R_out_IKE_AUTH_I_si
 			if (DBGP(DBG_BASE)) {
 				dn_buf buf;
 				DBG_log("Sending [CERTREQ] of %s",
-					str_dn(ike->sa.st_connection->spd.that.ca, &buf));
+					str_dn(ike->sa.st_connection->remote->host.ca, &buf));
 			}
 			ikev2_send_certreq(&ike->sa, md, &sk.pbs);
 		}
@@ -418,7 +387,7 @@ static stf_status ikev2_in_IKE_SA_INIT_R_or_IKE_INTERMEDIATE_R_out_IKE_AUTH_I_si
 							    SA_INITIATOR,
 							    STATE_V2_IKE_AUTH_CHILD_I0,
 							    child_whackfd);
-		close_any(&child_whackfd);
+		fd_delref(&child_whackfd);
 		ike->sa.st_v2_larval_initiator_sa = child;
 
 		/*
@@ -454,10 +423,7 @@ static stf_status ikev2_in_IKE_SA_INIT_R_or_IKE_INTERMEDIATE_R_out_IKE_AUTH_I_si
 		 * not propose DH - the IKE SA's SKEYSEED is always
 		 * used.
 		 */
-		struct ikev2_proposals *child_proposals =
-			get_v2_ike_auth_child_proposals(cc, "IKE SA initiator emitting ESP/AH proposals",
-							child->sa.st_logger);
-
+		const struct ikev2_proposals *child_proposals = cc->config->v2_ike_auth_child_proposals;
 		if (!emit_v2_child_request_payloads(child, child_proposals, &sk.pbs)) {
 			return STF_INTERNAL_ERROR;
 		}
@@ -556,57 +522,6 @@ static stf_status ikev2_in_IKE_SA_INIT_R_or_IKE_INTERMEDIATE_R_out_IKE_AUTH_I_si
  * [Parent SA established]
  */
 
-static dh_shared_secret_cb process_v2_IKE_AUTH_request_no_skeyseed_continue;	/* type assertion */
-
-stf_status process_v2_IKE_AUTH_request_no_skeyseed(struct ike_sa *ike,
-						   struct child_sa *unused_child UNUSED,
-						   struct msg_digest *md UNUSED)
-{
-	/*
-	 * the initiator sent us an encrypted payload. We need to calculate
-	 * our g^xy, and skeyseed values, and then decrypt the payload.
-	 */
-
-	dbg("ikev2 parent %s(): calculating g^{xy} in order to decrypt I2", __func__);
-
-	/* initiate calculation of g^xy */
-	submit_dh_shared_secret(&ike->sa, ike->sa.st_gi/*responder needs initiator KE*/,
-				process_v2_IKE_AUTH_request_no_skeyseed_continue,
-				HERE);
-	return STF_SUSPEND;
-}
-
-static stf_status process_v2_IKE_AUTH_request_no_skeyseed_continue(struct state *ike_st,
-								   struct msg_digest *md)
-{
- 	struct ike_sa *ike = pexpect_ike_sa(ike_st);
-	pexpect(ike->sa.st_sa_role == SA_RESPONDER);
-	pexpect(v2_msg_role(md) == MESSAGE_REQUEST); /* i.e., MD!=NULL */
-	pexpect(ike->sa.st_state->kind == STATE_V2_PARENT_R1);
-	dbg("%s() for #%lu %s: calculating g^{xy}, sending R2",
-	    __func__, ike->sa.st_serialno, ike->sa.st_state->name);
-
-	/* extract calculated values from r */
-
-	if (ike->sa.st_dh_shared_secret == NULL) {
-		/*
-		 * Since dh failed, the channel isn't end-to-end
-		 * encrypted.  Send back a clear text notify and then
-		 * abandon the connection.
-		 */
-		dbg("aborting IKE SA: DH failed");
-		send_v2N_response_from_md(md, v2N_INVALID_SYNTAX, NULL);
-		return STF_FATAL;
-	}
-
-	calc_v2_keymat(&ike->sa, NULL/*old_skey_d*/, NULL/*old_prf*/,
-		       &ike->sa.st_ike_spis/*new SPIs*/);
-
-	ikev2_process_state_packet(ike, &ike->sa, md);
-	/* above does complete state transition */
-	return STF_SKIP_COMPLETE_STATE_TRANSITION;
-}
-
 #ifdef USE_PAM_AUTH
 
 static pam_auth_callback_fn ikev2_pam_continue;	/* type assertion */
@@ -659,14 +574,12 @@ stf_status process_v2_IKE_AUTH_request(struct ike_sa *ike,
 	 */
 	LLOG_JAMBUF(RC_LOG, ike->sa.st_logger, buf) {
 		jam(buf, "processing decrypted ");
-		lswlog_msg_digest(buf, md);
+		jam_msg_digest(buf, md);
 	}
 
 	stf_status e = process_v2_IKE_AUTH_request_continue_tail(&ike->sa, md);
-	LSWDBGP(DBG_BASE, buf) {
-		jam(buf, "process_v2_IKE_AUTH_request_continue_tail returned ");
-		jam_v2_stf_status(buf, e);
-	}
+	dbg("process_v2_IKE_AUTH_request_continue_tail returned %s",
+	    enum_name(&stf_status_names, e));
 
 	/*
 	 * if failed OE, delete state completely, no create_child_sa
@@ -869,15 +782,9 @@ stf_status process_v2_IKE_AUTH_request_id_tail(struct ike_sa *ike, struct msg_di
 						same_pbs_in_as_shunk(&md->chain[ISAKMP_NEXT_v2IDi]->pbs),
 						"skey_pi", ike->sa.st_skey_pi_nss);
 
-	/* process CERTREQ payload */
-	if (md->chain[ISAKMP_NEXT_v2CERTREQ] != NULL) {
-		dbg("received CERTREQ payload; going to decode it");
-		ikev2_decode_cr(md, ike->sa.st_logger);
-	}
-
 	/* process AUTH payload */
 
-	enum keyword_authby that_authby = ike->sa.st_connection->spd.that.authby;
+	enum keyword_authby that_authby = ike->sa.st_connection->spd.that.host->config->authby;
 
 	passert(that_authby != AUTHBY_NEVER && that_authby != AUTHBY_UNSET);
 
@@ -895,7 +802,7 @@ stf_status process_v2_IKE_AUTH_request_id_tail(struct ike_sa *ike, struct msg_di
 
 		diag_t d = v2_authsig_and_log(md->chain[ISAKMP_NEXT_v2AUTH]->payload.v2auth.isaa_auth_method,
 					      ike, &idhash_in, &pbs_no_ppk_auth,
-					      ike->sa.st_connection->spd.that.authby);
+					      ike->sa.st_connection->spd.that.host->config->authby);
 		if (d != NULL) {
 			llog_diag(RC_LOG_SERIOUS, ike->sa.st_logger, &d, "%s", "");
 			dbg("no PPK auth failed");
@@ -939,7 +846,7 @@ stf_status process_v2_IKE_AUTH_request_id_tail(struct ike_sa *ike, struct msg_di
 			dbg("responder verifying AUTH payload");
 			diag_t d = v2_authsig_and_log(md->chain[ISAKMP_NEXT_v2AUTH]->payload.v2auth.isaa_auth_method,
 						      ike, &idhash_in, &md->chain[ISAKMP_NEXT_v2AUTH]->pbs,
-						      ike->sa.st_connection->spd.that.authby);
+						      ike->sa.st_connection->spd.that.host->config->authby);
 			if (d != NULL) {
 				llog_diag(RC_LOG_SERIOUS, ike->sa.st_logger, &d, "%s", "");
 				dbg("I2 Auth Payload failed");
@@ -1087,24 +994,56 @@ static stf_status process_v2_IKE_AUTH_request_tail(struct state *ike_st,
 	}
 }
 
-static stf_status process_v2_IKE_AUTH_request_auth_signature_continue(struct ike_sa *ike,
-									     struct msg_digest *md,
-									     const struct hash_signature *auth_sig)
+stf_status process_v2_IKE_AUTH_request_auth_signature_continue(struct ike_sa *ike,
+							       struct msg_digest *md,
+							       const struct hash_signature *auth_sig)
 {
 	struct connection *c = ike->sa.st_connection;
 
 	/*
 	 * Update the parent state to make sure that it knows we have
 	 * authenticated properly.
-	 *
-	 * XXX: is this double book keeping?  Same action happens in
-	 * success_v2_state_transition() and almost happens in
-	 * ikev2_ike_sa_established().
 	 */
-	c->newest_ike_sa = ike->sa.st_serialno;
-	ike->sa.st_viable_parent = true;
-	linux_audit_conn(&ike->sa, LAK_PARENT_START);
-	pstat_sa_established(&ike->sa);
+	v2_ike_sa_established(ike);
+
+	/*
+	 * Wipes any connections that were using an old version of
+	 * this SA?  Is this too early or too late?
+	 */
+	wipe_old_v2_connections(ike);
+
+	if (ike->sa.st_ike_seen_v2n_initial_contact && c->newest_ipsec_sa != SOS_NOBODY) {
+		/*
+		 * XXX: This is for the first child only.
+		 *
+		 * The IKE SA should be cleaned up after all children
+		 * have been replaced (or it expires).
+		 *
+		 * CREATE_CHILD_SA children should also be cleaned up.
+		 */
+		if (c->local->host.xauth.server && LIN(POLICY_PSK, c->policy)) {
+			/*
+			 * If we are a server and use PSK, all clients
+			 * use the same group ID.
+			 *
+			 * Note that "xauth_server" also refers to
+			 * IKEv2 CP
+			 */
+			dbg("ignoring initial contact: we are a server using PSK and clients are using a group ID");
+		} else if (!uniqueIDs) {
+			dbg("ignoring initial contact: uniqueIDs disabled");
+		} else {
+			struct state *old_p2 = state_by_serialno(c->newest_ipsec_sa);
+			struct connection *d = old_p2 == NULL ? NULL : old_p2->st_connection;
+
+			if (c == d && same_id(&c->spd.that.id, &d->spd.that.id)) {
+				dbg("Initial Contact received, deleting old state #%lu from connection '%s' due to new IKE SA #%lu",
+				    c->newest_ipsec_sa, c->name, ike->sa.st_serialno);
+				old_p2->st_send_delete = DONT_SEND_DELETE;
+				event_force(EVENT_SA_DISCARD, old_p2);
+			}
+		}
+	}
 
 	if (LHAS(ike->sa.hidden_variables.st_nat_traversal, NATED_HOST)) {
 		/* ensure we run keepalives if needed */
@@ -1116,7 +1055,7 @@ static stf_status process_v2_IKE_AUTH_request_auth_signature_continue(struct ike
 
 	/* send response */
 	if (LIN(POLICY_MOBIKE, c->policy) && ike->sa.st_ike_seen_v2n_mobike_supported) {
-		if (c->spd.that.host_type == KH_ANY) {
+		if (c->spd.that.host->config->type == KH_ANY) {
 			/* only allow %any connection to mobike */
 			ike->sa.st_ike_sent_v2n_mobike_supported = true;
 		} else {
@@ -1138,22 +1077,6 @@ static stf_status process_v2_IKE_AUTH_request_auth_signature_continue(struct ike
 			send_redirect = true;
 		}
 	}
-
-	/*
-	 * Wipes any connections that were using an old version of
-	 * this SA?  Is this too early or too late?
-	 *
-	 * XXX: The call was originally sandwiched vis:
-	 *
-	 *    - create child sa()
-	 *    - add_xfrmi()
-	 *    - IKE_SA_established()
-	 *    - install_ipsec_sa()
-	 *
-	 * which means things were deleted after the child sa was
-	 * created.  But now it happens before.  Is this a problem?
-	 */
-	IKE_SA_established(ike);
 
 	/* make sure HDR is at start of a clean buffer */
 	struct pbs_out reply_stream = open_pbs_out("reply packet",
@@ -1246,7 +1169,7 @@ static stf_status process_v2_IKE_AUTH_request_auth_signature_continue(struct ike
 	if (c->config->sec_label.len > 0) {
 		pexpect(c->kind == CK_TEMPLATE);
 		pexpect(c->spd.this.sec_label.len == 0);
-		if (!install_se_connection_policies(c, ike->sa.st_logger)) {
+		if (!install_sec_label_connection_policies(c, ike->sa.st_logger)) {
 			return STF_FATAL;
 		}
 	}
@@ -1342,7 +1265,7 @@ static stf_status process_v2_IKE_AUTH_response_post_cert_decode(struct state *ik
 	}
 
 	struct connection *c = ike->sa.st_connection;
-	enum keyword_authby that_authby = c->spd.that.authby;
+	enum keyword_authby that_authby = c->spd.that.host->config->authby;
 
 	passert(that_authby != AUTHBY_NEVER && that_authby != AUTHBY_UNSET);
 
@@ -1406,12 +1329,15 @@ static stf_status process_v2_IKE_AUTH_response_post_cert_decode(struct state *ik
 	}
 
 	/*
-	 * AUTH succeeed
+	 * AUTH succeeded
 	 *
-	 * update the parent state to make sure that it knows we have
+	 * Update the parent state to make sure that it knows we have
 	 * authenticated properly.
 	 */
-	ikev2_ike_sa_established(ike, md->svm, STATE_V2_ESTABLISHED_IKE_SA);
+	passert(ike->sa.st_v2_transition->timeout_event == EVENT_SA_REPLACE);
+	passert(ike->sa.st_v2_transition->next_state == STATE_V2_ESTABLISHED_IKE_SA);
+	change_state(&ike->sa, ike->sa.st_v2_transition->next_state);
+	v2_ike_sa_established(ike);
 
 	/*
 	 * IF there's a redirect, process it and return immediately.
@@ -1448,7 +1374,7 @@ static stf_status process_v2_IKE_AUTH_response_post_cert_decode(struct state *ik
 	if (c->config->sec_label.len > 0) {
 		pexpect(c->kind == CK_TEMPLATE);
 		pexpect(c->spd.this.sec_label.len == 0);
-		if (!install_se_connection_policies(c, ike->sa.st_logger)) {
+		if (!install_sec_label_connection_policies(c, ike->sa.st_logger)) {
 			return STF_FATAL;
 		}
 	}
@@ -1555,7 +1481,7 @@ stf_status process_v2_IKE_AUTH_failure_response(struct ike_sa *ike,
 		if (md->pd[pd] != NULL) {
 			v2_notification_t n = md->pd[pd]->payload.v2n.isan_type;
 			pstat(ikev2_recv_notifies_e, n);
-			const char *why = enum_name_short(&ikev2_notify_names, n);
+			const char *why = enum_name_short(&v2_notification_names, n);
 			log_state(RC_LOG_SERIOUS, &ike->sa,
 				  "IKE SA authentication request rejected by peer: %s", why);
 			logged_something_serious = true;
@@ -1571,14 +1497,14 @@ stf_status process_v2_IKE_AUTH_failure_response(struct ike_sa *ike,
 		     ntfy != NULL; ntfy = ntfy->next) {
 			v2_notification_t n = ntfy->payload.v2n.isan_type;
 			/* same scope */
-			esb_buf esb;
-			const char *name = enum_show_short(&ikev2_notify_names, n, &esb);
+			enum_buf esb;
+			const char *name = str_enum_short(&v2_notification_names, n, &esb);
 
 			if (ntfy->payload.v2n.isan_spisize != 0) {
 				/* invalid-syntax, but can't do anything about it */
-				log_state(RC_LOG_SERIOUS, &ike->sa,
-					  "received an encrypted %s notification with an unexpected non-empty SPI; deleting IKE SA",
-					  name);
+				llog_sa(RC_LOG_SERIOUS, ike,
+					"received an encrypted %s notification with an unexpected non-empty SPI; deleting IKE SA",
+					name);
 				logged_something_serious = true;
 				break;
 			}
@@ -1586,8 +1512,9 @@ stf_status process_v2_IKE_AUTH_failure_response(struct ike_sa *ike,
 			if (n >= v2N_STATUS_FLOOR) {
 				/* just log */
 				pstat(ikev2_recv_notifies_s, n);
-				log_state(RC_LOG, &ike->sa,
-					  "IKE_AUTH response contained the status notification %s", name);
+				llog_sa(RC_LOG, ike,
+					"IKE_AUTH response contained the status notification %s",
+					name);
 			} else {
 				pstat(ikev2_recv_notifies_e, n);
 				logged_something_serious = true;
@@ -1607,16 +1534,18 @@ stf_status process_v2_IKE_AUTH_failure_response(struct ike_sa *ike,
 				case v2N_TS_UNACCEPTABLE:
 				case v2N_INVALID_SELECTORS:
 					if (child == NULL) {
-						log_state(RC_LOG_SERIOUS, &ike->sa,
-							  "IKE_AUTH response contained the CHILD SA error notification '%s' but there is no child", name);
+						llog_sa(RC_LOG_SERIOUS, ike,
+							  "IKE_AUTH response contained the CHILD SA error notification '%s' but there is no child",
+							name);
 					} else {
-						log_state(RC_LOG_SERIOUS, &child->sa,
-							  "IKE_AUTH response contained the error notification %s", name);
+						llog_sa(RC_LOG_SERIOUS, child,
+							"IKE_AUTH response contained the error notification %s", name);
 					}
 					break;
 				default:
-					log_state(RC_LOG_SERIOUS, &ike->sa,
-						  "IKE_AUTH response contained the error notification %s", name);
+					llog_sa(RC_LOG_SERIOUS, ike,
+						"IKE_AUTH response contained the error notification %s",
+						name);
 					break;
 				}
 				/* first is enough */

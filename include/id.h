@@ -83,22 +83,17 @@ const char *str_id_bytes(const struct id *id, jam_bytes_fn *jam_bytes, id_buf *b
 struct id clone_id(const struct id *id, const char *why);
 extern void free_id_content(struct id *id); /* also blats ID */
 
-extern bool any_id(const struct id *a);
-extern bool same_id(const struct id *a, const struct id *b);
+extern bool id_is_any(const struct id *a);
+extern bool id_eq(const struct id *a, const struct id *b);
+extern bool same_id(const struct id *a, const struct id *b); /* fuzzy */
 #define MAX_WILDCARDS	15
-extern bool match_dn_any_order_wild(chunk_t a, chunk_t b, int *wildcards);
-extern bool match_id(const struct id *a, const struct id *b, int *wildcards);
+extern bool match_dn_any_order_wild(const char *prefix, chunk_t a, chunk_t b, int *wildcards);
+extern bool match_id(const char *prefix, const struct id *a, const struct id *b, int *wildcards);
 extern int id_count_wildcards(const struct id *id);
 #define id_is_ipaddr(id) ((id)->kind == ID_IPV4_ADDR || (id)->kind == \
 			  ID_IPV6_ADDR)
 
 /* returns ID Type; and points body at Identification Data */
 enum ike_id_type id_to_payload(const struct id *id, const ip_address *host, shunk_t *body);
-
-/*
- * Old stuff.
- */
-
-void duplicate_id(struct id *dst, const struct id *src); /* use free_id_content; clone_id() */
 
 #endif

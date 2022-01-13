@@ -71,11 +71,6 @@ enum ike_version {
 
 #define DEFAULT_XFRM_IF_NAME "ipsec1"
 
-enum kernel_interface {
-	USE_XFRM,
-	USE_BSDKAME,
-};
-
 /* RFC 3706 Dead Peer Detection */
 enum dpd_action {
 	DPD_ACTION_DISABLED,	/* happens for type=passthrough */
@@ -103,6 +98,7 @@ enum keyword_authby {
 	AUTHBY_RSASIG,
 	AUTHBY_ECDSA,
 	AUTHBY_NULL,
+	AUTHBY_EAPONLY,
 };
 
 enum keyword_xauthby {
@@ -211,10 +207,7 @@ enum event_type {
 
 	EVENT_RETRANSMIT,		/* v1/v2 retransmit IKE packet */
 
-	EVENT_DPD,			/* v1 dead peer detection */
-	EVENT_DPD_TIMEOUT,		/* v1 dead peer detection timeout */
 	EVENT_CRYPTO_TIMEOUT,		/* v1/v2 after some time, give up on crypto helper */
-	EVENT_PAM_TIMEOUT,		/* v1/v2 give up on PAM helper */
 
 	/*
 	 * For IKEv2 'replace' is really either a re-key a full
@@ -225,13 +218,15 @@ enum event_type {
 	EVENT_SA_EXPIRE,		/* v1/v2 SA expiration event */
 
 	EVENT_v1_SEND_XAUTH,		/* v1 send xauth request */
+	EVENT_v1_DPD,			/* v1 dead peer detection */
+	EVENT_v1_DPD_TIMEOUT,		/* v1 dead peer detection timeout */
+	EVENT_v1_PAM_TIMEOUT,		/* v1 give up on PAM helper */
 	EVENT_v1_REPLACE_IF_USED,	/* v1 replacement event */
 
 	EVENT_v2_REKEY,			/* SA rekey event */
 	EVENT_v2_REAUTH,		/* SA re-authenticate event */
 	EVENT_v2_LIVENESS,		/* for dead peer detection */
 	EVENT_v2_ADDR_CHANGE,		/* process IP address deletion */
-	EVENT_v2_REDIRECT,		/* initiate new IKE exchange on new address */
 
 	EVENT_RETAIN,			/* don't change the previous event */
 };
@@ -256,9 +251,8 @@ enum event_type {
 #ifndef RETRANSMIT_INTERVAL_DEFAULT_MS
 # define RETRANSMIT_INTERVAL_DEFAULT_MS	500 /* wait time doubled each retransmit - in milliseconds */
 #endif
-#define DELETE_SA_DELAY			deltatime(RETRANSMIT_TIMEOUT_DEFAULT) /* wait until the other side giveup on us */
 #define EVENT_CRYPTO_TIMEOUT_DELAY	deltatime(RETRANSMIT_TIMEOUT_DEFAULT) /* wait till the other side give up on us */
-#define EVENT_PAM_TIMEOUT_DELAY		deltatime(RETRANSMIT_TIMEOUT_DEFAULT) /* wait until this side give up on PAM */
+#define EVENT_v1_PAM_TIMEOUT_DELAY	deltatime(RETRANSMIT_TIMEOUT_DEFAULT) /* wait until this side give up on PAM */
 
 #define REVIVE_CONN_DELAY	5 /* seconds */
 #define REVIVE_CONN_DELAY_MAX  300 /* Do not delay more than 5 minutes per attempt */
@@ -349,7 +343,7 @@ typedef enum {
  */
 #define MAXIMUM_RETRANSMITS_PER_EXCHANGE     12
 
-#define MAXIMUM_RESPONDER_WAIT_DELAY	   	deltatime(200) /* seconds before responder giveup */
+#define EXCHANGE_TIMEOUT_DELAY	   	deltatime(200) /* seconds before giving up on an exchange */
 
 #define MAXIMUM_INVALID_KE_RETRANS 3
 
@@ -365,7 +359,7 @@ typedef enum {
 #define DEFAULT_MAXIMUM_HALFOPEN_IKE_SA 50000 /* fairly arbitrary */
 #define DEFAULT_IKE_SA_DDOS_THRESHOLD 25000 /* fairly arbitrary */
 
-#define IPSEC_SA_DEFAULT_REPLAY_WINDOW 32
+#define IPSEC_SA_DEFAULT_REPLAY_WINDOW 128 /* for Linux, requires 2.6.39+ */
 
 #define IKE_V2_OVERLAPPING_WINDOW_SIZE	1 /* our default for rfc 7296 # 2.3 */
 
@@ -803,6 +797,11 @@ enum tcp_options {
        IKE_TCP_FALLBACK = 3,
 };
 
+enum eap_options {
+	IKE_EAP_NONE = 0, /* default */
+	IKE_EAP_TLS = 1,
+};
+
 /*
  * Policies for establishing an SA
  *
@@ -836,11 +835,14 @@ size_t jam_policy(struct jambuf *buf, lset_t policy);
  */
 
 enum shunt_policy {
-	SHUNT_DEFAULT, /* TRAP or NONE */
+	SHUNT_UNSET,
+	SHUNT_NONE,
+	SHUNT_HOLD, /* during negotiation, don't change */
+	SHUNT_TRAP,
 	SHUNT_PASS,
 	SHUNT_DROP,
 	SHUNT_REJECT,
-	SHUNT_POLICY_ROOF,
+#define SHUNT_POLICY_ROOF (SHUNT_REJECT+1)
 };
 
 enum sa_policy_bits {
@@ -875,34 +877,9 @@ enum sa_policy_bits {
 #define POLICY_IPSEC_SHIFT	POLICY_ENCRYPT_IX
 #define POLICY_IPSEC_MASK	LRANGE(POLICY_ENCRYPT_IX, POLICY_NOPMTUDISC_IX)
 
-	/* shunt attributes: what to do when routed without tunnel (2 bits) */
-	POLICY_SHUNT0_IX,
-	POLICY_SHUNT1_IX,
-
-#define POLICY_SHUNT_SHIFT	POLICY_SHUNT0_IX
-#define POLICY_SHUNT_MASK	LRANGE(POLICY_SHUNT0_IX, POLICY_SHUNT1_IX)
-
-#define POLICY_SHUNT_TRAP	(SHUNT_DEFAULT * LELEM(POLICY_SHUNT0_IX))	/* default: negotiate */
-#define POLICY_SHUNT_PASS	(SHUNT_PASS * LELEM(POLICY_SHUNT0_IX))
-#define POLICY_SHUNT_DROP	(SHUNT_DROP * LELEM(POLICY_SHUNT0_IX))
-#define POLICY_SHUNT_REJECT	(SHUNT_REJECT * LELEM(POLICY_SHUNT0_IX))
-
-	/* fail attributes: what to do with failed negotiation (2 bits) */
-	POLICY_FAIL0_IX,
-	POLICY_FAIL1_IX,
-
-#define POLICY_FAIL_SHIFT	POLICY_FAIL0_IX
-#define POLICY_FAIL_MASK	LRANGE(POLICY_FAIL0_IX, POLICY_FAIL1_IX)
-
-#define POLICY_FAIL_NONE	(SHUNT_DEFAULT * LELEM(POLICY_FAIL0_IX)) /* default */
-#define POLICY_FAIL_PASS	(SHUNT_PASS * LELEM(POLICY_FAIL0_IX))
-#define POLICY_FAIL_DROP	(SHUNT_DROP * LELEM(POLICY_FAIL0_IX))
-#define POLICY_FAIL_REJECT	(SHUNT_REJECT * LELEM(POLICY_FAIL0_IX))
-
 	/* connection policy
 	 * Other policies could vary per state object.  These live in connection.
 	 */
-	POLICY_NEGO_PASS_IX,	/* install %pass instead of %hold during initial IKE */
 	POLICY_DONT_REKEY_IX,	/* don't rekey state either Phase */
 	POLICY_REAUTH_IX,	/* IKEv2 only initiate re-authentication */
 	POLICY_OPPORTUNISTIC_IX,	/* is this opportunistic? */
@@ -958,7 +935,6 @@ enum sa_policy_bits {
 #define POLICY_SHUNT1	LELEM(POLICY_SHUNT1_IX)
 #define POLICY_FAIL0	LELEM(POLICY_FAIL0_IX)
 #define POLICY_FAIL1	LELEM(POLICY_FAIL1_IX)
-#define POLICY_NEGO_PASS	LELEM(POLICY_NEGO_PASS_IX)	/* install %pass during initial IKE */
 #define POLICY_DONT_REKEY	LELEM(POLICY_DONT_REKEY_IX)	/* don't rekey state either Phase */
 #define POLICY_REAUTH	LELEM(POLICY_REAUTH_IX)	/* IKEv2 initiate reauthentication instead of rekey */
 #define POLICY_OPPORTUNISTIC	LELEM(POLICY_OPPORTUNISTIC_IX)	/* is this opportunistic? */
@@ -1100,20 +1076,6 @@ enum pluto_exit_code {
 #define SWAN_MAX_DOMAIN_LEN 256 /* includes nul termination */
 
 extern void init_pluto_constants(void);
-
-/*
- * IPsec SA SPD policy priorities.
- * A smaller value is a higher priority.
- * The bands we use must have 2<<20 distinct values.
- * manual by user	[0 * 1<<20, 1 * 1<<20)
- * static conn		[1 * 1<<20, 2 * 1<<20)
- * opportunistic	[2 * 1<<20, 3 * 1<<20)
- * oe-anonymous		[3 * 1<<20, 4 * 1<<20)
- */
-#define PLUTO_SPD_MANUAL_MAX	(1u * (1u << 20) - 1u)	/* not yet used */
-#define PLUTO_SPD_STATIC_MAX	(2u * (1u << 20) - 1u)
-#define PLUTO_SPD_OPPO_MAX	(3u * (1u << 20) - 1u)
-#define PLUTO_SPD_OPPO_ANON_MAX	(4u * (1u << 20) - 1u)
 
 /*
  * Maximum data (including IKE HDR) allowed in a packet.

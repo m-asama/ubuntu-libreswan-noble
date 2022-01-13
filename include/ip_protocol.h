@@ -69,10 +69,11 @@ typedef struct ip_protocol {
 #endif
 #define INTERNAL_IPPROTO 61
 
-extern const struct ip_protocol ip_protocols[];
+extern const struct ip_protocol ip_protocols[256];
 
-#define ip_protocol_unset ip_protocols[0]
+#define ip_protocol_all ip_protocols[0]				/* "the SA can carry all protocols" */
 #define ip_protocol_icmp ip_protocols[IPPROTO_ICMP]		/* Internet Control Message */
+#define ip_protocol_icmpv6 ip_protocols[IPPROTO_ICMPV6]		/* Internet Control Message */
 #define ip_protocol_ipip ip_protocols[IPPROTO_IPIP]		/* IPv4 encapsulation */
 #define ip_protocol_tcp ip_protocols[IPPROTO_TCP]		/* any host internal protocol */
 #define ip_protocol_udp ip_protocols[IPPROTO_UDP]		/* any host internal protocol */
@@ -98,10 +99,16 @@ const struct ip_protocol *protocol_by_caseeat_prefix(shunk_t *prefix);
 const struct ip_protocol *protocol_by_ipproto(unsigned protoid);
 const struct ip_protocol *protocol_by_shunk(shunk_t protocol);
 
-err_t ttoipproto(const char *text, unsigned *ipproto);
+err_t ttoprotocol(shunk_t text, const ip_protocol **ipproto);
 
-/* ex: '=TCP=>' */
+/* ex: sep='=' gives '=TCP=>' */
 size_t jam_protocols(struct jambuf *buf, const ip_protocol *src, char sep,
 		     const ip_protocol *dst);
+
+/* used to size other buffers */
+
+typedef struct {
+	char buf[19];
+} protocol_buf;
 
 #endif

@@ -79,6 +79,7 @@ static void help(void)
 		"	[--vtiip <ip-address>/mask] \\\n"
 		"	[--updown <updown>] \\\n"
 		"	[--authby <psk | rsasig | ecdsa | null>] \\\n"
+		"	[--autheap <none | tls>] \\\n"
 		"	[--groups <access control groups>] \\\n"
 		"	[--cert <friendly_name> | --ckaid <ckaid>] \\\n"
 		"	[--ca <distinguished name>] \\\n"
@@ -94,9 +95,9 @@ static void help(void)
 		"	[--ms-dh-downgrade] \\\n"
 		"	[--overlapip] [--tunnel] [--pfs] \\\n"
 		"	[--allow-cert-without-san-id] [--dns-match-id] \\\n"
-		"	[--pfsgroup modp1024 | modp1536 | modp2048 | \\\n"
+		"	[--pfsgroup <modp1024 | modp1536 | modp2048 | \\\n"
 		"		modp3072 | modp4096 | modp6144 | modp8192 \\\n"
-		"		dh22 | dh23 | dh24] \\\n"
+		"		dh22 | dh23 | dh24>] \\\n"
 		"	[--ikelifetime <seconds>] [--ipseclifetime <seconds>] \\\n"
 		"	[--rekeymargin <seconds>] [--rekeyfuzz <percentage>] \\\n"
 		"	[--retransmit-timeout <seconds>] \\\n"
@@ -278,6 +279,7 @@ static void diagq(err_t ugh, const char *this)
  * - DBGOPT_* option (DEBUG options)
  * - END_* options (End description options)
  * - CD_* options (Connection Description options)
+ * - CDP_* options (Connection Description Policy bit options)
  */
 enum option_enums {
 #   define OPT_FIRST1    OPT_RUNDIR	/* first normal option, range 1 */
@@ -406,6 +408,7 @@ enum option_enums {
 	END_SRCIP,
 	END_VTIIP,
 	END_AUTHBY,
+	END_AUTHEAP,
 	END_UPDOWN,
 
 #define END_LAST  END_UPDOWN	/* last end description*/
@@ -498,16 +501,22 @@ enum option_enums {
 #define ALGO_LAST	ALGO_ECDSA_SHA2_512
 
 /*
+ * Shunt policies
+ */
+
+	CDS_PROSPECTIVE,
+	CDS_NEGOTIATION = CDS_PROSPECTIVE + SHUNT_POLICY_ROOF,
+	CDS_FAILURE = CDS_NEGOTIATION + SHUNT_POLICY_ROOF,
+	CDS_LAST = CDS_FAILURE + SHUNT_POLICY_ROOF - 1,
+
+/*
  * Policy options
  *
  * Really part of Connection Description but too many bits
  * for cd_seen.
  */
-#define CDP_FIRST	CDP_SHUNT
 
-	/* multi-element policy flags */
-	CDP_SHUNT,
-	CDP_FAIL,
+#define CDP_FIRST	CDP_SINGLETON
 
 	/*
 	 * The next range is for single-element policy options.
@@ -660,6 +669,7 @@ static const struct option long_opts[] = {
 	{ "srcip",  required_argument, NULL, END_SRCIP + OO },
 	{ "vtiip",  required_argument, NULL, END_VTIIP + OO },
 	{ "authby",  required_argument, NULL, END_AUTHBY + OO },
+	{ "autheap",  required_argument, NULL, END_AUTHEAP + OO },
 	{ "updown", required_argument, NULL, END_UPDOWN + OO },
 
 	/* options for a connection description */
@@ -694,25 +704,18 @@ static const struct option long_opts[] = {
 	PS("aggressive", AGGRESSIVE),
 	PS("aggrmode", AGGRESSIVE), /*  backwards compatibility */
 
-	{ "initiateontraffic", no_argument, NULL,
-		CDP_SHUNT +(POLICY_SHUNT_TRAP >> POLICY_SHUNT_SHIFT << AUX_SHIFT) + OO },
-	{ "pass", no_argument, NULL,
-		CDP_SHUNT + (POLICY_SHUNT_PASS >> POLICY_SHUNT_SHIFT << AUX_SHIFT) + OO },
-	{ "drop", no_argument, NULL,
-		CDP_SHUNT + (POLICY_SHUNT_DROP >> POLICY_SHUNT_SHIFT << AUX_SHIFT) + OO },
-	{ "reject", no_argument, NULL,
-		CDP_SHUNT + (POLICY_SHUNT_REJECT >> POLICY_SHUNT_SHIFT << AUX_SHIFT) + OO },
+	{ "initiateontraffic", no_argument, NULL, CDS_PROSPECTIVE + SHUNT_TRAP + OO },
+	{ "pass", no_argument, NULL, CDS_PROSPECTIVE + SHUNT_PASS + OO },
+	{ "drop", no_argument, NULL, CDS_PROSPECTIVE + SHUNT_DROP + OO },
+	{ "reject", no_argument, NULL, CDS_PROSPECTIVE + SHUNT_REJECT + OO },
 
-	{ "failnone", no_argument, NULL,
-		CDP_FAIL + (POLICY_FAIL_NONE >> POLICY_FAIL_SHIFT << AUX_SHIFT) + OO },
-	{ "failpass", no_argument, NULL,
-		CDP_FAIL + (POLICY_FAIL_PASS >> POLICY_FAIL_SHIFT << AUX_SHIFT) + OO },
-	{ "faildrop", no_argument, NULL,
-		CDP_FAIL + (POLICY_FAIL_DROP >> POLICY_FAIL_SHIFT << AUX_SHIFT) + OO },
-	{ "failreject", no_argument, NULL,
-		CDP_FAIL + (POLICY_FAIL_REJECT >> POLICY_FAIL_SHIFT << AUX_SHIFT) + OO },
+	{ "negopass", no_argument, NULL, CDS_NEGOTIATION + SHUNT_PASS + OO },
 
-	PS("negopass", NEGO_PASS),
+	{ "failnone", no_argument, NULL, CDS_FAILURE + SHUNT_NONE + OO },
+	{ "failpass", no_argument, NULL, CDS_FAILURE + SHUNT_PASS + OO },
+	{ "faildrop", no_argument, NULL, CDS_FAILURE + SHUNT_DROP + OO },
+	{ "failreject", no_argument, NULL, CDS_FAILURE + SHUNT_REJECT + OO },
+
 	PS("dontrekey", DONT_REKEY),
 	PS("reauth", REAUTH),
 	{ "forceencaps", no_argument, NULL, CD_FORCEENCAPS + OO }, /* backwards compatibility */
@@ -875,13 +878,36 @@ static void opt_to_address(struct family *family, ip_address *address)
 	diagq(opt_ttoaddress_dns(family, address), optarg);
 }
 
-static ip_address get_address_any(struct family *family)
+static void opt_to_cidr(struct family *family, ip_cidr *cidr)
+{
+	diagq(numeric_to_cidr(shunk1(optarg), family->type, cidr), optarg);
+	if (family->type == NULL) {
+		family->type = cidr_type(cidr);
+		family->used_by = long_opts[long_index].name;
+	}
+}
+
+static void opt_to_subnet(struct family *family, ip_subnet *subnet, struct logger *logger)
+{
+	diagq(ttosubnet(shunk1(optarg), family->type, '6', subnet, logger), optarg);
+	if (family->type == NULL) {
+		family->type = subnet_type(subnet);
+		family->used_by = long_opts[long_index].name;
+	}
+}
+
+static const struct ip_info *get_address_family(struct family *family)
 {
 	if (family->type == NULL) {
 		family->type = &ipv4_info;
 		family->used_by = long_opts[long_index].name;
 	}
-	return family->type->address.any;
+	return family->type;
+}
+
+static ip_address get_address_any(struct family *family)
+{
+	return get_address_family(family)->address.any;
 }
 
 struct sockaddr_un ctl_addr = {
@@ -925,13 +951,13 @@ static void check_life_time(deltatime_t life, time_t raw_limit,
 }
 
 static void check_end(struct whack_end *this, struct whack_end *that,
-		      struct family *caf, const struct ip_info *taf)
+		      const struct ip_info *haf, const struct ip_info *caf)
 {
-	if (caf->type != NULL && caf->type != address_type(&this->host_addr))
+	if (haf != NULL && haf != address_type(&this->host_addr))
 		diag("address family of host inconsistent");
 
-	if (this->has_client) {
-		if (taf != subnet_type(&this->client))
+	if (this->client.is_set) {
+		if (caf != subnet_type(&this->client))
 			diag("address family of client subnet inconsistent");
 	} else {
 		/* fill in anyaddr-anyaddr aka ::/128 as (missing) client subnet */
@@ -974,7 +1000,7 @@ int main(int argc, char **argv)
 		cdp_seen = LEMPTY,
 		end_seen = LEMPTY,
 		algo_seen = LEMPTY;
-	const char *tunnel_af_used_by = NULL;
+
 	/* space for at most one RSA key */
 	char keyspace[RSA_MAX_ENCODING_BYTES];
 
@@ -1000,6 +1026,7 @@ int main(int argc, char **argv)
 	clear_end(&msg.right);	/* left set from this after --to */
 
 	struct family host_family = { 0, };
+	struct family client_family = { 0, };
 
 	msg.name = NULL;
 	msg.remote_host = NULL;
@@ -1038,7 +1065,7 @@ int main(int argc, char **argv)
 
 	msg.active_redirect_dests = NULL;
 
-	msg.tunnel_addr_family = AF_INET;
+	msg.tunnel_addr_family = AF_UNSPEC;
 
 	msg.right.updown = DEFAULT_UPDOWN;
 	msg.left.updown = DEFAULT_UPDOWN;
@@ -1497,24 +1524,16 @@ int main(int argc, char **argv)
 			continue;
 
 		case OPT_OPPO_HERE:	/* --oppohere <ip-address> */
-			tunnel_af_used_by = long_opts[long_index].name;
-			diagq(ttoaddress_dns(shunk1(optarg),
-					     aftoinfo(msg.tunnel_addr_family),
-					     &msg.oppo.local.address), optarg);
-			if (address_is_unset(&msg.oppo.local.address) ||
-			    address_is_any(msg.oppo.local.address)) {
+			opt_to_address(&client_family, &msg.oppo.local.address);
+			if (address_is_any(msg.oppo.local.address)) {
 				diagq("0.0.0.0 or 0::0 isn't a valid client address",
 				      optarg);
 			}
 			continue;
 
 		case OPT_OPPO_THERE:	/* --oppothere <ip-address> */
-			tunnel_af_used_by = long_opts[long_index].name;
-			diagq(ttoaddress_dns(shunk1(optarg),
-					     aftoinfo(msg.tunnel_addr_family),
-					     &msg.oppo.remote.address), optarg);
-			if (address_is_unset(&msg.oppo.remote.address) ||
-			    address_is_any(msg.oppo.remote.address)) {
+			opt_to_address(&client_family, &msg.oppo.remote.address);
+			if (address_is_any(msg.oppo.remote.address)) {
 				diagq("0.0.0.0 or 0::0 isn't a valid client address",
 				      optarg);
 			}
@@ -1622,10 +1641,9 @@ int main(int argc, char **argv)
 					 * --client to 0.0.0.0/0
 					 * or IPV6 equivalent
 					 */
-					tunnel_af_used_by = optarg;
-					msg.right.client = (aftoinfo(msg.tunnel_addr_family)->subnet.all);
+					msg.right.client = get_address_family(&client_family)->subnet.all;
 				}
-				msg.right.has_client = true;
+				pexpect(msg.right.client.is_set);
 			}
 			if (new_policy & POLICY_GROUP) {
 				/*
@@ -1705,8 +1723,7 @@ int main(int argc, char **argv)
 			continue;
 
 		case END_VTIIP:	/* --vtiip <ip-address/mask> */
-			diagq(numeric_to_cidr(shunk1(optarg), aftoinfo(msg.tunnel_addr_family),
-					      &msg.right.host_vtiip), optarg);
+			opt_to_cidr(&client_family, &msg.right.host_vtiip);
 			continue;
 
 		/*
@@ -1726,19 +1743,21 @@ int main(int argc, char **argv)
 			else diag("authby option is not one of psk, ecdsa, rsasig or null");
 			continue;
 
-		case END_CLIENT:	/* --client <subnet> */
+		case END_AUTHEAP:
+			if (streq(optarg, "tls"))
+				msg.right.eap = IKE_EAP_TLS;
+			else if (streq(optarg, "none"))
+				msg.right.eap = IKE_EAP_NONE;
+			else diag("--autheap option is not one of none, tls");
+			continue;
 
-			tunnel_af_used_by = long_opts[long_index].name;
+		case END_CLIENT:	/* --client <subnet> */
 			if (startswith(optarg, "vhost:") ||
 			    startswith(optarg, "vnet:")) {
 				msg.right.virt = optarg;
 			} else {
-				diagq(ttosubnet(shunk1(optarg),
-						aftoinfo(msg.tunnel_addr_family),
-						'6', &msg.right.client,
-						logger),
-					optarg);
-				msg.right.has_client = true;
+				opt_to_subnet(&client_family, &msg.right.client, logger);
+				pexpect(msg.right.client.is_set);
 			}
 			msg.policy |= POLICY_TUNNEL;	/* client => tunnel */
 			continue;
@@ -1771,7 +1790,7 @@ int main(int argc, char **argv)
 		case CD_IKEv1:
 		case CD_IKEv2:
 		{
-			enum ike_version ike_version = IKEv1 + c - CD_IKEv1;
+			const enum ike_version ike_version = IKEv1 + c - CD_IKEv1;
 			if (msg.ike_version != 0 && msg.ike_version != ike_version) {
 				diag("connection can no longer have --ikev1 and --ikev2");
 			}
@@ -1793,9 +1812,6 @@ int main(int argc, char **argv)
 		case CDP_SINGLETON + POLICY_COMPRESS_IX:
 		case CDP_SINGLETON + POLICY_TUNNEL_IX:	/* --tunnel */
 		case CDP_SINGLETON + POLICY_PFS_IX:	/* --pfs */
-
-		/* --negopass */
-		case CDP_SINGLETON + POLICY_NEGO_PASS_IX:
 
 		/* --donotrekey */
 		case CDP_SINGLETON + POLICY_DONT_REKEY_IX:
@@ -1845,26 +1861,22 @@ int main(int argc, char **argv)
 			msg.policy |= LELEM(c - CDP_SINGLETON);
 			continue;
 
-		/*
-		 * --initiateontraffic
-		 * --pass
-		 * --drop
-		 * --reject
-		 */
-		case CDP_SHUNT:
-			msg.policy = (msg.policy & ~POLICY_SHUNT_MASK) |
-				     ((lset_t)aux << POLICY_SHUNT_SHIFT);
+		case CDS_PROSPECTIVE + SHUNT_TRAP:	/* --initiateontraffic */
+		case CDS_PROSPECTIVE + SHUNT_PASS:	/* --pass */
+		case CDS_PROSPECTIVE + SHUNT_DROP:	/* --drop */
+		case CDS_PROSPECTIVE + SHUNT_REJECT:	/* --reject */
+			msg.prospective_shunt = c - CDS_PROSPECTIVE;
 			continue;
 
-		/*
-		 * --failnone
-		 * --failpass
-		 * --faildrop
-		 * --failreject
-		 */
-		case CDP_FAIL:
-			msg.policy = (msg.policy & ~POLICY_FAIL_MASK) |
-				     ((lset_t)aux << POLICY_FAIL_SHIFT);
+		case CDS_NEGOTIATION + SHUNT_PASS:	/* --negopass */
+			msg.negotiation_shunt = c - CDS_NEGOTIATION;
+			continue;
+
+		case CDS_FAILURE + SHUNT_NONE:		/* --failnone */
+		case CDS_FAILURE + SHUNT_PASS:		/* --failpass */
+		case CDS_FAILURE + SHUNT_DROP:		/* --faildrop */
+		case CDS_FAILURE + SHUNT_REJECT:	/* --failreject */
+			msg.failure_shunt = c - CDS_FAILURE;
 			continue;
 
 		case CD_RETRANSMIT_T:	/* --retransmit-timeout <seconds> */
@@ -2160,14 +2172,17 @@ int main(int argc, char **argv)
 			host_family.type = &ipv4_info;
 
 			/*
-			 * Consider defaulting tunnel_addr_family to AF_INET6.
-			 * Do so only if it hasn't yet been specified or used.
+			 * Consider defaulting client_family to
+			 * AF_INET6.  Do so only if it hasn't yet been
+			 * specified or used.
 			 */
 			if (LDISJOINT(cd_seen,
 				      LELEM(CD_TUNNELIPV4 - CD_FIRST) |
 				      LELEM(CD_TUNNELIPV6 - CD_FIRST)) &&
-			    tunnel_af_used_by == NULL)
-				msg.tunnel_addr_family = AF_INET;
+			    client_family.used_by == NULL) {
+				client_family.used_by = long_opts[long_index].name;
+				client_family.type = &ipv4_info;
+			}
 			continue;
 
 		case CD_CONNIPV6:	/* --ipv6; mimic ipv4 */
@@ -2189,34 +2204,35 @@ int main(int argc, char **argv)
 			host_family.type = &ipv6_info;
 
 			/*
-			 * Consider defaulting tunnel_addr_family to AF_INET6.
-			 * Do so only if it hasn't yet been specified or used.
+			 * Consider defaulting client_family to
+			 * AF_INET6.  Do so only if it hasn't yet been
+			 * specified or used.
 			 */
 			if (LDISJOINT(cd_seen,
 				      LELEM(CD_TUNNELIPV4 - CD_FIRST) |
 				      LELEM(CD_TUNNELIPV6 - CD_FIRST)) &&
-			    tunnel_af_used_by == NULL)
-				msg.tunnel_addr_family = AF_INET6;
+			    client_family.used_by == NULL) {
+				client_family.used_by = long_opts[long_index].name;
+				client_family.type = &ipv6_info;
+			}
 			continue;
 
 		case CD_TUNNELIPV4:	/* --tunnelipv4 */
 			if (LHAS(cd_seen, CD_TUNNELIPV6 - CD_FIRST))
 				diag("--tunnelipv4 conflicts with --tunnelipv6");
-
-			if (tunnel_af_used_by != NULL)
-				diagq("--tunnelipv4 must precede", tunnel_af_used_by);
-
-			msg.tunnel_addr_family = AF_INET;
+			if (client_family.used_by != NULL)
+				diagq("--tunnelipv4 must precede", client_family.used_by);
+			client_family.used_by = long_opts[long_index].name;
+			client_family.type = &ipv4_info;
 			continue;
 
 		case CD_TUNNELIPV6:	/* --tunnelipv6 */
 			if (LHAS(cd_seen, CD_TUNNELIPV4 - CD_FIRST))
 				diag("--tunnelipv6 conflicts with --tunnelipv4");
-
-			if (tunnel_af_used_by != NULL)
-				diagq("--tunnelipv6 must precede", tunnel_af_used_by);
-
-			msg.tunnel_addr_family = AF_INET6;
+			if (client_family.used_by != NULL)
+				diagq("--tunnelipv6 must precede", client_family.used_by);
+			client_family.used_by = long_opts[long_index].name;
+			client_family.type = &ipv6_info;
 			continue;
 
 		case END_XAUTHSERVER:	/* --xauthserver */
@@ -2418,15 +2434,21 @@ int main(int argc, char **argv)
 		{
 			bool enable = (c == DBGOPT_DEBUG);
 			if (streq(optarg, "list") || streq(optarg, "help") || streq(optarg, "?")) {
-				fprintf(stderr, "debug options (* included in 'all'):\n");
+				fprintf(stderr, "aliases:\n");
+				for (struct lmod_alias *a = debug_lmod_info.aliases;
+				     a->name != NULL; a++) {
+					JAMBUF(buf) {
+						jam(buf, "  %s: ", a->name);
+						jam_lset_short(buf, debug_lmod_info.names, "+", a->bits);
+						fprintf(stderr, PRI_SHUNK"\n",
+							pri_shunk(jambuf_as_shunk(buf)));
+					}
+				}
+				fprintf(stderr, "bits:\n");
 				for (long e = next_enum(&debug_names, -1);
 				     e != -1; e = next_enum(&debug_names, e)) {
 					JAMBUF(buf) {
-						if (LELEM(e) & DBG_ALL) {
-							jam(buf, " *");
-						} else {
-							jam(buf, "  ");
-						}
+						jam(buf, "  ");
 						jam_enum_short(buf, &debug_names, e);
 						const char *help = enum_name(&debug_help, e);
 						if (help != NULL) {
@@ -2490,6 +2512,10 @@ int main(int argc, char **argv)
 		break;
 	}
 
+	if (client_family.type != NULL) {
+		msg.tunnel_addr_family = client_family.type->af;
+	}
+
 	if (!auth_specified) {
 		/* match the parser loading defaults to whack defaults */
 		msg.policy |= POLICY_RSASIG;
@@ -2551,20 +2577,18 @@ int main(int argc, char **argv)
 				diag("encryption required for opportunism");
 		}
 
-		check_end(&msg.left, &msg.right, &host_family,
-			  aftoinfo(msg.tunnel_addr_family));
-
-		check_end(&msg.right, &msg.left, &host_family,
-			  aftoinfo(msg.tunnel_addr_family));
+		check_end(&msg.left, &msg.right, host_family.type, client_family.type);
+		check_end(&msg.right, &msg.left, host_family.type, client_family.type);
 
 		if (subnet_type(&msg.left.client) !=
 		    subnet_type(&msg.right.client))
 			diag("endpoints clash: one is IPv4 and the other is IPv6");
 
 		if (msg.policy & POLICY_AUTH_NEVER) {
-			if ((msg.policy & POLICY_SHUNT_MASK) ==
-			    POLICY_SHUNT_TRAP)
+			if (msg.prospective_shunt == SHUNT_TRAP ||
+			    msg.prospective_shunt == SHUNT_UNSET) {
 				diag("shunt connection must have shunt policy (eg --pass, --drop or --reject). Is this a non-shunt connection missing an authentication method such as --psk or --rsasig or --auth-null ?");
+			}
 		} else {
 			/* not just a shunt: a real ipsec connection */
 			if ((msg.policy & POLICY_ID_AUTH_MASK) == LEMPTY &&
@@ -2576,7 +2600,7 @@ int main(int argc, char **argv)
 			 * These interlocking tests should be redone.
 			 */
 			if (!HAS_IPSEC_POLICY(msg.policy) &&
-			    (msg.left.has_client || msg.right.has_client))
+			    (msg.left.client.is_set || msg.right.client.is_set))
 				diag("must not specify clients for ISAKMP-only connection");
 		}
 

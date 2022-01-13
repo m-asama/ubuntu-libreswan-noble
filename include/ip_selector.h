@@ -65,18 +65,22 @@ typedef struct {
 	int hport;
 } ip_selector;
 
-#define PRI_SELECTOR "%s is_set=%s version=%d bytes="PRI_BYTES" maskbits=%d ipproto=%d hport=%d"
-#define pri_selector(S,B) \
-	str_selector(S, B),			\
-		bool_str((S)->is_set),		\
-		(S)->version,			\
-		pri_bytes((S)->bytes),		\
-		(S)->maskbits,			\
-		(S)->ipproto,			\
-		(S)->hport
+#define PRI_SELECTOR "<selector-%s:IPv%d,%s["PRI_BYTES"]:%u/%u>"
+#define pri_selector(S)						\
+		((S)->is_set ? "set" : "unset"),		\
+		(S)->version,					\
+		((S)->ipproto > 255 ? "IPPROTO>255" :		\
+		 protocol_by_ipproto((S)->ipproto)->name),	\
+		pri_bytes((S)->bytes),				\
+		(S)->hport,					\
+		(S)->maskbits
 
 void pexpect_selector(const ip_selector *s, where_t where);
 #define pselector(S) pexpect_selector(S, HERE)
+
+ip_selector selector_from_raw(where_t where, enum ip_version version,
+			      const struct ip_bytes bytes, unsigned prefix_bits,
+			      const struct ip_protocol *protocol, const ip_port port);
 
 ip_selector selector_from_address(const ip_address address);
 ip_selector selector_from_address_protocol(const ip_address address,
@@ -161,10 +165,12 @@ typedef struct {
 } selector_buf;
 
 const char *str_selector(const ip_selector *selector, selector_buf *out);
-size_t jam_selector(struct jambuf *buf, const ip_selector *selector);
+const char *str_selector_subnet(const ip_selector *selector, subnet_buf *buf);
+const char *str_selector_subnet_port(const ip_selector *selector, selector_buf *out);
 
-const char *str_selector_sensitive(const ip_selector *selector, selector_buf *out);
-size_t jam_selector_sensitive(struct jambuf *buf, const ip_selector *selector);
+size_t jam_selector(struct jambuf *buf, const ip_selector *selector);
+size_t jam_selector_subnet(struct jambuf *buf, const ip_selector *selector);
+size_t jam_selector_subnet_port(struct jambuf *buf, const ip_selector *selector);
 
 typedef struct {
 	char buf[sizeof(selector_buf) + sizeof("=UNKNOWN=UNKNOWN=>") + sizeof(selector_buf)];
@@ -192,8 +198,5 @@ bool selector_range_eq_selector_range(const ip_selector lhs, const ip_selector r
 bool selector_range_in_selector_range(const ip_selector lhs, const ip_selector rhs);
 bool selector_range_eq_address(const ip_selector selector, const ip_address address);
 bool address_in_selector_range(const ip_address l, const ip_selector r);
-
-const char *str_selector_subnet(const ip_selector *selector, subnet_buf *buf);
-size_t jam_selector_subnet(struct jambuf *buf, const ip_selector *selector);
 
 #endif

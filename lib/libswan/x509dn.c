@@ -36,7 +36,7 @@ typedef const struct {
 	const char *name;
 	const unsigned char *oid_ptr;
 	size_t oid_len;
-	asn1_t type;
+	enum asn1_type type;
 } x501rdn_t;
 
 /* X.501 acronyms for well known object identifiers (OIDs) */
@@ -123,7 +123,7 @@ static const x501rdn_t x501rdns[] = {
 
 #define RETURN_IF_ERR(f) { err_t ugh = (f); if (ugh != NULL) return ugh; }
 
-static err_t unwrap(asn1_t ty, chunk_t *container, chunk_t *contents)
+static err_t unwrap(enum asn1_type ty, chunk_t *container, chunk_t *contents)
 {
 	if (container->len == 0)
 		return "missing ASN1 type";
@@ -170,7 +170,7 @@ static err_t get_next_rdn(chunk_t *rdn,	/* input/output */
 			  chunk_t *attribute, /* input/output */
 			  chunk_t *oid /* output */,
 			  chunk_t *value_ber,		/* output */
-			  asn1_t *value_type,		/* output */
+			  enum asn1_type *value_type,	/* output */
 			  chunk_t *value_content,	/* output */
 			  bool *more) /* output */
 {
@@ -239,7 +239,7 @@ int dn_count_wildcards(chunk_t dn)
 	while (more) {
 		chunk_t oid;
 		chunk_t value_ber;
-		asn1_t value_type;
+		enum asn1_type value_type;
 		chunk_t value_content;
 		ugh = get_next_rdn(&rdn, &attribute, &oid,
 				   &value_ber, &value_type, &value_content,
@@ -295,10 +295,10 @@ static err_t format_dn(struct jambuf *buf, chunk_t dn,
 
 	RETURN_IF_ERR(init_rdn(dn, &rdn, &attribute, &more));
 
-	for (bool first = true; more; first = FALSE) {
+	for (bool first = true; more; first = false) {
 		chunk_t oid;
 		chunk_t value_ber;
-		asn1_t value_type;
+		enum asn1_type value_type;
 		chunk_t value_content;
 		RETURN_IF_ERR(get_next_rdn(&rdn, &attribute, &oid,
 					   &value_ber, &value_type, &value_content,
@@ -643,14 +643,14 @@ err_t atodn(const char *src, chunk_t *dn)
 	*dn = empty_chunk;
 
 	/* stack of unfilled lengths */
-	uint8_t *(patchpoint[5]);	/* only 4 are actually needed */
-	uint8_t **ppp = patchpoint;
+	uint8_t *(patchpoints[5]);	/* only 4 are actually needed */
+	uint8_t **patchpointer = patchpoints;
 
 	uint8_t dn_buf[sizeof(id_buf)];	/* space for result */
 	uint8_t *dn_ptr = dn_buf;	/* growth point */
 	uint8_t *dn_redline = dn_buf + sizeof(dn_buf);
 
-#	define START_OBJ() { *ppp++ = dn_ptr; }
+#	define START_OBJ() { *patchpointer++ = dn_ptr; }
 
 	/* note: on buffer overflow this returns from atodn */
 	/* ??? all but one call has len==1 so we could simplify */
@@ -666,14 +666,14 @@ err_t atodn(const char *src, chunk_t *dn)
 	 * Note: on buffer overflow this returns from atodn
 	 */
 #	define END_OBJ(ty) { \
-		size_t len = dn_ptr - *--ppp; \
+		size_t len = dn_ptr - *--patchpointer; \
 		unsigned char len_buf[ASN1_MAX_LEN_LEN + 1] = { ty }; \
 		chunk_t obj_len = { len_buf + 1, 0 }; \
 		code_asn1_length(len, &obj_len); \
 		if (dn_redline - dn_ptr < (ptrdiff_t)obj_len.len + 1) \
 			return "DN overflow"; \
-		memmove(*ppp + obj_len.len + 1, *ppp, len); \
-		memcpy(*ppp, len_buf, obj_len.len + 1); \
+		memmove(*patchpointer + obj_len.len + 1, *patchpointer, len); \
+		memcpy(*patchpointer, len_buf, obj_len.len + 1); \
 		dn_ptr += obj_len.len + 1; \
 	}
 
@@ -825,10 +825,10 @@ err_t atodn(const char *src, chunk_t *dn)
 			while (dn_ptr > escape_stop && dn_ptr[-1] == ' ')
 				dn_ptr--;
 
-			unsigned char *ns = ppp[-1];	/* name operand start */
-			asn1_t t = op->type == ASN1_PRINTABLESTRING &&
-				!is_printablestring(chunk2(ns, dn_ptr - ns)) ?
-				ASN1_T61STRING : op->type;
+			unsigned char *ns = patchpointer[-1];	/* name operand start */
+			enum asn1_type t = (op->type == ASN1_PRINTABLESTRING &&
+					    !is_printablestring(chunk2(ns, dn_ptr - ns)) ?
+					    ASN1_T61STRING : op->type);
 
 			END_OBJ(t);	/* 3 value */
 		}
@@ -909,7 +909,7 @@ bool match_dn(chunk_t a, chunk_t b, int *wildcards)
 		 */
 		chunk_t oid_a, oid_b;
 		chunk_t value_ber_a, value_ber_b;
-		asn1_t value_type_a, value_type_b;
+		enum asn1_type value_type_a, value_type_b;
 		chunk_t value_content_a, value_content_b;
 
 		{

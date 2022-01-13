@@ -23,28 +23,15 @@ struct state;
 struct connection;
 struct list_entry;
 
-void init_state_db(void);
+void init_state_db(struct logger *logger);
+void check_state_db(struct logger *logger);
 
-void add_state_to_db(struct state *st);
+void init_db_state(struct state *st);
+void check_db_state(struct state *st, struct logger *logger, where_t where);
+
+void add_db_state(struct state *st);
 void rehash_state_cookies_in_db(struct state *st);
-void del_state_from_db(struct state *st);
-
-struct state *state_by_serialno(so_serial_t serialno);
-struct ike_sa *ike_sa_by_serialno(so_serial_t serialno);
-struct child_sa *child_sa_by_serialno(so_serial_t serialno);
-
-/*
- * List of all valid states; can be iterated in old-to-new and
- * new-to-old order.
- */
-
-extern struct list_head state_serialno_list_head;
-
-#define FOR_EACH_STATE_NEW2OLD(ST)				\
-	FOR_EACH_LIST_ENTRY_NEW2OLD(&state_serialno_list_head, ST)
-
-#define FOR_EACH_STATE_OLD2NEW(ST)				\
-	FOR_EACH_LIST_ENTRY_OLD2NEW(&state_serialno_list_head, ST)
+void del_db_state(struct state *st, bool valid);
 
 /*
  * Lookup and generic search functions.
@@ -68,11 +55,6 @@ struct state *state_by_ike_spis(enum ike_version ike_version,
 				void *predicate_context,
 				const char *reason);
 
-struct state *state_by_connection(struct connection *c,
-				  state_by_predicate *predicate /*optional*/,
-				  void *predicate_context,
-				  const char *reason);
-
 void rehash_state_connection(struct state *st);
 
 struct state *state_by_reqid(reqid_t reqid,
@@ -80,29 +62,5 @@ struct state *state_by_reqid(reqid_t reqid,
 			     void *predicate_context,
 			     const char *reason);
 void rehash_state_reqid(struct state *st);
-
-/*
- * For querying and iterating over the state DB.
- *
- * - option parameters are only matched when non-NULL
- * - ST can be deleted between two calls
- * - certain queries, such as using IKE_SPIs, are faster
- */
-
-struct state_query {
-	/* required */
-	where_t where;
-	enum ike_version ike_version;
-	/* optional; non-NULL implies must match */
-	const ike_spis_t *ike_spis;
-	const struct ike_sa *ike;
-	/* internal */
-	struct list_entry *internal;
-	/* result */
-	struct state *st;
-};
-
-bool new2old_state(struct state_query *query);
-bool old2new_state(struct state_query *query);
 
 #endif

@@ -57,6 +57,7 @@ OBJS += constants.o \
 	alg_byname.o
 
 OBJS += ttoaddress.o
+OBJS += ttoprotocol.o
 OBJS += alloc.o
 OBJS += alloc_printf.o
 
@@ -115,6 +116,7 @@ OBJS += ip_said.o
 OBJS += ip_selector.o
 OBJS += ip_sockaddr.o
 OBJS += ip_subnet.o
+OBJS += ip_packet.o
 
 OBJS += lmod.o
 OBJS += lset.o
@@ -138,7 +140,7 @@ OBJS += libreswan_bad_case.o
 
 OBJS += lswglob.o
 
-OBJS += failsafe_logger.o
+OBJS += global_logger.o
 OBJS += jambuf.o
 OBJS += jam_bytes.o
 OBJS += log_message.o
@@ -227,8 +229,8 @@ endif
 
 OBJS += $(abs_builddir)/version.o
 
-# build version.c using version number from Makefile.ver
-$(abs_builddir)/version.c: $(srcdir)/version.in.c $(top_srcdir)/Makefile.ver
+# build version.c using version number from mk/version.mk
+$(abs_builddir)/version.c: $(srcdir)/version.in.c $(top_srcdir)/mk/version.mk
 	rm -f $@.tmp
 	sed -e '/"/s/@IPSECVERSION@/$(subst /,\/,$(IPSECVERSION))/' \
 	    -e '/"/s/@IPSECVIDVERSION@/$(IPSECVIDVERSION)/' \

@@ -59,18 +59,7 @@ static bool process_v2N_requests(struct ike_sa *ike, struct msg_digest *md,
 	 * It trumps everything else.  Should delete also be ignored?
 	 */
 	if (md->pd[PD_v2N_REDIRECT] != NULL) {
-		struct pbs_in pbs = md->pd[PD_v2N_REDIRECT]->pbs;
-		dbg("received v2N_REDIRECT in informational");
-		ip_address redirect_to;
-		err_t e = parse_redirect_payload(&pbs, ike->sa.st_connection->accept_redirect_to,
-						 NULL, &redirect_to, ike->sa.st_logger);
-		if (e != NULL) {
-			log_state(RC_LOG_SERIOUS, &ike->sa,
-				  "warning: parsing of v2N_REDIRECT payload failed: %s", e);
-		} else {
-			ike->sa.st_connection->temp_vars.redirect_ip = redirect_to;
-			event_force(EVENT_v2_REDIRECT, &ike->sa);
-		}
+		process_v2_INFORMATIONAL_request_v2N_REDIRECT(ike, md);
 		return true;
 	}
 
@@ -194,7 +183,7 @@ stf_status process_v2_INFORMATIONAL_request(struct ike_sa *ike,
 		/*
 		 * Record 'n' send the message inline.  Should be
 		 * handling this better.  Perhaps signaling the death
-		 * by returning STF_ZOMBIFY?  Tthe IKE SA should
+		 * by returning STF_ZOMBIFY?  The IKE SA should
 		 * linger so that it can sink retransmits.
 		 *
 		 * Since the IKE SA is about to disappear the update
@@ -215,9 +204,8 @@ stf_status process_v2_INFORMATIONAL_request(struct ike_sa *ike,
 		 *
 		 * Killing .v1_st is an extra safety net.
 		 */
-		delete_ike_family(ike, DONT_SEND_DELETE);
-		md->v1_st = NULL;
-		ike = NULL;
+		delete_ike_family(&ike, DONT_SEND_DELETE);
+		pexpect(ike == NULL);
 		return STF_SKIP_COMPLETE_STATE_TRANSITION;
 	}
 
@@ -333,8 +321,7 @@ stf_status IKE_SA_DEL_process_v2_INFORMATIONAL_response(struct ike_sa *ike,
 	 *
 	 * Killing .v1_st is an extra safety net.
 	 */
-	delete_ike_family(ike, DONT_SEND_DELETE);
-	ike = NULL;
-	md->v1_st = NULL;
+	delete_ike_family(&ike, DONT_SEND_DELETE);
+	pexpect(ike == NULL);
 	return STF_SKIP_COMPLETE_STATE_TRANSITION;
 }

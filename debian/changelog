@@ -1,3 +1,13 @@
+libreswan (4.6-1) unstable; urgency=medium
+
+  * New upstream version
+    - Fixes CVE-2022-23094
+  * Drop patch already upstream
+  * Refresh patches
+  * Clean up lintian-overrides
+
+ -- Daniel Kahn Gillmor <dkg@fifthhorseman.net>  Wed, 12 Jan 2022 22:51:04 -0500
+
 libreswan (4.5-2) unstable; urgency=medium
 
   * Make ikev1-policy default to "drop"

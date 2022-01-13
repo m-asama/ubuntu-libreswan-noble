@@ -99,17 +99,17 @@ unsigned long pstats_pamauth_aborted;
 		.count = pstats_##TYPE##_count,				\
 	};
 
-PLUTO_STAT(ikev2_sent_notifies_e, &ikev2_notify_names,
+PLUTO_STAT(ikev2_sent_notifies_e, &v2_notification_names,
 	    "ikev2.sent.notifies.error",
 	    v2N_ERROR_FLOOR, v2N_ERROR_PSTATS_ROOF);
-PLUTO_STAT(ikev2_recv_notifies_e, &ikev2_notify_names,
+PLUTO_STAT(ikev2_recv_notifies_e, &v2_notification_names,
 	   "ikev2.recv.notifies.error",
 	   v2N_ERROR_FLOOR, v2N_ERROR_PSTATS_ROOF);
 
-PLUTO_STAT(ikev2_sent_notifies_s, &ikev2_notify_names,
+PLUTO_STAT(ikev2_sent_notifies_s, &v2_notification_names,
 	    "ikev2.sent.notifies.status",
 	   v2N_STATUS_FLOOR, v2N_STATUS_PSTATS_ROOF);
-PLUTO_STAT(ikev2_recv_notifies_s, &ikev2_notify_names,
+PLUTO_STAT(ikev2_recv_notifies_s, &v2_notification_names,
 	   "ikev2.recv.notifies.status",
 	   v2N_STATUS_FLOOR, v2N_STATUS_PSTATS_ROOF);
 
@@ -290,7 +290,7 @@ static void pstat_child_sa_established(struct state *st)
 		pstatsv(ipsec_integ, (st->st_ike_version == IKEv2),
 			st->st_ah.attrs.transattrs.ta_integ->common.id[IKEv1_ESP_ID],
 			st->st_ah.attrs.transattrs.ta_integ->common.id[IKEv2_ALG_ID]);
-		pstats_sa(FALSE, false, esn);
+		pstats_sa(false, false, esn);
 	}
 	if (st->st_ipcomp.present) {
 		pstats_ipsec_ipcomp++;
@@ -307,10 +307,8 @@ void pstat_sa_established(struct state *st)
 	 * Check for double billing.  Only care that IKEv2 gets this
 	 * right (IKEv1 is known to be broken).
 	 */
-#ifdef NOT_YET
 	pexpect(st->st_ike_version == IKEv1 ||
 		st->st_pstats.delete_reason == REASON_UNKNOWN);
-#endif
 	st->st_pstats.delete_reason = REASON_COMPLETED;
 
 	switch (st->st_pstats.sa_type) {

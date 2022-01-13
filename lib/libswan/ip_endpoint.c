@@ -172,21 +172,7 @@ size_t jam_endpoint(struct jambuf *buf, const ip_endpoint *endpoint)
 		return jam_string(buf, "<unknown-endpoint>");
 	}
 
-	size_t s = 0;
-	switch (afi->af) {
-	case AF_INET: /* N.N.N.N[:PORT] */
-		s += afi->jam_address(buf, afi, &endpoint->bytes);
-		break;
-	case AF_INET6: /* [N:..:N]:PORT */
-		s += jam(buf, "[");
-		s += afi->jam_address(buf, afi, &endpoint->bytes);
-		s += jam(buf, "]");
-		break;
-	default:
-		bad_case(afi->af);
-	}
-	s += jam(buf, ":%d", endpoint->hport);
-	return s;
+	return afi->endpoint.jam(buf, afi, &endpoint->bytes, endpoint->hport);
 }
 
 const char *str_endpoint(const ip_endpoint *endpoint, endpoint_buf *dst)
@@ -219,8 +205,8 @@ size_t jam_endpoints(struct jambuf *buf, const ip_endpoint *src, const ip_endpoi
 	s += jam_char(buf, ' ');
 
 
-	const ip_protocol *srcp = src != NULL ? endpoint_protocol(*src) : &ip_protocol_unset;
-	const ip_protocol *dstp = src != NULL ? endpoint_protocol(*dst) : &ip_protocol_unset;
+	const ip_protocol *srcp = src != NULL ? endpoint_protocol(*src) : &ip_protocol_all;
+	const ip_protocol *dstp = src != NULL ? endpoint_protocol(*dst) : &ip_protocol_all;
 	s += jam_protocols(buf, srcp, '-', dstp);
 
 	s += jam_char(buf, ' ');
@@ -290,8 +276,6 @@ void pexpect_endpoint(const ip_endpoint *e, where_t where)
 	    e->ipproto == 0 ||
 	    protocol == NULL /* ||
 	    (protocol->endpoint_requires_non_zero_port && e->hport == 0) */) {
-		endpoint_buf b;
-		log_pexpect(where, "invalid endpoint: "PRI_ENDPOINT,
-			    pri_endpoint(e, &b));
+		log_pexpect(where, "invalid endpoint: "PRI_ENDPOINT, pri_endpoint(e));
 	}
 }

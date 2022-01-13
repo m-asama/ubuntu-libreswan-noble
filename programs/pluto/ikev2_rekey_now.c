@@ -25,7 +25,6 @@
 #include "connections.h"
 #include "state.h"
 #include "timer.h"
-#include "state_db.h"
 
 struct rekey_how {
 	bool background;
@@ -36,8 +35,8 @@ static void rekey_state(struct state *st, bool background, struct logger *logger
 {
 	if (!background) {
 		/* XXX: something better? */
-		close_any(&st->st_logger->object_whackfd);
-		st->st_logger->global_whackfd = fd_dup(logger->global_whackfd, HERE);
+		fd_delref(&st->st_logger->object_whackfd);
+		st->st_logger->global_whackfd = fd_addref(logger->global_whackfd);
 	}
 	event_force(EVENT_v2_REKEY, st);
 }
@@ -45,9 +44,9 @@ static void rekey_state(struct state *st, bool background, struct logger *logger
 static int rekey_connection_now(struct connection *c,
 				void *arg, struct logger *logger)
 {
-	if (c->ike_version != IKEv2) {
+	if (c->config->ike_version != IKEv2) {
 		llog(RC_LOG, logger, "cannot force rekey of %s connection",
-		     enum_name(&ike_version_names, c->ike_version));
+		     enum_name(&ike_version_names, c->config->ike_version));
 		return 0;
 	}
 	struct rekey_how *how = arg;
@@ -64,7 +63,7 @@ static int rekey_connection_now(struct connection *c,
 	}
 	if (st == NULL) {
 		llog(RC_LOG, logger, "connection does not have %s",
-		     enum_enum_name(&sa_type_names, c->ike_version, how->sa_type));
+		     enum_enum_name(&sa_type_ike_version_sa_names, how->sa_type, c->config->ike_version));
 		return 0;
 	}
 	rekey_state(st, how->background, logger);

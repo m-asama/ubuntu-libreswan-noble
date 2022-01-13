@@ -97,6 +97,7 @@
 #endif
 #include "unpack.h"
 #include "ikev1_host_pair.h"
+#include "ikev1_peer_id.h"
 
 /*
  * Initiate an Oakley Main Mode exchange.
@@ -445,115 +446,17 @@ stf_status main_inI1_outR1(struct state *unused_st UNUSED,
 {
 	/* ??? this code looks a lot like the middle of ikev2_parent_inI1outR1 */
 	struct payload_digest *const sa_pd = md->chain[ISAKMP_NEXT_SA];
-	struct connection *c;
 	pb_stream r_sa_pbs;
-
 
 	if (drop_new_exchanges()) {
 		return STF_IGNORE;
 	}
 
-	/* random source ports are handled by find_host_connection */
-	c = find_v1_host_connection(md->iface->ip_dev->id_address,
-				    endpoint_address(md->sender),
-				    LEMPTY, POLICY_AGGRESSIVE, NULL /* peer ID not known yet */);
-
+	struct connection *c = find_v1_main_mode_connection(md);
 	if (c == NULL) {
-		lset_t policy = preparse_isakmp_sa_body(sa_pd->pbs);
-
-		/*
-		 * Other IKE clients, such as strongswan, send the XAUTH
-		 * VID even for connections they do not want to run XAUTH on.
-		 * We need to depend on the policy negotiation, not the VID.
-		 * So we ignore md->quirks.xauth_vid
-		 */
-
-		/*
-		 * See if a wildcarded connection can be found.
-		 * We cannot pick the right connection, so we're making a guess.
-		 * All Road Warrior connections are fair game:
-		 * we pick the first we come across (if any).
-		 * If we don't find any, we pick the first opportunistic
-		 * with the smallest subnet that includes the peer.
-		 * There is, of course, no necessary relationship between
-		 * an Initiator's address and that of its client,
-		 * but Food Groups kind of assumes one.
-		 */
-		{
-			struct connection *d = find_v1_host_connection(md->iface->ip_dev->id_address,
-								       unset_address, policy,
-								       POLICY_XAUTH | POLICY_AGGRESSIVE,
-								       NULL /* peer ID not known yet */);
-
-			while (d != NULL) {
-				if (d->kind == CK_GROUP) {
-					/* ignore */
-				} else {
-					if (d->kind == CK_TEMPLATE) {
-						/*
-						 * must be Road Warrior:
-						 * we have a winner
-						 */
-						c = d;
-						break;
-					}
-
-					/*
-					 * Opportunistic or Shunt:
-					 * pick tightest match
-					 */
-					if (endpoint_in_selector(md->sender, d->spd.that.client) &&
-					    (c == NULL || selector_in_selector(c->spd.that.client,
-									       d->spd.that.client))) {
-						c = d;
-					}
-				}
-				d = find_next_v1_host_connection(d->hp_next,
-								 policy, POLICY_XAUTH | POLICY_AGGRESSIVE,
-								 NULL /* peer ID not known yet */);
-			}
-		}
-
-		if (c == NULL) {
-			policy_buf pb;
-			llog(RC_LOG_SERIOUS, md->md_logger,
-			     "initial Main Mode message received but no connection has been authorized with policy %s",
-			     str_policy(policy, &pb));
-			/* XXX notification is in order! */
-			return STF_IGNORE;
-		}
-
-		if (c->kind != CK_TEMPLATE) {
-			connection_buf cib;
-			llog(RC_LOG_SERIOUS, md->md_logger,
-			     "initial Main Mode message received but "PRI_CONNECTION" forbids connection",
-			     pri_connection(c, &cib));
-			/* XXX notification is in order! */
-			return STF_IGNORE;
-		}
-
-		/*
-		 * Create a temporary connection that is a copy of
-		 * this one.
-		 *
-		 * Their ID isn't declared yet.
-		 */
-		connection_buf cib;
-		dbgl(md->md_logger, "instantiating "PRI_CONNECTION" for initial Main Mode message",
-		     pri_connection(c, &cib));
-		ip_address sender_address = endpoint_address(md->sender);
-		c = rw_instantiate(c, &sender_address, NULL, NULL);
-	} else {
-		/*
-		 * we found a non %any conn. double check if it needs
-		 * instantiation anyway (eg vnet=)
-		 */
-		if (c->kind == CK_TEMPLATE) {
-			dbgl(md->md_logger,
-			     "local endpoint needs instantiation");
-			ip_address sender_address = endpoint_address(md->sender);
-			c = rw_instantiate(c, &sender_address, NULL, NULL);
-		}
+		/* XXX: already logged */
+		/* XXX notification is in order! */
+		return STF_IGNORE;
 	}
 
 	/* Set up state */
@@ -794,10 +697,10 @@ stf_status main_inI2_outR2(struct state *st, struct msg_digest *md)
 	RETURN_STF_FAILURE(accept_v1_nonce(st->st_logger, md, &st->st_ni, "Ni"));
 
 	/* decode certificate requests */
-	ikev1_decode_cr(md, st->st_logger);
+	decode_v1_certificate_requests(st, md);
 
 	if (st->st_requested_ca != NULL)
-		st->hidden_variables.st_got_certrequest = true;
+		st->hidden_variables.st_v1_got_certrequest = true;
 
 	ikev1_natd_init(st, md);
 
@@ -869,7 +772,7 @@ static stf_status main_inI2_outR2_continue1(struct state *st,
 
 	send_cr = (st->st_oakley.auth == OAKLEY_RSA_SIG) &&
 		!has_preloaded_public_key(st) &&
-		st->st_connection->spd.that.ca.ptr != NULL;
+		st->st_connection->remote->host.ca.ptr != NULL;
 
 	/* HDR out */
 	struct pbs_out rbody;
@@ -902,7 +805,7 @@ static stf_status main_inI2_outR2_continue1(struct state *st,
 	if (send_cr) {
 		if (st->st_connection->kind == CK_PERMANENT) {
 			if (!ikev1_build_and_ship_CR(CERT_X509_SIGNATURE,
-						     st->st_connection->spd.that.ca,
+						     st->st_connection->remote->host.ca,
 						     &rbody))
 				return STF_INTERNAL_ERROR;
 		} else {
@@ -955,11 +858,11 @@ static stf_status main_inI2_outR2_continue1(struct state *st,
 	 */
 	dbg("main inI2_outR2: starting async DH calculation (group=%d)",
 	    st->st_oakley.ta_dh->group);
-	submit_dh_shared_secret(st, st->st_gi/*responder needs initiator's KE*/,
+	submit_dh_shared_secret(st, st, st->st_gi/*responder needs initiator's KE*/,
 				main_inI2_outR2_continue2, HERE);
 	/* we are calculating in the background, so it doesn't count */
 	dbg("#%lu %s:%u st->st_calculating = false;", st->st_serialno, __func__, __LINE__);
-	st->st_v1_offloaded_task_in_background = true;
+	st->st_offloaded_task_in_background = true;
 
 	return STF_OK;
 }
@@ -978,10 +881,42 @@ static stf_status main_inI2_outR2_continue1(struct state *st,
 
 static dh_shared_secret_cb main_inR2_outI3_continue;	/* type assertion */
 
+stf_status main_inR2_outI3(struct state *st, struct msg_digest *md)
+{
+	/*
+	 * XXX: have we been here before?
+	 *
+	 * Should this end rejects R2 because of auth failure, the
+	 * other end will keep sending the same KE.  Which leads to a
+	 * pexpect() as .st_dh_shared_secret et.al. are all expected
+	 * to be empty.
+	 *
+	 * XXX: this seems lame, can the state machine detect and
+	 * rejected the duplicate packet?
+	 */
+	release_symkey(__func__, "DH shared secret", &st->st_dh_shared_secret);
+	release_symkey(__func__, "skeyid", &st->st_skeyid_nss);
+	release_symkey(__func__, "skeyid_d", &st->st_skeyid_d_nss);
+	release_symkey(__func__, "skeyid_a", &st->st_skeyid_a_nss);
+	release_symkey(__func__, "skeyid_e", &st->st_skeyid_e_nss);
+	release_symkey(__func__, "enc_key", &st->st_enc_key_nss);
+
+	/* KE in */
+	if (!unpack_KE(&st->st_gr, "Gr", st->st_oakley.ta_dh,
+		       md->chain[ISAKMP_NEXT_KE], st->st_logger)) {
+		return STF_FAIL + INVALID_KEY_INFORMATION;
+	}
+
+	/* Nr in */
+	RETURN_STF_FAILURE(accept_v1_nonce(st->st_logger, md, &st->st_nr, "Nr"));
+	submit_dh_shared_secret(st, st, st->st_gr, main_inR2_outI3_continue, HERE);
+	return STF_SUSPEND;
+}
+
 static stf_status main_inR2_outI3_continue(struct state *st,
 					   struct msg_digest *md)
 {
-	dbg("main_inR2_outI3_cryptotail for #%lu: calculated DH, sending R1",
+	dbg("main_inR2_outI3_continue for #%lu: calculated DH, sending R1",
 	    st->st_serialno);
 
 	passert(md != NULL);	/* ??? how would this fail? */
@@ -998,13 +933,13 @@ static stf_status main_inR2_outI3_continue(struct state *st,
 				       rbody, st->st_logger);
 
 	const struct connection *c = st->st_connection;
-	const struct cert *mycert = c->spd.this.cert.nss_cert != NULL ? &c->spd.this.cert : NULL;
+	const struct cert *mycert = c->local->host.cert.nss_cert != NULL ? &c->local->host.cert : NULL;
 
 	/* decode certificate requests */
-	ikev1_decode_cr(md, st->st_logger);
+	decode_v1_certificate_requests(st, md);
 
 	if (st->st_requested_ca != NULL)
-		st->hidden_variables.st_got_certrequest = true;
+		st->hidden_variables.st_v1_got_certrequest = true;
 
 	/*
 	 * send certificate if we have one and auth is RSA, and we were
@@ -1013,9 +948,9 @@ static stf_status main_inR2_outI3_continue(struct state *st,
 	 */
 	bool send_cert = (st->st_oakley.auth == OAKLEY_RSA_SIG &&
 			  mycert != NULL &&
-			  ((c->spd.this.sendcert == CERT_SENDIFASKED &&
-			    st->hidden_variables.st_got_certrequest) ||
-			   c->spd.this.sendcert == CERT_ALWAYSSEND));
+			  ((c->local->host.sendcert == CERT_SENDIFASKED &&
+			    st->hidden_variables.st_v1_got_certrequest) ||
+			   c->local->host.sendcert == CERT_ALWAYSSEND));
 
 	bool send_authcerts = (send_cert &&
 			  c->send_ca != CA_SEND_NONE);
@@ -1036,8 +971,8 @@ static stf_status main_inR2_outI3_continue(struct state *st,
 	}
 
 	doi_log_cert_thinking(st->st_oakley.auth, cert_ike_type(mycert),
-			      c->spd.this.sendcert,
-			      st->hidden_variables.st_got_certrequest,
+			      c->local->host.sendcert,
+			      st->hidden_variables.st_v1_got_certrequest,
 			      send_cert, send_authcerts);
 
 	/*
@@ -1150,7 +1085,7 @@ static stf_status main_inR2_outI3_continue(struct state *st,
 	if (send_cr) {
 		log_state(RC_LOG, st, "I am sending a certificate request");
 		if (!ikev1_build_and_ship_CR(cert_ike_type(mycert),
-					     c->spd.that.ca,
+					     c->remote->host.ca,
 					     rbody))
 			return STF_INTERNAL_ERROR;
 	}
@@ -1218,136 +1153,6 @@ static stf_status main_inR2_outI3_continue(struct state *st,
 	return STF_OK;
 }
 
-stf_status main_inR2_outI3(struct state *st, struct msg_digest *md)
-{
-	/*
-	 * XXX: have we been here before?
-	 *
-	 * Should this end rejects R2 because of auth failure, the
-	 * other end will keep sending the same KE.  Which leads to a
-	 * pexpect() as .st_dh_shared_secret is expected to be empty.
-	 */
-	release_symkey(__func__, "DH shared secret", &st->st_dh_shared_secret);
-
-	/* KE in */
-	if (!unpack_KE(&st->st_gr, "Gr", st->st_oakley.ta_dh,
-		       md->chain[ISAKMP_NEXT_KE], st->st_logger)) {
-		return STF_FAIL + INVALID_KEY_INFORMATION;
-	}
-
-	/* Nr in */
-	RETURN_STF_FAILURE(accept_v1_nonce(st->st_logger, md, &st->st_nr, "Nr"));
-	submit_dh_shared_secret(st, st->st_gr, main_inR2_outI3_continue, HERE);
-	return STF_SUSPEND;
-}
-
-/*
- * Process the Main Mode ID Payload and the Authenticator
- * (Hash or Signature Payload).
- * Note: oakley_id_and_auth may switch the connection being used!
- * But only if we are a Main Mode Responder.
- * XXX: This is used by aggressive mode too, move to ikev1.c ???
- */
-stf_status oakley_id_and_auth(struct msg_digest *md, bool initiator,
-			      bool aggrmode)
-{
-	struct state *st = md->v1_st;
-	stf_status r = STF_OK;
-
-	/*
-	 * ID Payload in.
-	 * Note: ikev1_decode_peer_id may switch the connection being used!
-	 * But only if we are a Main Mode Responder.
-	 */
-	if (!st->st_v1_peer_alt_id) {
-		if (!ikev1_decode_peer_id(md, initiator, aggrmode)) {
-			dbg("Peer ID failed to decode");
-			return STF_FAIL + INVALID_ID_INFORMATION;
-		}
-	}
-
-	/*
-	 * process any CERT payloads if aggrmode
-	 */
-	if (!st->st_v1_peer_alt_id) {
-		if (!v1_verify_certs(md)) {
-			return STF_FAIL + INVALID_ID_INFORMATION;
-		}
-	}
-
-	/*
-	 * Hash the ID Payload.
-	 * main_mode_hash requires idpl->cur to be at end of payload
-	 * so we temporarily set if so.
-	 */
-	struct crypt_mac hash;
-	{
-		pb_stream *idpl = &md->chain[ISAKMP_NEXT_ID]->pbs;
-		uint8_t *old_cur = idpl->cur;
-
-		idpl->cur = idpl->roof;
-		/* authenticating other end, flip role! */
-		hash = main_mode_hash(st, initiator ? SA_RESPONDER : SA_INITIATOR, idpl);
-		idpl->cur = old_cur;
-	}
-
-	switch (st->st_oakley.auth) {
-	case OAKLEY_PRESHARED_KEY:
-	{
-		pb_stream *const hash_pbs = &md->chain[ISAKMP_NEXT_HASH]->pbs;
-
-		/*
-		 * XXX: looks a lot like the hack CHECK_QUICK_HASH(),
-		 * except this one doesn't return.  Strong indicator
-		 * that CHECK_QUICK_HASH should be changed to a
-		 * function and also not magically force caller to
-		 * return.
-		 */
-		if (pbs_left(hash_pbs) != hash.len ||
-			!memeq(hash_pbs->cur, hash.ptr, hash.len)) {
-			if (DBGP(DBG_CRYPT)) {
-				DBG_dump("received HASH:",
-					 hash_pbs->cur, pbs_left(hash_pbs));
-			}
-			log_state(RC_LOG_SERIOUS, st,
-				  "received Hash Payload does not match computed value");
-			/* XXX Could send notification back */
-			r = STF_FAIL + INVALID_HASH_INFORMATION;
-		} else {
-			dbg("received '%s' message HASH_%s data ok",
-			    aggrmode ? "Aggr" : "Main",
-			    initiator ? "R" : "I" /*reverse*/);
-		}
-		break;
-	}
-
-	case OAKLEY_RSA_SIG:
-	{
-		shunk_t signature = pbs_in_left_as_shunk(&md->chain[ISAKMP_NEXT_SIG]->pbs);
-		diag_t d = authsig_and_log_using_pubkey(ike_sa(st, HERE), &hash, signature,
-							&ike_alg_hash_sha1, /*always*/
-							&pubkey_type_rsa,
-							authsig_using_RSA_pubkey);
-		if (d != NULL) {
-			llog_diag(RC_LOG_SERIOUS, st->st_logger, &d, "%s", "");
-			dbg("received '%s' message SIG_%s data did not match computed value",
-			    aggrmode ? "Aggr" : "Main",
-			    initiator ? "R" : "I" /*reverse*/);
-			r = STF_FAIL + INVALID_KEY_INFORMATION;
-		}
-		break;
-	}
-	/* These are the only IKEv1 AUTH methods we support */
-	default:
-		bad_case(st->st_oakley.auth);
-	}
-
-	if (r == STF_OK)
-		dbg("authentication succeeded");
-	return r;
-}
-
-
 /*
  * STATE_MAIN_R2:
  * PSK_AUTH: HDR*, IDi1, HASH_I --> HDR*, IDr1, HASH_R
@@ -1370,25 +1175,34 @@ stf_status main_inI3_outR3(struct state *st, struct msg_digest *md)
 	}
 
 	/*
-	 * ID and HASH_I or SIG_I in
-	 * Note: oakley_id_and_auth may switch the connection being used
-	 * since we are a Main Mode Responder.
+	 * ID Payload in.
+	 *
+	 * Note: may switch the connection being used!  We are a Main
+	 * Mode Responder.
 	 */
-	{
-		stf_status r = oakley_id_and_auth(md, false, false);
-		if (r != STF_OK)
-			return r;
+
+	if (!ikev1_decode_peer_id_main_mode_responder(st, md)) {
+		dbg("Peer ID failed to decode");
+		return STF_FAIL + INVALID_ID_INFORMATION;
 	}
-	struct connection *c = st->st_connection;
+
+	/* HASH_I or SIG_I */
+
+	stf_status r = oakley_auth(md, false);
+	if (r != STF_OK) {
+		return r;
+	}
+
+	struct connection *c = st->st_connection; /* may have changed */
 
 	/* send certificate if we have one and auth is RSA */
-	const struct cert *mycert = c->spd.this.cert.nss_cert != NULL ? &c->spd.this.cert : NULL;
+	const struct cert *mycert = c->local->host.cert.nss_cert != NULL ? &c->local->host.cert : NULL;
 
 	bool send_cert = (st->st_oakley.auth == OAKLEY_RSA_SIG &&
 			  mycert != NULL &&
-			  ((c->spd.this.sendcert == CERT_SENDIFASKED &&
-			    st->hidden_variables.st_got_certrequest) ||
-			   c->spd.this.sendcert == CERT_ALWAYSSEND));
+			  ((c->local->host.sendcert == CERT_SENDIFASKED &&
+			    st->hidden_variables.st_v1_got_certrequest) ||
+			   c->local->host.sendcert == CERT_ALWAYSSEND));
 
 	bool send_authcerts = (send_cert &&
 			  c->send_ca != CA_SEND_NONE);
@@ -1409,8 +1223,8 @@ stf_status main_inI3_outR3(struct state *st, struct msg_digest *md)
 	}
 
 	doi_log_cert_thinking(st->st_oakley.auth, cert_ike_type(mycert),
-			      c->spd.this.sendcert,
-			      st->hidden_variables.st_got_certrequest,
+			      c->local->host.sendcert,
+			      st->hidden_variables.st_v1_got_certrequest,
 			      send_cert, send_authcerts);
 
 	/*
@@ -1541,7 +1355,7 @@ stf_status main_inI3_outR3(struct state *st, struct msg_digest *md)
 
 	if (c->remotepeertype == CISCO &&
 	    c->newest_ike_sa != SOS_NOBODY &&
-	    c->spd.this.xauth_client) {
+	    c->spd.this.host->config->xauth.client) {
 		dbg("Skipping XAUTH for rekey for Cisco Peer compatibility.");
 		st->hidden_variables.st_xauth_client_done = true;
 		st->st_oakley.doing_xauth = false;
@@ -1577,16 +1391,27 @@ stf_status main_inR3(struct state *st, struct msg_digest *md)
 	}
 
 	/*
-	 * ID and HASH_R or SIG_R in
-	 * Note: oakley_id_and_auth will not switch the connection being used
-	 * because we are the Responder.
+	 * ID Payload in.
+	 *
+	 * Note: will not switch the connection being used because we
+	 * are the initiator.
 	 */
-	{
-		stf_status r = oakley_id_and_auth(md, true, false);
-		if (r != STF_OK)
-			return r;
-	}
+
 	struct connection *c = st->st_connection;
+
+	if (!ikev1_decode_peer_id_initiator(st, md)) {
+		dbg("Peer ID failed to decode");
+		return STF_FAIL + INVALID_ID_INFORMATION;
+	}
+
+	passert(c == st->st_connection); /* no switch */
+
+	/* HASH_R or SIG_R */
+
+	stf_status r = oakley_auth(md, true);
+	if (r != STF_OK) {
+		return r;
+	}
 
 	/* Done input */
 
@@ -1596,7 +1421,7 @@ stf_status main_inR3(struct state *st, struct msg_digest *md)
 	 */
 	if (c->remotepeertype == CISCO &&
 		c->newest_ike_sa != SOS_NOBODY &&
-		c->spd.this.xauth_client) {
+		c->spd.this.host->config->xauth.client) {
 		dbg("Skipping XAUTH for rekey for Cisco Peer compatibility.");
 		st->hidden_variables.st_xauth_client_done = true;
 		st->st_oakley.doing_xauth = false;
@@ -2345,8 +2170,19 @@ bool accept_delete(struct msg_digest *md,
 					rc->policy &= ~POLICY_UP;
 					if (!shared_phase1_connection(rc)) {
 						flush_pending_by_connection(rc);
-						/* why loop? there can be only one IKE SA, just delete_state(st) ? */
-						delete_states_by_connection(rc, /*relations*/false);
+						/*
+						 * why loop? there can
+						 * be only one IKE SA,
+						 * just
+						 * delete_state(st)?
+						 *
+						 * XXX: because there
+						 * could also be
+						 * larval or dying
+						 * states tied to the
+						 * connection?
+						 */
+						delete_states_by_connection(&rc);
 						md->v1_st = NULL;
 					}
 				}

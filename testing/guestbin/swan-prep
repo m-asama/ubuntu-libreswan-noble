@@ -6,7 +6,6 @@ import os
 import sys
 import socket
 import shutil
-import distutils.dir_util
 import subprocess
 import pexpect
 import glob
@@ -146,7 +145,7 @@ def choose_config_file(hostname, testpath, config_path, strict):
     # extension contains the dot
     (config_base, extension) = os.path.splitext(config_file)
 
-    # pass 1: look in the test directory, reject ambigious files.
+    # pass 1: look in the test directory, reject ambiguous files.
     # When exact, don't match HOSTNAME.EXTENSION.
     paths = []
     paths.append((False, os.path.join(testpath, hostname + "." + config_file)))
@@ -160,7 +159,7 @@ def choose_config_file(hostname, testpath, config_path, strict):
                 continue
             if strict is False and fuzzy is False:
                 # non-strict should not match HOSTNAME.CONFIG_FILE
-                sys.exit("config file %s conficts with %s" % (p, hostname + extension))
+                sys.exit("config file %s conflicts with %s" % (p, hostname + extension))
             if path:
                 sys.exit("conflicting files %s %s in test directory" % (p, path))
             path = p
@@ -211,8 +210,6 @@ if os.path.isfile("/usr/libexec/ipsec/pluto"):
                  "ABORT: found a swan userland in the base system as well as /usr/local\n"
                  "---------------------------------------------------------------------\n")
 
-ipv = 0
-ipv6 = 0
 parser = argparse.ArgumentParser(description='swan-prep arguments')
 exclusive_grp_dnsserver = parser.add_mutually_exclusive_group()
 
@@ -246,9 +243,7 @@ parser.add_argument('--nsspw', action='store_true',
 parser.add_argument('--certchain', '-c', action='store_true',
                     help='import the ca-chain test certs')
 parser.add_argument('--46', '--64', action='store_true',
-                    help='Do not disable IPv6. Default is disable IPv6 ', dest='ipv', default=False)
-parser.add_argument('--6', action='store_true',
-                    help='Enable IPv6 and run - /etc/init.d/network restart', dest='ipv6', default=False)
+                    help='Do not disable IPv6. Default is disable IPv6 ', dest='ipv46', default=False)
 parser.add_argument('--verbose', '-v', action='store_true',
                     help='more verbose')
 parser.add_argument('--nokeys', action='store_true',
@@ -282,7 +277,7 @@ if not args.no_eth0:
         print("cannot find eht0. test guest expect eth0. --no-eth0 to disable this check\n%s\n%s" % i (o.output, o.stderr))
         sys.exit(1)
 
-# nsrun set magic string SWAN_PLUTOTEST=YES in the enviroment
+# nsrun set magic string SWAN_PLUTOTEST=YES in the environment
 # to identify namespace
 # echo $SWAN_PLUTOTEST
 if "SWAN_PLUTOTEST" in os.environ:
@@ -415,11 +410,9 @@ if hostname != "nic":
     if args.userland in ("libreswan", "openswan"):
 
         # this brings in the nss *.db files that are path-specific -
-        # they have pathnames hardcoded inside the file
-        # shutil.copytree("/testing/baseconfigs/%s/etc/ipsec.d"%hostname,
-        # "/etc/").  This default database contains a default key-pair
-        # for basic testing.
-        distutils.dir_util.copy_tree("/testing/baseconfigs/%s/etc/ipsec.d" % hostname, nssdir)
+        # they have pathnames hardcoded inside the file.  This default
+        # database contains a default key-pair for basic testing.
+        shutil.copytree("/testing/baseconfigs/%s/etc/ipsec.d" % hostname, nssdir, dirs_exist_ok=True)
         # fill in any missing dirs
         for dir in ("/etc/ipsec.d/policies", "/etc/ipsec.d/cacerts", "/etc/ipsec.d/crls", "/etc/ipsec.d/certs", "/etc/ipsec.d/private"):
             if not os.path.isdir(dir):
@@ -443,7 +436,7 @@ if hostname != "nic":
 
         # check version and spew all over test output
         output = subprocess.getoutput("strongswan version")
-        strongswan_version = "U5.9.0"
+        strongswan_version = "U5.9.4"
         if args.strongswan_version:
             strongswan_version = args.strongswan_version
         if not strongswan_version in output:
@@ -481,7 +474,7 @@ if hostname != "nic":
     else:
         resolv = "/testing/baseconfigs/all/etc/resolv.conf"
     dst = resolve_conf
-    if not args.namespace and os.path.islink(dst): # on fedora 22 it is link frist remove the link
+    if not args.namespace and os.path.islink(dst): # on fedora 22 it is link first remove the link
         os.unlink(dst)
     lsw_cp_file(resolv, "/etc/resolv.conf", nsbasepath=nsbasepath)
 
@@ -643,19 +636,9 @@ if args.namespace:
     # good idea for namespace. KVM sysctl.conf get copid.
     subprocess.getoutput("sysctl -p /testing/baseconfigs/all/etc/sysctl.conf")
 
-if hostname != "nic" and not args.ipv:
+if hostname != "nic" and not args.ipv46:
     subprocess.getoutput("sysctl net.ipv6.conf.all.disable_ipv6=1")
     subprocess.getoutput("sysctl net.ipv6.conf.default.disable_ipv6=1")
-
-if args.ipv6:
-    subprocess.getoutput("sysctl net.ipv6.conf.all.disable_ipv6=0")
-    subprocess.getoutput("sysctl net.ipv6.conf.default.disable_ipv6=0")
-
-    if not args.namespace: # AA_201902 check if this works inside ns
-        if os.path.isfile("/usr/bin/systemctl"):
-            subprocess.getoutput("systemctl restart systemd-networkd")
-        else:
-            subprocess.getoutput("service network restart")
 
 if args.nsd or args.dnssec:
     if args.namespace:
@@ -697,7 +680,7 @@ if args.nsd or args.dnssec:
             if mount_bind(src, dst, mkdir_src=True, wipe_old_dst=True):
                 sys.exit(1)
 
-            dst ="/run/unbouund"
+            dst ="/run/unbound"
             src = "%s%s" % (nsbasepath, dst)
             if mount_bind(src, dst, mkdir_src=True, wipe_old_dst=True):
                 sys.exit(1)
@@ -726,7 +709,7 @@ subprocess.getoutput("iptables -X");
 
 if not args.namespace and hostname != "nic": # inside namespace this would kill pluto from other ns
     # shouldn't happen early on? now wiped run time files pid etc.
-    # this is probably a last resort? may be a more gentle attempt at the begining.
+    # this is probably a last resort? may be a more gentle attempt at the beginning.
     #
     # final prep - this kills any running userland
     subprocess.call(["systemctl", "stop", "ipsec"])
@@ -736,7 +719,7 @@ if not args.namespace and hostname != "nic": # inside namespace this would kill 
     for dname in ( "pluto", "charon", "starter", "iked" ):
         try:
             if args.verbose:
-                print ("INFO found daemon runing stop it %s" % dname)
+                print ("INFO found daemon running stop it %s" % dname)
             subprocess.check_output(["killall", "-9", dname], stderr=subprocess.STDOUT)
         except:
             pass

@@ -61,7 +61,7 @@
 #include "vendor.h"
 #include "ip_address.h"
 #include "ikev2_send.h"
-#include "state_db.h"
+#include "state_db.h"		/* for reash_state_cookies_in_db() */
 #include "ietf_constants.h"
 #include "ikev2_cookie.h"
 #include "plutoalg.h" /* for default_ike_groups */
@@ -72,7 +72,6 @@
 #include "ikev2_redirect.h"
 #include "ikev2_states.h"
 #include "ip_endpoint.h"
-#include "host_pair.h"		/* for find_v2_host_connection() */
 #include "kernel.h"
 #include "iface.h"
 #include "ikev2_notify.h"
@@ -86,6 +85,10 @@
 #include "ikev2_ike_auth.h"
 #include "ikev2_delete.h"		/* for record_v2_delete() */
 #include "ikev2_child.h"		/* for jam_v2_child_sa_details() */
+
+static callback_cb reinitiate_ike_sa_init;	/* type assertion */
+
+static void process_packet_with_secured_ike_sa(struct msg_digest *mdp, struct ike_sa *ike);
 
 /*
  * IKEv2 has slightly different states than IKEv1.
@@ -219,39 +222,41 @@ static /*const*/ struct v2_state_transition v2_state_transition_table[] = {
 	 * HDR, N, SAi1, KEi, Ni -->
 	 */
 
-	{ .story      = "received anti-DDOS COOKIE notify response; resending IKE_SA_INIT request with cookie payload added",
+	{ .story      = "received anti-DDOS COOKIE response; resending IKE_SA_INIT request with cookie payload added",
 	  .state      = STATE_V2_PARENT_I1,
 	  .next_state = STATE_V2_PARENT_I0,
 	  .flags = SMF2_SUPPRESS_SUCCESS_LOG,
 	  .send       = NO_MESSAGE,
-	  .message_payloads = { .required = P(N), .notification = v2N_COOKIE, },
-	  .processor = ikev2_in_IKE_SA_INIT_R_v2N_COOKIE,
+	  .message_payloads.required = P(N),
+	  .message_payloads.notification = v2N_COOKIE,
+	  .processor  = process_v2_IKE_SA_INIT_response_v2N_COOKIE,
 	  .recv_role  = MESSAGE_RESPONSE,
 	  .recv_type  = ISAKMP_v2_IKE_SA_INIT,
 	  .timeout_event = EVENT_SA_DISCARD, },
 
-	{ .story      = "received IKE_SA_INIT INVALID_KE_PAYLOAD notify response; resending IKE_SA_INIT with new KE payload",
+	{ .story      = "received INVALID_KE_PAYLOAD response; resending IKE_SA_INIT with new KE payload",
 	  .state      = STATE_V2_PARENT_I1,
 	  .next_state = STATE_V2_PARENT_I0,
-	  .flags = SMF2_SUPPRESS_SUCCESS_LOG,
+	  .flags      = SMF2_SUPPRESS_SUCCESS_LOG,
 	  .send       = NO_MESSAGE,
-	  .message_payloads = { .required = P(N), .notification = v2N_INVALID_KE_PAYLOAD, },
-	  .processor = process_v2_IKE_SA_INIT_response_v2N_INVALID_KE_PAYLOAD,
+	  .message_payloads.required = P(N),
+	  .message_payloads.notification = v2N_INVALID_KE_PAYLOAD,
+	  .processor  = process_v2_IKE_SA_INIT_response_v2N_INVALID_KE_PAYLOAD,
 	  .recv_role  = MESSAGE_RESPONSE,
 	  .recv_type  = ISAKMP_v2_IKE_SA_INIT,
 	  .timeout_event = EVENT_SA_DISCARD, },
 
-	{ .story      = "received REDIRECT notify response; resending IKE_SA_INIT request to new destination",
+	{ .story      = "received REDIRECT response; resending IKE_SA_INIT request to new destination",
 	  .state      = STATE_V2_PARENT_I1,
-	  .next_state = STATE_V2_IKE_SA_DELETE,
-	  .flags = SMF2_SUPPRESS_SUCCESS_LOG,
+	  .next_state = STATE_V2_PARENT_I0, /* XXX: never happens STF_SUSPEND */
+	  .flags      = SMF2_SUPPRESS_SUCCESS_LOG,
 	  .send       = NO_MESSAGE,
-	  .message_payloads = { .required = P(N), .notification = v2N_REDIRECT, },
-	  .processor = ikev2_in_IKE_SA_INIT_R_v2N_REDIRECT,
+	  .message_payloads.required = P(N),
+	  .message_payloads.notification = v2N_REDIRECT,
+	  .processor  = process_v2_IKE_SA_INIT_response_v2N_REDIRECT,
 	  .recv_role  = MESSAGE_RESPONSE,
 	  .recv_type  = ISAKMP_v2_IKE_SA_INIT,
-	  /* XXX: this is an instant timeout */
-	  .timeout_event = EVENT_v2_REDIRECT,
+	  .timeout_event = EVENT_SA_DISCARD,
 	},
 
 	/* STATE_V2_PARENT_I1: R1 --> I2
@@ -339,33 +344,8 @@ static /*const*/ struct v2_state_transition v2_state_transition_table[] = {
 	 *
 	 * [Parent SA established]
 	 */
-	{ .story      = "Responder: process IKE_AUTH request (no SKEYSEED)",
-	  .state      = STATE_V2_PARENT_R1,
-	  .next_state = STATE_V2_PARENT_R1,
-	  .flags = SMF2_NO_SKEYSEED,
-	  .send       = MESSAGE_RESPONSE,
-	  .req_clear_payloads = P(SK),
-	  .req_enc_payloads = LEMPTY,
-	  .opt_enc_payloads = LEMPTY,
-	  .processor  = process_v2_IKE_AUTH_request_no_skeyseed,
-	  .recv_role  = MESSAGE_REQUEST,
-	  .recv_type  = ISAKMP_v2_IKE_AUTH,
-	  .timeout_event = EVENT_SA_DISCARD, },
 
-	{ .story      = "Responder: process IKE_INTERMEDIATE request (no SKEYSEED)",
-	  .state      = STATE_V2_PARENT_R1,
-	  .next_state = STATE_V2_PARENT_R1,
-	  .flags = MESSAGE_REQUEST | SMF2_NO_SKEYSEED,
-	  .send = MESSAGE_RESPONSE,
-	  .req_clear_payloads = P(SK),
-	  .req_enc_payloads = LEMPTY,
-	  .opt_enc_payloads = LEMPTY,
-	  .processor  = process_v2_IKE_INTERMEDIATE_request_no_skeyseed,
-	  .recv_role  = MESSAGE_REQUEST,
-	  .recv_type  = ISAKMP_v2_IKE_INTERMEDIATE,
-	  .timeout_event = EVENT_SA_DISCARD, },
-
-	{ .story      = "Responder: process IKE_INTERMEDIATE request (with SKEYSEED)",
+	{ .story      = "Responder: process IKE_INTERMEDIATE request",
 	  .state      = STATE_V2_PARENT_R1,
 	  .next_state = STATE_V2_PARENT_R1,
 	  .flags = MESSAGE_REQUEST,
@@ -427,18 +407,6 @@ static /*const*/ struct v2_state_transition v2_state_transition_table[] = {
 	  .processor  = initiate_v2_CREATE_CHILD_SA_rekey_ike_request,
 	  .timeout_event = EVENT_RETRANSMIT, },
 
-	{ .story      = "process rekey IKE SA request (CREATE_CHILD_SA)",
-	  .state      = STATE_V2_REKEY_IKE_R0,
-	  .next_state = STATE_V2_ESTABLISHED_IKE_SA,
-	  .send       = MESSAGE_RESPONSE,
-	  .req_clear_payloads = P(SK),
-	  .req_enc_payloads = P(SA) | P(Ni) | P(KE),
-	  .opt_enc_payloads = P(N),
-	  .processor  = process_v2_CREATE_CHILD_SA_rekey_ike_request,
-	  .recv_role  = MESSAGE_REQUEST,
-	  .recv_type  = ISAKMP_v2_CREATE_CHILD_SA,
-	  .timeout_event = EVENT_SA_REPLACE },
-
 	{ .story      = "process rekey IKE SA response (CREATE_CHILD_SA)",
 	  .state      = STATE_V2_REKEY_IKE_I1,
 	  .next_state = STATE_V2_ESTABLISHED_IKE_SA,
@@ -476,20 +444,6 @@ static /*const*/ struct v2_state_transition v2_state_transition_table[] = {
 	  .send       = MESSAGE_REQUEST,
 	  .processor  = initiate_v2_CREATE_CHILD_SA_rekey_child_request,
 	  .timeout_event = EVENT_RETRANSMIT, },
-
-	{ .story      = "process rekey Child SA request (CREATE_CHILD_SA)",
-	  .state      = STATE_V2_REKEY_CHILD_R0,
-	  .next_state = STATE_V2_ESTABLISHED_CHILD_SA,
-	  .flags      = SMF2_RELEASE_WHACK,
-	  .send       = MESSAGE_RESPONSE,
-	  .message_payloads.required = P(SK),
-	  .encrypted_payloads.required = P(SA) | P(Ni) | P(TSi) | P(TSr),
-	  .encrypted_payloads.optional = P(KE) | P(N) | P(CP),
-	  .encrypted_payloads.notification = v2N_REKEY_SA,
-	  .processor  = process_v2_CREATE_CHILD_SA_rekey_child_request,
-	  .recv_role  = MESSAGE_REQUEST,
-	  .recv_type  = ISAKMP_v2_CREATE_CHILD_SA,
-	  .timeout_event = EVENT_SA_REPLACE, },
 
 	{ .story      = "process rekey Child SA response (CREATE_CHILD_SA)",
 	  .state      = STATE_V2_REKEY_CHILD_I1,
@@ -529,19 +483,6 @@ static /*const*/ struct v2_state_transition v2_state_transition_table[] = {
 	  .send       = MESSAGE_REQUEST,
 	  .processor  = initiate_v2_CREATE_CHILD_SA_new_child_request,
 	  .timeout_event = EVENT_RETRANSMIT, },
-
-	{ .story      = "process create Child SA request (CREATE_CHILD_SA)",
-	  .state      = STATE_V2_NEW_CHILD_R0,
-	  .next_state = STATE_V2_ESTABLISHED_CHILD_SA,
-	  .flags      = SMF2_RELEASE_WHACK,
-	  .send       = MESSAGE_RESPONSE,
-	  .req_clear_payloads = P(SK),
-	  .req_enc_payloads = P(SA) | P(Ni) | P(TSi) | P(TSr),
-	  .opt_enc_payloads = P(KE) | P(N) | P(CP),
-	  .processor  = process_v2_CREATE_CHILD_SA_new_child_request,
-	  .recv_role  = MESSAGE_REQUEST,
-	  .recv_type  = ISAKMP_v2_CREATE_CHILD_SA,
-	  .timeout_event = EVENT_SA_REPLACE, },
 
 	{ .story      = "process create Child SA response (CREATE_CHILD_SA)",
 	  .state      = STATE_V2_NEW_CHILD_I1,
@@ -617,12 +558,60 @@ static /*const*/ struct v2_state_transition v2_state_transition_table[] = {
 
 	{ .story      = "Informational Response",
 	  .state      = STATE_V2_ESTABLISHED_IKE_SA,
+	  .next_state = STATE_V2_ESTABLISHED_IKE_SA,
 	  .recv_type  = ISAKMP_v2_INFORMATIONAL,
 	  .req_clear_payloads = P(SK),
 	  .opt_enc_payloads = P(N) | P(D) | P(CP),
 	  .processor  = process_v2_INFORMATIONAL_response,
-	  .next_state = STATE_V2_ESTABLISHED_IKE_SA,
 	  .recv_role  = MESSAGE_RESPONSE,
+	  .timeout_event = EVENT_RETAIN, },
+
+	/*
+	 * CREATE_CHILD_SA exchanges
+	 *
+	 * In the responder, note the lack of TS (traffic selectors)
+	 * payload.  Since rekey and create child exchanges contain TS
+	 * they won't match.
+	 */
+
+	{ .story      = "process rekey IKE SA request (CREATE_CHILD_SA)",
+	  .state      = STATE_V2_ESTABLISHED_IKE_SA,
+	  .next_state = STATE_V2_ESTABLISHED_IKE_SA,
+	  .flags      = SMF2_RELEASE_WHACK | SMF2_SUPPRESS_SUCCESS_LOG,
+	  .send       = MESSAGE_RESPONSE,
+	  .req_clear_payloads = P(SK),
+	  .req_enc_payloads = P(SA) | P(Ni) | P(KE),
+	  .opt_enc_payloads = P(N),
+	  .processor  = process_v2_CREATE_CHILD_SA_rekey_ike_request,
+	  .recv_role  = MESSAGE_REQUEST,
+	  .recv_type  = ISAKMP_v2_CREATE_CHILD_SA,
+	  .timeout_event = EVENT_RETAIN },
+
+	{ .story      = "process rekey Child SA request (CREATE_CHILD_SA)",
+	  .state      = STATE_V2_ESTABLISHED_IKE_SA,
+	  .next_state = STATE_V2_ESTABLISHED_IKE_SA,
+	  .flags      = SMF2_RELEASE_WHACK | SMF2_SUPPRESS_SUCCESS_LOG,
+	  .send       = MESSAGE_RESPONSE,
+	  .message_payloads.required = P(SK),
+	  .encrypted_payloads.required = P(SA) | P(Ni) | P(TSi) | P(TSr),
+	  .encrypted_payloads.optional = P(KE) | P(N) | P(CP),
+	  .encrypted_payloads.notification = v2N_REKEY_SA,
+	  .processor  = process_v2_CREATE_CHILD_SA_rekey_child_request,
+	  .recv_role  = MESSAGE_REQUEST,
+	  .recv_type  = ISAKMP_v2_CREATE_CHILD_SA,
+	  .timeout_event = EVENT_RETAIN, },
+
+	{ .story      = "process create Child SA request (CREATE_CHILD_SA)",
+	  .state      = STATE_V2_ESTABLISHED_IKE_SA,
+	  .next_state = STATE_V2_ESTABLISHED_IKE_SA,
+	  .flags      = SMF2_RELEASE_WHACK | SMF2_SUPPRESS_SUCCESS_LOG,
+	  .send       = MESSAGE_RESPONSE,
+	  .req_clear_payloads = P(SK),
+	  .req_enc_payloads = P(SA) | P(Ni) | P(TSi) | P(TSr),
+	  .opt_enc_payloads = P(KE) | P(N) | P(CP),
+	  .processor  = process_v2_CREATE_CHILD_SA_new_child_request,
+	  .recv_role  = MESSAGE_REQUEST,
+	  .recv_type  = ISAKMP_v2_CREATE_CHILD_SA,
 	  .timeout_event = EVENT_RETAIN, },
 
 	{ .story      = "IKE_SA_DEL: process INFORMATIONAL response",
@@ -650,6 +639,7 @@ static /*const*/ struct v2_state_transition v2_state_transition_table[] = {
 void init_ikev2(void)
 {
 	dbg("checking IKEv2 state table");
+	/* XXX: debug this using <<--selftest --debug-all --stderrlog>> */
 
 	/*
 	 * Fill in FINITE_STATES[].
@@ -673,58 +663,119 @@ void init_ikev2(void)
 	 * Iterate over the state transitions filling in missing bits
 	 * and checking for consistency.
 	 */
+
+	const struct finite_state *prev = NULL;
 	for (struct v2_state_transition *t = v2_state_transition_table;
 	     t->state < STATE_IKEv2_ROOF; t++) {
 
 		passert(t->state >= STATE_IKEv2_FLOOR);
 		passert(t->state < STATE_IKEv2_ROOF);
 		struct finite_state *from = &v2_states[t->state - STATE_IKEv2_FLOOR];
+		passert(from != NULL);
+		passert(from->kind == t->state);
+		passert(from->ike_version == IKEv2);
 
 		passert(t->next_state >= STATE_IKEv2_FLOOR);
 		passert(t->next_state < STATE_IKEv2_ROOF);
 		const struct finite_state *to = finite_states[t->next_state];
 		passert(to != NULL);
+		passert(to->kind == t->next_state);
+		passert(to->ike_version == IKEv2);
 
 		if (DBGP(DBG_BASE)) {
 			if (from->nr_transitions == 0) {
+				/* finish the previous state */
+				if (from->nr_transitions == 0 && prev != NULL) {
+					dbg("    %zu transitions", prev->nr_transitions);
+				}
+				/* start the new one */
 				LSWLOG_DEBUG(buf) {
 					jam(buf, "  ");
 					lswlog_finite_state(buf, from);
-					jam(buf, ":");
 				}
 			}
+
 			const char *send;
 			switch (t->send) {
 			case NO_MESSAGE: send = ""; break;
-			case MESSAGE_REQUEST: send = " send-request"; break;
-			case MESSAGE_RESPONSE: send = " send-response"; break;
+			case MESSAGE_REQUEST: send = "; send-request"; break;
+			case MESSAGE_RESPONSE: send = "; send-response"; break;
 			default: bad_case(t->send);
 			}
-			DBG_log("    -> %s %s%s (%s)", to->short_name,
-				enum_name_short(&event_type_names,
-						t->timeout_event),
-				send, t->story);
+
+			enum_buf tb;
+			DBG_log("    -> %s; %s%s",
+				to->short_name,
+				str_enum_short(&event_type_names, t->timeout_event, &tb),
+				send);
+
+			LSWLOG_DEBUG(buf) {
+				enum_buf xb;
+				jam(buf, "       %s %s; payloads: ",
+				    str_enum_short(&ikev2_exchange_names, t->recv_type, &xb),
+				    (t->recv_role == MESSAGE_REQUEST ? "request" :
+				     t->recv_role == MESSAGE_RESPONSE ? "response" :
+				     t->recv_role == NO_MESSAGE ? "no-message" :
+				     "EXPECATATION FAILED"));
+				FOR_EACH_THING(payloads, &t->message_payloads, &t->encrypted_payloads) {
+					if (payloads->required == LEMPTY && payloads->optional == LEMPTY) continue;
+					bool encrypted = (payloads == &t->encrypted_payloads);
+					/* assumes SK is last!!! */
+					if (encrypted) jam(buf, " {");
+					const char *sep = "";
+					FOR_EACH_THING(payload, &payloads->required, &payloads->optional) {
+						if (*payload == LEMPTY) continue;
+						bool optional = (payload == &payloads->optional);
+						jam_string(buf, sep); sep = " ";
+						if (optional) jam(buf, "[");
+						jam_lset_short(buf, &ikev2_payload_names, optional ? "] [" : " ", *payload);
+						if (optional) jam(buf, "]");
+					}
+					if (payloads->notification != 0) {
+						jam(buf, " N(");
+						jam_enum_short(buf, &v2_notification_names, payloads->notification);
+						jam(buf, ")");
+					}
+					if (encrypted) jam(buf, "}");
+				}
+			}
+
+			DBG_log("       %s", t->story);
 		}
 
 		/*
 		 * Check that the NOTIFY -> PBS -> MD.pbs[]!=NULL will work.
 		 */
 		if (t->message_payloads.notification != v2N_NOTHING_WRONG) {
-			pexpect(v2_pd_from_notification(t->message_payloads.notification) != PD_v2_INVALID);
+			passert(v2_pd_from_notification(t->message_payloads.notification) != PD_v2_INVALID);
 		}
 		if (t->encrypted_payloads.notification != v2N_NOTHING_WRONG) {
-			pexpect(v2_pd_from_notification(t->encrypted_payloads.notification) != PD_v2_INVALID);
+			passert(v2_pd_from_notification(t->encrypted_payloads.notification) != PD_v2_INVALID);
 		}
 
 		/*
-		 * Check recv:MESSAGE_REQUEST->send:MESSAGE_RESPONSE.
+		 * Check recv:MESSAGE_REQUEST <-> send:MESSAGE_RESPONSE.
 		 */
-		pexpect(t->recv_role == MESSAGE_REQUEST ? t->send = MESSAGE_RESPONSE : true);
+		passert((t->recv_role == MESSAGE_REQUEST) == (t->send == MESSAGE_RESPONSE));
 
 		/*
 		 * Check recv_type && recv_role
 		 */
-		pexpect(t->recv_role == NO_MESSAGE ? t->recv_type == 0 : t->recv_type != 0);
+		passert(t->recv_role == NO_MESSAGE ? t->recv_type == 0 : t->recv_type != 0);
+
+		/*
+		 * Check that all transitions from a secured state
+		 * require an SK payload.
+		 */
+		passert(LIN(P(SK), t->message_payloads.required) == from->v2.secured);
+
+		/*
+		 * Check that only IKE_SA_INIT transitions are from an
+		 * unsecured state.
+		 */
+		if (t->recv_role != 0) {
+			passert((t->recv_type == ISAKMP_v2_IKE_SA_INIT) == !from->v2.secured);
+		}
 
 		/*
 		 * Point .fs_v2_microcode at the first transition for
@@ -732,15 +783,20 @@ void init_ikev2(void)
 		 * state should follow immediately after (or to put it
 		 * another way, previous should match).
 		 */
-		if (from->v2_transitions == NULL) {
+		if (from->v2.transitions == NULL) {
 			/* start of the next state */
 			passert(from->nr_transitions == 0);
-			from->v2_transitions = t;
+			from->v2.transitions = t;
 		} else {
-			passert(t[-1].state == t->state);
+			passert(prev != NULL);
+			passert(prev->kind == t->state);
 		}
 		from->nr_transitions++;
+		prev = from;
 	}
+
+	/* finish the final state */
+	dbg("    %zu transitions", prev->nr_transitions);
 }
 
 /*
@@ -951,41 +1007,6 @@ struct payload_summary ikev2_decode_payloads(struct logger *log,
 	return summary;
 }
 
-static struct child_sa *process_v2_child_ix(struct ike_sa *ike,
-					    const struct v2_state_transition *svm)
-{
-	/*
-	 * XXX: Still a mess.  Should call processor with the IKE SA.
-	 * The processor can then create a nested state.
-	 */
-	enum sa_type sa_type;
-	switch (svm->state) {
-	case STATE_V2_NEW_CHILD_R0:
-	case STATE_V2_REKEY_CHILD_R0:
-		sa_type = IPSEC_SA;
-		break;
-	default:
-		pexpect(svm->state == STATE_V2_REKEY_IKE_R0);
-		sa_type = IKE_SA;
-	}
-
-	struct child_sa *child = new_v2_child_state(ike->sa.st_connection,
-						    ike, sa_type,
-						    SA_RESPONDER,
-						    svm->state,
-						    null_fd);
-
-	connection_buf ibuf;
-	connection_buf cbuf;
-	dbg(PRI_CONNECTION" #%lu received %s CREATE_CHILD_SA Child "PRI_CONNECTION" #%lu in %s will process it further",
-	    pri_connection(ike->sa.st_connection, &ibuf),
-	    ike->sa.st_serialno, svm->story,
-	    pri_connection(child->sa.st_connection, &cbuf),
-	    child->sa.st_serialno, child->sa.st_state->name);
-
-	return child;
-}
-
 /*
  * Find the SA (IKE or CHILD), within IKE's family, that is initiated
  * or is responding to Message ID.
@@ -1008,46 +1029,15 @@ static struct state *find_v2_sa_by_initiator_wip(struct ike_sa *ike, const msgid
 		/* short-cut */
 		st = &ike->sa;
 	} else {
-		struct state_query stq = {
+		struct state_filter sf = {
 			.where = HERE,
 			.ike_version = IKEv2,
 			.ike_spis = &ike->sa.st_ike_spis,
 		};
 		st = NULL;
-		while (old2new_state(&stq)) {
-			if (stq.st->st_v2_msgid_wip.initiator == msgid) {
-				st = stq.st;
-				break;
-			}
-		}
-	}
-	pexpect(st == NULL ||
-		st->st_clonedfrom == SOS_NOBODY ||
-		st->st_clonedfrom == ike->sa.st_serialno);
-	return st;
-}
-
-static struct state *find_v2_sa_by_responder_wip(struct ike_sa *ike, const msgid_t msgid)
-{
-	/*
-	 * XXX: Would a linked list of CHILD SAs work better, would
-	 * mean reference counting?  Should this also check that MSGID
-	 * is within the IKE SA's window?
-	 */
-	struct state *st;
-	if (ike->sa.st_v2_msgid_wip.responder == msgid) {
-		/* short-cut */
-		st = &ike->sa;
-	} else {
-		struct state_query stq = {
-			.where = HERE,
-			.ike_version = IKEv2,
-			.ike_spis = &ike->sa.st_ike_spis,
-		};
-		st = NULL;
-		while (old2new_state(&stq)) {
-			if (stq.st->st_v2_msgid_wip.responder == msgid) {
-				st = stq.st;
+		while (next_state_old2new(&sf)) {
+			if (sf.st->st_v2_msgid_wip.initiator == msgid) {
+				st = sf.st;
 				break;
 			}
 		}
@@ -1059,37 +1049,31 @@ static struct state *find_v2_sa_by_responder_wip(struct ike_sa *ike, const msgid
 }
 
 /*
- * Is this a duplicate message?
+ * Is this a duplicate of a previous exchange request?
  *
- * XXX:
+ * - the Message ID is old; drop the message as the exchange is old
  *
- * record'n'send bypassing the send queue can result in pluto having
- * more outstanding messages then the negotiated window size.
+ * - the Message ID is matches the last exchange response; retransmit
+ *   that response (for fragments, only retransmit when the first
+ *   fragment)
  *
- * This and the find_v2_sa_by_*_wip() have some overlap.  For
- * instance, little point in searching for a state when the IKE SA's
- * window shows the Message ID is too old (only record'n'send breakage
- * means it might still have a message, argh!).
+ * - the Message ID matches WIP; drop the message as the exchange
+ *   response, which is being worked on, is not yet ready
+ *
+ * else, the exchange is assumed to be for a new, yet to be decrypted,
+ * request
+ *
+ * Note: this code does not check to see if two fragments for a new
+ * exchange have an identical fragment number; that's handled later
+ * after the fragments have been decrypted
  */
 
-/*
- * A duplicate request could be:
- *
- * - the request still being processed (for instance waiting on
- *   crypto), which can be tossed
- *
- * - the request last processed, which should trigger a retransmit of
- *   the response
- *
- * - an older request which can be tossed
- *
- * But if it is a fragment, much of this is skipped.
- */
-static bool is_duplicate_request(struct ike_sa *ike,
-				 struct msg_digest *md)
+static bool is_duplicate_request_msgid(struct ike_sa *ike,
+					struct msg_digest *md)
 {
 	passert(v2_msg_role(md) == MESSAGE_REQUEST);
-	intmax_t msgid = md->hdr.isa_msgid;
+	passert(ike->sa.st_state->v2.secured); /* not IKE_SA_INIT */
+	intmax_t msgid = md->hdr.isa_msgid; /* zero extend */
 
 	/* lie to keep test results happy */
 	dbg("#%lu st.st_msgid_lastrecv %jd md.hdr.isa_msgid %08jx",
@@ -1099,35 +1083,140 @@ static bool is_duplicate_request(struct ike_sa *ike,
 	pexpect(ike->sa.st_v2_msgid_windows.responder.recv ==
 		ike->sa.st_v2_msgid_windows.responder.sent);
 
+	/*
+	 * Is this request old?  Yes, drop it.
+	 *
+	 * If the Message ID is earlier than the last response sent,
+	 * then the message is too old and not worth a retransmit:
+	 * since a message with ID SENT was received, the initiator
+	 * must have received up to SENT-1 responses.
+	 */
 	if (msgid < ike->sa.st_v2_msgid_windows.responder.sent) {
-		/*
-		 * this is an OLD retransmit and out sliding window
-		 * holds only the most recent response. we can't do
-		 * anything
-		 */
-		log_state(RC_LOG, &ike->sa,
-			  "received too old retransmit: %jd < %jd",
-			  msgid, ike->sa.st_v2_msgid_windows.responder.sent);
+		llog_sa(RC_LOG, ike,
+			"%s request has duplicate Message ID %jd but it is older than last response (%jd); message dropped",
+			enum_name_short(&ikev2_exchange_names, md->hdr.isa_xchg),
+			msgid, ike->sa.st_v2_msgid_windows.responder.sent);
 		return true;
-	} else if (msgid == ike->sa.st_v2_msgid_windows.responder.sent) {
+	}
+
+	/*
+	 * Is this request for last response? Yes, retransmit.
+	 *
+	 * Since the request Message ID matches the most recent
+	 * response, the response was presumably lost.  Retransmit
+	 * (with some fuzzy logic around fragments).
+	 *
+	 * The code is using just the Message ID.  Shouldn't this code
+	 * instead compare entire message before retransmitting?
+	 *
+	 * Little point:
+	 *
+	 * - the attacker is both in-the-middle and active
+	 *
+	 *   Only messages that match the randomly chosen IKE
+	 *   responder's SPI can reach this point.  Obtaining this
+	 *   means being in-the-middle.  Exploiting it means being
+	 *   active.
+	 *
+	 * - the attacker will just re-transmit the original message
+	 *
+	 *   Since it is capturing the IKE responder's SPI then it can
+	 *   just as easily save the entire message.  Hence, such a
+	 *   check could easily be defeated.
+	 *
+	 *   OTOH, making the attacker do this would give them
+	 *   slightly more work.  Is it worth it?
+	 *
+	 * Besides, RFC 7296 in:
+	 *
+	 *   2.1.  Use of Retransmission Timers
+	 *
+	 * say to focus on the message IDs:
+	 *
+	 *   The responder MUST remember each response until it
+	 *   receives a request whose sequence number is larger than
+	 *   or equal to the sequence number in the response plus its
+	 *   window size
+	 *
+	 * Where there is a problem, abet theoretical, is with
+	 * fragments.  The code assumes that a message fragment only
+	 * contains the SKF payload - if there were ever to be other
+	 * payloads then the check would fail.
+	 *
+	 * Fortunately RFC 7383 (once it's wording is fixed) in:
+	 *
+	 *   2.5.3.  Fragmenting Messages Containing [unencrypted] payloads
+	 *
+	 * points out that:
+	 *
+	 *   Currently, there are no IKEv2 exchanges that define
+	 *   messages, containing both [integrity protected payloads,
+	 *   and encrypted and integrity protected payloads].
+	 *
+	 * Lets hold our breath.
+	 */
+	if (msgid == ike->sa.st_v2_msgid_windows.responder.sent) {
 		/*
-		 * This was the last request processed and,
-		 * presumably, a response was sent.  Retransmit the
-		 * saved response (the response was saved right?).
+		 * XXX: should a local timer delete the last outgoing
+		 * message after a short while so that retransmits
+		 * don't go for ever?  The RFC seems to think so:
+		 *
+		 * 2.1.  Use of Retransmission Timers
+		 *
+		 *   [...] In order to allow saving memory, responders
+		 *   are allowed to forget the response after a
+		 *   timeout of several minutes.
 		 */
 		if (ike->sa.st_v2_outgoing[MESSAGE_RESPONSE] == NULL) {
 			FAIL_V2_MSGID(ike, &ike->sa,
-				      "retransmission for message %jd exchange %s failed responder.sent %jd - there is no stored message or fragments to retransmit",
-				      msgid, enum_name(&ikev2_exchange_names, md->hdr.isa_xchg),
-				      ike->sa.st_v2_msgid_windows.responder.sent);
+				      "%s request has duplicate Message ID %jd but there is no saved message to retransmit; message dropped",
+				      enum_name(&ikev2_exchange_names, md->hdr.isa_xchg),
+				      msgid);
 			return true;
 		}
+
 		/*
-		 * If things are fragmented, only respond to the first
-		 * fragment.
+		 * Does the message only contain an SKF payload?  (no
+		 * exchange is defined that contains more than just
+		 * that payload).
+		 *
+		 * The RFC 7383, in:
+		 *
+		 *   2.6.1.  Replay Detection and Retransmissions
+		 *
+		 * says to check:
+		 *
+		 *   If an incoming message contains an Encrypted
+		 *   Fragment payload, the values of the Fragment
+		 *   Number and Total Fragments fields MUST be used
+		 *   along with the Message ID to detect
+		 *   retransmissions and replays.
 		 */
-		unsigned fragment = 0;
-		if (md->hdr.isa_np == ISAKMP_NEXT_v2SKF) {
+
+		switch (md->hdr.isa_np) {
+		case ISAKMP_NEXT_v2SK:
+			if (ike->sa.st_v2_msgid_windows.responder.recv_frags > 0 &&
+			    md->hdr.isa_np == ISAKMP_NEXT_v2SKF) {
+				llog_sa(RC_LOG, ike,
+					"%s request has duplicate Message ID %jd but original was fragmented; message dropped",
+					enum_name_short(&ikev2_exchange_names, md->hdr.isa_xchg),
+					msgid);
+				return true;
+			}
+			llog_sa(RC_LOG, ike,
+				"%s request has duplicate Message ID %jd; retransmitting response",
+				enum_name_short(&ikev2_exchange_names, md->hdr.isa_xchg),
+				msgid);
+			break;
+		case ISAKMP_NEXT_v2SKF:
+			if (ike->sa.st_v2_msgid_windows.responder.recv_frags == 0) {
+				llog_sa(RC_LOG, ike,
+					"%s request fragment has duplicate Message ID %jd but original was not fragmented; message dropped",
+					enum_name_short(&ikev2_exchange_names, md->hdr.isa_xchg),
+					msgid);
+				return true;
+			}
+			pexpect(md->chain[ISAKMP_NEXT_v2SKF] == NULL); /* not yet parsed */
 			struct ikev2_skf skf;
 			pb_stream in_pbs = md->message_pbs; /* copy */
 			pb_stream ignored;
@@ -1137,113 +1226,138 @@ static bool is_duplicate_request(struct ike_sa *ike,
 				llog_diag(RC_LOG, ike->sa.st_logger, &d, "%s", "");
 				return true;
 			}
-			fragment = skf.isaskf_number;
-		}
-		if (fragment == 0) {
-			log_state(RC_LOG, &ike->sa,
-				  "received duplicate %s message request (Message ID %jd); retransmitting response",
-				  enum_name_short(&ikev2_exchange_names, md->hdr.isa_xchg),
-				  msgid);
-			send_recorded_v2_message(ike, "ikev2-responder-retransmit",
-						 MESSAGE_RESPONSE);
-		} else if (fragment == 1) {
-			log_state(RC_LOG, &ike->sa,
-				  "received duplicate %s message request (Message ID %jd, fragment %u); retransmitting response",
-				  enum_name_short(&ikev2_exchange_names, md->hdr.isa_xchg),
-				  msgid, fragment);
-			send_recorded_v2_message(ike, "ikev2-responder-retransmt (fragment 1)",
-						 MESSAGE_RESPONSE);
-		} else {
-			dbg_v2_msgid(ike, &ike->sa,
-				     "received duplicate %s message request (Message ID %jd, fragment %u); discarded as not fragment 1",
-				     enum_name_short(&ikev2_exchange_names, md->hdr.isa_xchg),
-				     msgid, fragment);
-		}
-		return true;
-	} else {
-		/* all that is left */
-		pexpect(msgid > ike->sa.st_v2_msgid_windows.responder.sent);
-	}
-
-	/*
-	 * Is something already processing this request?
-	 *
-	 * Processing only starts for real once a responder has
-	 * accumulated all fragments and obtained KEYMAT.
-	 */
-	{
-		struct state *responder = find_v2_sa_by_responder_wip(ike, md->hdr.isa_msgid);
-		/* only a true responder */
-		pexpect(responder == NULL ||
-			responder->st_v2_msgid_wip.responder == msgid);
-		if (responder != NULL) {
-			/* this generates the log message */
-			pexpect(verbose_state_busy(responder));
-			return true;
-		}
-	}
-
-	/*
-	 * The IKE SA responder, having accumulated all the fragments
-	 * for the IKE_AUTH request, is computing the SKEYSEED.  When
-	 * SKEYSEED finishes .st_v2_rfrags is wiped and the Message
-	 * IDs updated to flag that the message as work-in-progress
-	 * (so above check will have succeeded).
-	 */
-	if (state_is_busy(&ike->sa)) {
-		/*
-		 * To keep tests happy, try to output text matching
-		 * verbose_state_busy(); but with some extra detail.
-		 */
-#if 0
-		/*
-		 * XXX: hang onto this code for now - it shows how to
-		 * lightly unpack fragments.  Will be useful when
-		 * fragmentation code is moved out of the state lookup
-		 * code.
-		 */
-		unsigned fragment = 0;
-		if (md->hdr.isa_np == ISAKMP_NEXT_v2SKF) {
-			struct ikev2_skf skf;
-			pb_stream in_pbs = md->message_pbs; /* copy */
-			pb_stream ignored;
-			diag_t d = pbs_in_struct(&skf, &ikev2_skf_desc, &in_pbs, &ignored);
-			if (d != NULL) {
-				llog_diag(RC_LOG, st->st_logger, &d, "%s", "");
+			if (skf.isaskf_total != ike->sa.st_v2_msgid_windows.responder.recv_frags) {
+				dbg_v2_msgid(ike, &ike->sa,
+					     "%s request fragment %u of %u has duplicate Message ID %jd but should have fragment total %u; message dropped",
+					     enum_name_short(&ikev2_exchange_names, md->hdr.isa_xchg),
+					     skf.isaskf_number, skf.isaskf_total, msgid,
+					     ike->sa.st_v2_msgid_windows.responder.recv_frags);
 				return true;
 			}
-			fragment = skf.isaskf_number;
+			if (skf.isaskf_number != 1) {
+				dbg_v2_msgid(ike, &ike->sa,
+					     "%s request fragment %u of %u has duplicate Message ID %jd but is not fragment 1; message dropped",
+					     enum_name_short(&ikev2_exchange_names, md->hdr.isa_xchg),
+					     skf.isaskf_number, skf.isaskf_total, msgid);
+				return true;
+			}
+			llog_sa(RC_LOG, ike,
+				"%s request fragment %u of %u has duplicate Message ID %jd; retransmitting response",
+				enum_name_short(&ikev2_exchange_names, md->hdr.isa_xchg),
+				skf.isaskf_number, skf.isaskf_total, msgid);
+			break;
+		default:
+			/* until there's evidence that this is valid */
+			llog_sa(RC_LOG, ike,
+				"%s request has duplicate Message ID %jd but does not start with SK or SKF payload; message dropped",
+				enum_name_short(&ikev2_exchange_names, md->hdr.isa_xchg),
+				msgid);
+			return true;
 		}
-		if (fragment == 0) {
-			log_state(RC_LOG, &ike->sa,
-				  "discarding packet received during asynchronous work (DNS or crypto) in %s",
-				  ike->sa.st_state->name);
-		} else if (fragment == 1) {
-			log_state(RC_LOG, &ike->sa,
-				  "discarding fragments received during asynchronous work (DNS or crypto) in %s",
-				  ike->sa.st_state->name);
-		} else {
-			dbg_v2_msgid(ike, &ike->sa,
-				     "discarding fragment %u received during asynchronous work (DNS or crypto) in %s",
-				     fragment, ike->sa.st_state->name);
-		}
-#else
-		log_state(RC_LOG, &ike->sa,
-			  "discarding packet received during asynchronous work (DNS or crypto) in %s",
-			  ike->sa.st_state->name);
-#endif
+		send_recorded_v2_message(ike, "ikev2-responder-retransmit",
+					 MESSAGE_RESPONSE);
 		return true;
 	}
 
+	/* all that is left */
+	pexpect(msgid > ike->sa.st_v2_msgid_windows.responder.sent);
+
+	/*
+	 * Is the secured IKE SA responder already working on this
+	 * secured exchange request?
+	 *
+	 * (remember, this code path is only for secured exchanges,
+	 * IKE_SA_INIT goes elsewhere)
+	 *
+	 * The IKE SA responder only starts working on the message
+	 * (setting wip.responder) when both:
+	 *
+	 * - the IKE SA's keying material (SKEYSEED) has been computed
+	 * - the message successfully decrypts
+	 *
+	 */
+	if (ike->sa.st_v2_msgid_windows.responder.recv_wip == msgid) {
+		/* this generates the log message */
+		pexpect(verbose_state_busy(&ike->sa));
+		return true;
+	}
+
+	/*
+	 * If the message is not a "duplicate", then what is it?
+	 */
+
 	struct v2_incoming_fragments *frags = ike->sa.st_v2_incoming[MESSAGE_REQUEST];
-	if (frags != NULL) {
+	if (ike->sa.st_offloaded_task_in_background) {
+		/*
+		 * The IKE SA responder is in the twilight zone:
+		 *
+		 *   Even though the responder has received an
+		 *   IKE_AUTH message (or fragment), it hasn't started
+		 *   processing it, and isn't considered "busy".  It
+		 *   needs SKEYSEED to do that.
+		 *
+		 * Further down:
+		 *
+		 * - this message is unpacked locating SK/SKF payload
+		 * - checked to see if there's a transition
+		 * - passed to process_v2_request_no_skeyseed() which
+		 *   may decide to save it
+		 */
+		pexpect(ike->sa.st_state->kind == STATE_V2_PARENT_R1);
+		pexpect(!ike->sa.hidden_variables.st_skeyid_calculated);
+		if (pexpect(frags != NULL)) {
+			pexpect(/* single message */
+				(frags->total == 0 && frags->md != NULL) ||
+				/* multiple fragments */
+				(frags->total >= 1 && frags->count <= frags->total));
+		}
+		dbg_v2_msgid(ike, &ike->sa,
+			     "not a duplicate - responder is accumulating encrypted fragments for message with request %jd (SKEYSEED is being computed)",
+			     msgid);
+	} else if (!ike->sa.hidden_variables.st_skeyid_calculated) {
+		/*
+		 * The IKE SA responder is standing at the gateway to
+		 * the twilight zone (see above).
+		 *
+		 * Same as above, however ...
+		 *
+		 * This time, process_v2_request_no_skeyseed() also
+		 * decides if the twilight zone should even be entered
+		 * (SKEYSEED started).
+		 */
+		pexpect(ike->sa.st_state->kind == STATE_V2_PARENT_R1);
+		dbg_v2_msgid(ike, &ike->sa,
+			     "not a duplicate - message request %jd is new (SKEYSEED still needs to be computed)",
+			     msgid);
+	} else if (frags != NULL) {
+		/*
+		 * A fragment and SKEYSEED is available.
+		 *
+		 * The code below will:
+		 *
+		 * - unpack the message to find SK/SKF
+		 * - decrypt and accumulate fragments
+		 *
+		 * Only once the entire message has been accumulated
+		 * will the code below start processing it.
+		 */
+		pexpect(ike->sa.hidden_variables.st_skeyid_calculated);
 		pexpect(frags->count < frags->total);
 		dbg_v2_msgid(ike, &ike->sa,
-			     "not a duplicate - responder is accumulating fragments for message request %jd",
+			     "not a duplicate - responder is accumulating decrypted fragments for message request %jd (SKEYSEED is known)",
 			     msgid);
 	} else {
+		/*
+		 * A simple message and SKEYSEED is available.
+		 *
+		 * The code below will unpack the, and decrypt the
+		 * message and then, if acceptable, start processing
+		 * it.  If it turns out to be a fragment then it will
+		 * start accumulating them.
+		 */
+		pexpect(ike->sa.hidden_variables.st_skeyid_calculated);
 		dbg_v2_msgid(ike, &ike->sa,
-			     "not a duplicate - message request %jd is new",
+			     "not a duplicate - message request %jd is new (SKEYSEED is known)",
 			     msgid);
 	}
 
@@ -1384,36 +1498,39 @@ static bool is_duplicate_response(struct ike_sa *ike,
  * If all goes well, this routine eventually calls a state-specific
  * transition function.
  *
- * This routine will not release_any_md(mdp).  It is expected that its
- * caller will do this.  In fact, it will zap *mdp to NULL if it thinks
- * **mdp should not be freed.  So the caller should be prepared for
- * *mdp being set to NULL.
+ * This routine will not md_delref(mdp).
  *
  * Start by looking for (or creating) the IKE SA responsible for the
  * IKE SPIs group .....
  */
 
-static void ike_process_packet(struct msg_digest *mdp, struct ike_sa *ike);
-
 void ikev2_process_packet(struct msg_digest *md)
 {
-	/* Look for an state that matches the various things we know:
+	/*
+	 * Caller did their job?
 	 *
-	 * 1) exchange type received?
-	 * 2) is it initiator or not?
+	 * Message role is determined by 1 bit, so one of these must
+	 * be tree.
 	 */
-	const enum isakmp_xchg_type ix = md->hdr.isa_xchg;
+	passert(md != NULL);
+	passert(hdr_ike_version(&md->hdr) == IKEv2);
+	passert(v2_msg_role(md) == MESSAGE_REQUEST ||
+		v2_msg_role(md) == MESSAGE_RESPONSE);
 
 	/*
-	 * If the IKE SA initiator sent the message then this end is
-	 * looking for the IKE SA responder (and vice versa).
+	 * If the IKE SA initiator (IKE_I) sent the message then this
+	 * end is looking for the IKE SA responder (and vice versa).
 	 */
-	enum sa_role expected_local_ike_role = (md->hdr.isa_flags & ISAKMP_FLAGS_v2_IKE_I) ? SA_RESPONDER : SA_INITIATOR;
+	enum sa_role expected_local_ike_role =
+		(md->hdr.isa_flags & ISAKMP_FLAGS_v2_IKE_I) ? SA_RESPONDER :
+		SA_INITIATOR;
 
 	/*
 	 * Dump what the message says, once a state has been found
 	 * this can be checked against what is.
 	 */
+
+	const enum isakmp_xchg_type ix = md->hdr.isa_xchg;
 	LSWDBGP(DBG_BASE, buf) {
 		switch (expected_local_ike_role) {
 		case SA_RESPONDER:
@@ -1440,22 +1557,24 @@ void ikev2_process_packet(struct msg_digest *md)
 	}
 
 	/*
-	 * If the message is a new IKE_SA_INIT request (or previously
-	 * discarded request due to cookies) then there is no IKE SA,
-	 * and no point trying to use the state machinery.
+	 * Handle the unprotected IKE_SA_INIT exchange.
 	 *
-	 * If the message is an IKE_SA_INIT response, then there might
-	 * be an IKE SA; but the number of checks required means that
-	 * it is also a good idea to just avoid the state machinery.
+	 * Unlike for later exchanges (which requires an existing
+	 * secured IKE SA), the code processing an unsecured
+	 * IKE_SA_INIT message may never need, create, or search for
+	 * an IKE SA; and when it does it uses a specalized lookup.
+	 *
+	 * For instance, when a cookie is required, a message with no
+	 * cookie is rejected before the IKE SA is created.
+	 *
+	 * Hence, the unprotected IKE_SA_INIT exchange is given its
+	 * own separate code path.
 	 */
 
 	if (ix == ISAKMP_v2_IKE_SA_INIT) {
 		process_v2_IKE_SA_INIT(md);
 		return;
 	}
-
-	passert(v2_msg_role(md) == MESSAGE_REQUEST ||
-		v2_msg_role(md) == MESSAGE_RESPONSE);
 
 	/*
 	 * Find the IKE SA with matching SPIs.
@@ -1467,18 +1586,12 @@ void ikev2_process_packet(struct msg_digest *md)
 	struct ike_sa *ike = find_v2_ike_sa(&md->hdr.isa_ike_spis,
 					    expected_local_ike_role);
 	if (ike == NULL) {
-		esb_buf ixb;
-		rate_log(md, "%s message %s has no corresponding IKE SA",
-			 enum_show_short(&ikev2_exchange_names, ix, &ixb),
+		enum_buf ixb;
+		rate_log(md, "%s %s has no corresponding IKE SA; message dropped",
+			 str_enum_short(&ikev2_exchange_names, ix, &ixb),
 			 v2_msg_role(md) == MESSAGE_REQUEST ? "request" : "response");
 		return;
 	}
-
-	/*
-	 * There's at least an IKE SA, and possibly ST willing to
-	 * process the message.
-	 */
-	passert(ike != NULL);
 
 	/*
 	 * Re-check ST's IKE SA's role against the I(Initiator) flag
@@ -1491,49 +1604,172 @@ void ikev2_process_packet(struct msg_digest *md)
 	}
 
 	/*
+	 * Since the IKE_SA_INIT exchanges have been excluded, the
+	 * only acceptable option is a protected exchange (has SK or
+	 * SKF) using a secured IKE SA.
+	 *
+	 * Narrow things further by ensuring that the IKE SA is,
+	 * indeed, secured.
+	 *
+	 * An attacker sending a non IKE_SA_INIT response to an
+	 * IKE_SA_INIT request, for instance, would tickle this code
+	 * path.
+	 */
+	if (!ike->sa.st_state->v2.secured) {
+		enum_buf ixb;
+		/* there's no rate_llog() */
+		rate_log(md, "IKE SA "PRI_SO" for %s %s has not been secured; message dropped",
+			 ike->sa.st_serialno,
+			 str_enum_short(&ikev2_exchange_names, ix, &ixb),
+			 v2_msg_role(md) == MESSAGE_REQUEST ? "request" : "response");
+		return;
+	}
+
+	/*
 	 * Since there's an IKE SA start billing and logging against
 	 * it.
 	 */
 	statetime_t start = statetime_backdate(&ike->sa, &md->md_inception);
-	ike_process_packet(md, ike);
+	process_packet_with_secured_ike_sa(md, ike);
 	statetime_stop(&start, "%s()", __func__);
 }
 
 /*
- * The IKE SA for the message has been found (or created).  Continue
- * verification, and identify the state (ST) that the message should
- * be sent to.
+ * Payload decrypted and integrity was ok but contents weren't valid.
+ * Either because the secured payload didn't unpack, or the contents
+ * of the unpacked secured weren't recognized (didn't match any state
+ * transition).
+ *
+ * XXX: According to "2.21.2.  Error Handling in IKE_AUTH" and
+ * "2.21.3.  Error Handling after IKE SA is Authenticated" this should
+ * be fatal, killing the IKE SA.  Oops.
+ *
+ * Since there's no state transition to complete, find one vaguely
+ * plausible, and then complete it with a fatal error, triggering the
+ * delete of the IKE family.
+ *
+ * This is largely astetic.  It could use the first transition but
+ * often a later transition reads better.  Perhaps the last transition
+ * since, presumably, that is the most generic?
+ *
+ * XXX: the transition should match the exchange, the below probably
+ * gets that wrong?
  */
 
-static void ike_process_packet(struct msg_digest *md, struct ike_sa *ike)
+static void complete_protected_but_fatal_exchange(struct ike_sa *ike, struct msg_digest *md,
+						  v2_notification_t n, chunk_t *data)
 {
+	/*
+	 * First find a transition to fail.
+	 */
+	passert(md != NULL);
+	const struct v2_state_transition *transition;
+	const struct finite_state *state = ike->sa.st_state;
+	switch (state->kind) {
+	case STATE_V2_PARENT_R1:
+		/*
+		 * Responding to either an IKE_INTERMEDIATE or
+		 * IKE_AUTH request.
+		 */
+		pexpect(state->nr_transitions == 2);
+		if (md->hdr.isa_xchg == ISAKMP_v2_IKE_INTERMEDIATE) {
+			transition = &state->v2.transitions[0];
+			pexpect(transition->recv_type == ISAKMP_v2_IKE_INTERMEDIATE);
+			pexpect(transition->next_state == STATE_V2_PARENT_R1);
+		} else {
+			transition = &state->v2.transitions[1];
+			pexpect(transition->recv_type == ISAKMP_v2_IKE_AUTH);
+			pexpect(transition->next_state == STATE_V2_ESTABLISHED_IKE_SA);
+		}
+		pexpect(transition->state == STATE_V2_PARENT_R1);
+		break;
+	case STATE_V2_PARENT_I2:
+	{
+		/*
+		 * Receiving IKE_AUTH response: it is buried deep
+		 * down; would adding an extra transition that always
+		 * matches be better?
+		 */
+		unsigned transition_nr = 1;
+		pexpect(state->nr_transitions > transition_nr);
+		transition = &state->v2.transitions[transition_nr];
+		pexpect(transition->state == STATE_V2_PARENT_I2);
+		pexpect(transition->next_state == STATE_V2_ESTABLISHED_IKE_SA);
+		break;
+	}
+	default:
+		if (/*pexpect*/(state->nr_transitions > 0)) {
+			transition = &state->v2.transitions[state->nr_transitions - 1];
+		} else {
+			static const struct v2_state_transition undefined_transition = {
+				.story = "suspect message",
+				.state = STATE_UNDEFINED,
+				.next_state = STATE_UNDEFINED,
+			};
+			transition = &undefined_transition;
+		}
+		break;
+	}
+	/*pexpect(st->st_v2_transition == NULL);*/
+	set_v2_transition(&ike->sa, transition, HERE);
+
+	/*
+	 * Now send a secured response, and fail the transition.
+	 */
+	switch (v2_msg_role(md)) {
+	case MESSAGE_REQUEST:
+		/*
+		 * Send back a secured error response.  Need to first
+		 * put the IKE SA into responder mode.
+		 */
+		v2_msgid_start_responder(ike, md);
+		record_v2N_response(ike->sa.st_logger, ike, md,
+				    n, data, ENCRYPTED_PAYLOAD);
+		break;
+	case MESSAGE_RESPONSE:
+		/*
+		 * Can't respond so kill the IKE SA - the
+		 * secured message contained crap so there's
+		 * little that can be done.
+		 */
+		break;
+	default:
+		bad_case(v2_msg_role(md));
+	}
+	complete_v2_state_transition(&ike->sa, md, STF_FATAL);
+}
+
+/*
+ * A secured IKE SA for the message has been found (the message also
+ * needs to be protected, but that has yet to be confirmed).
+ *
+ * First though filter, use the Message ID to filter out duplicates.
+ */
+
+static void process_packet_with_secured_ike_sa(struct msg_digest *md, struct ike_sa *ike)
+{
+	passert(ike->sa.st_state->v2.secured);
+	passert(md->hdr.isa_xchg != ISAKMP_v2_IKE_SA_INIT);
+
 	/*
 	 * Deal with duplicate messages and busy states.
 	 */
-	struct state *st;
+	struct state *st; /* set below */
 	switch (v2_msg_role(md)) {
 	case MESSAGE_REQUEST:
 		/*
 		 * The IKE SA always processes requests.
-		 *
-		 * XXX: except further down where the code creates a
-		 * new state when CREATE_CHILD_SA and switches to
-		 * that.
-		 *
-		 * The other quirk is with fragments; but the only
-		 * case that matters it when the IKE SA accumulating
-		 * them.
 		 */
 		if (md->fake_clone) {
 			log_state(RC_LOG, &ike->sa, "IMPAIR: processing a fake (cloned) message");
 		}
 		/*
-		 * Is this duplicate?
+		 * Based on the Message ID, is this a true duplicate?
 		 *
 		 * If MD is a fragment then it isn't considered a
 		 * duplicate.
 		 */
-		if (is_duplicate_request(ike, md)) {
+		if (is_duplicate_request_msgid(ike, md)) {
 			return;
 		}
 		st = &ike->sa;
@@ -1545,8 +1781,8 @@ static void ike_process_packet(struct msg_digest *md, struct ike_sa *ike)
 		 * exchange (sent that request).
 		 *
 		 * If the response is a fragment then ST will be
-		 * non-NULL; is_duplicate_state() gets to figure out
-		 * if the fragments are complete or need to wait
+		 * non-NULL; is_duplicate_response() gets to figure
+		 * out if the fragments are complete or need to wait
 		 * longer.
 		 */
 		st = find_v2_sa_by_initiator_wip(ike, md->hdr.isa_msgid);
@@ -1561,26 +1797,21 @@ static void ike_process_packet(struct msg_digest *md, struct ike_sa *ike)
 	default:
 		bad_case(v2_msg_role(md));
 	}
-
-	/*
-	 * Now that the state that is to process the message has been
-	 * selected, switch logging to it.
-	 *
-	 * XXX: why the need to constantly pick a single winner and
-	 * switch to it?  Because tests expect messages to be logged
-	 * against a specific state.  It would be better of that code
-	 * specified that state as a parameter.
-	 */
 	passert(st != NULL);
-	/* XXX: debug-logging this is redundant */
 
 	/*
-	 * Have a state an and IKE SA, time to decode the payloads.
+	 * Is the message protected, or at least looks to be protected
+	 * (i.e., does it have an SK or SKF payload).
+	 *
+	 * Because there can be other payloads before SK or SKF, the
+	 * only way to truly confirm this is to unpack the all the
+	 * payload headers.
+	 *
+	 * Remember, the unprotected IKE_SA_INIT exchange was excluded
+	 * earlier, and the IKE SA is confirmed as secure.
 	 */
 	dbg("unpacking clear payload");
 	passert(!md->message_payloads.parsed);
-	pexpect(v2_msg_role(md) == MESSAGE_RESPONSE ||
-		md->hdr.isa_xchg != ISAKMP_v2_IKE_SA_INIT);
 	md->message_payloads =
 		ikev2_decode_payloads(ike->sa.st_logger, md,
 				      &md->message_pbs,
@@ -1592,479 +1823,183 @@ static void ike_process_packet(struct msg_digest *md, struct ike_sa *ike)
 		 * when dealing with cookies so here, there's zero
 		 * reason to respond.
 		 *
-		 * decode calls packet code and that logs errors on
+		 * already logged:
+		 *
+		 * Decode calls packet code and that logs errors on
 		 * the spot
 		 */
-		/* already logged */
 		return;
 	}
 
-	ikev2_process_state_packet(ike, st, md);
-}
-
-/*
- * XXX: Hack to find the transition that would have been run if the
- * packet was ok, so it can be 'failed'.
- *
- * This is largely astetic.  It could use the first transition but
- * often a later transition reads better.  Perhaps the last transition
- * since, presumably, that is the most generic?
- */
-
-static void hack_error_transition(struct state *st, struct msg_digest *md)
-{
-	passert(md != NULL);
-	const struct v2_state_transition *transition;
-	const struct finite_state *state = st->st_state;
-	switch (state->kind) {
-	case STATE_V2_PARENT_R1:
-		/*
-		 * Responding to either an IKE_INTERMEDIATE or
-		 * IKE_AUTH request: look for the NOSKEYSEED
-		 * transitions (and prefer IKE_AUTH).
-		 *
-		 * Once SKEYSEED is off-loaded and STATE_V2_PARENT_I1 has
-		 * only one (ok, two) transition, this is no longer a
-		 * hack.
-		 */
-		pexpect(state->nr_transitions == 4);
-		if (md->hdr.isa_xchg == ISAKMP_v2_IKE_INTERMEDIATE) {
-			transition = &state->v2_transitions[2];
-			pexpect(transition->recv_type == ISAKMP_v2_IKE_INTERMEDIATE);
-			pexpect(transition->next_state == STATE_V2_PARENT_R1);
-		} else {
-			transition = &state->v2_transitions[3];
-			pexpect(transition->recv_type == ISAKMP_v2_IKE_AUTH);
-			pexpect(transition->next_state == STATE_V2_ESTABLISHED_IKE_SA);
-		}
-		pexpect((transition->flags & SMF2_NO_SKEYSEED) == 0);
-		pexpect(transition->state == STATE_V2_PARENT_R1);
-		break;
-	case STATE_V2_PARENT_I2:
-	{
-		/*
-		 * Receiving IKE_AUTH response: it is buried deep
-		 * down; would adding an extra transition that always
-		 * matches be better?
-		 */
-		unsigned transition_nr = 1;
-		pexpect(state->nr_transitions > transition_nr);
-		transition = &state->v2_transitions[transition_nr];
-		pexpect(transition->state == STATE_V2_PARENT_I2);
-		pexpect(transition->next_state == STATE_V2_ESTABLISHED_IKE_SA);
-		break;
+	/*
+	 * Using the (in theory) protected but not encrypted parts of
+	 * the message, weed out anything that isn't at least vaguely
+	 * plausible:
+	 *
+	 * - if the IKE SA isn't protecting exchanges then this will
+         *   reject everything
+	 *
+	 *   IKE_SA_INIT was handled earlier, all further exchanges
+	 *   are protected.
+	 *
+	 * - if the IKE SA is protecting exchanges then this will
+         *   reject any message that doesn't contain an SK or SKF
+         *   payload
+	 *
+	 *   Any transition from a secured state must invole a
+	 *   protected payload.
+	 *
+	 * XXX:
+	 *
+	 * If the message is valid then state's transition's will be
+	 * scanned twice: first here and then, further down, when
+	 * looking for the real transition.  Fortunately we're talking
+	 * about at most 7 transitions and, in this case, a relatively
+	 * cheap compare (the old code scanned all transitions).
+	 */
+	if (!sniff_v2_state_transition(st->st_logger, st->st_state, md)) {
+		/* already logged */
+		/* drop packet on the floor */
+		return;
 	}
-	default:
-		if (/*pexpect*/(state->nr_transitions > 0)) {
-			transition = &state->v2_transitions[state->nr_transitions - 1];
-		} else {
-			static const struct v2_state_transition undefined_transition = {
-				.story = "suspect message",
-				.state = STATE_UNDEFINED,
-				.next_state = STATE_UNDEFINED,
-			};
-			transition = &undefined_transition;
-		}
-		break;
-	}
-	/*pexpect(st->st_v2_transition == NULL);*/
-	st->st_v2_transition = transition;
-}
-
-/*
- * The SA the message is intended for has also been identified.
- * Continue ...
- *
- * XXX: Well except for a CREATE_CHILD_SA request where, after further
- * processing the SA may get created.  Should this message instead be
- * sent to the IKE SA, which can then create a WIP child?
- */
-
-void ikev2_process_state_packet(struct ike_sa *ike, struct state *st,
-				struct msg_digest *md)
-{
-	passert(ike != NULL);
-	passert(st != NULL);
 
 	/*
-	 * There is no "struct state" object if-and-only-if we're
-	 * responding to a shiny new SA_INIT message.  The start-state
-	 * transition will (probably) create the object.
-	 *
-	 * But what about when pluto, as the initial responder, is
-	 * fending of an attack attack by sending back and requiring
-	 * cookies - won't the cookie need a "struct state"?
-	 * According to the RFC: no.  Instead a small table of
-	 * constants can be used to generate cookies on the fly.
+	 * The message looks protected, only step left is to validate
+	 * the message.
 	 */
-	const struct finite_state *from_state = st->st_state;
-	dbg("#%lu in state %s: %s", st->st_serialno,
-	    from_state->short_name, from_state->story);
+	passert(ike->sa.st_state->v2.secured);
+	passert(md != NULL);
+	passert(!md->encrypted_payloads.parsed);
+	passert(md->message_payloads.present & (P(SK) | P(SKF)));
 
-	struct ikev2_payload_errors message_payload_status = { .bad = false };
-	struct ikev2_payload_errors encrypted_payload_status = { .bad = false };
+	/*
+	 * If the SKEYSEED is missing, compute it now (unless, of
+	 * course, it is already being computed in the background).
+	 *
+	 * If necessary, this code will also accumulate unvalidated
+	 * fragments / messages.
+	 */
+	if (!ike->sa.hidden_variables.st_skeyid_calculated) {
+		process_v2_request_no_skeyseed(ike, md);
+		return;
+	}
 
+	/*
+	 * Decrypt the message, verifying the protection.
+	 *
+	 * For fragments, also accumulate them (they are encrypted as
+	 * they arrive), and once all are present, reassemble them.
+	 *
+	 * PROTECTED_MD will need to be released by this function (MD
+	 * is released by the caller).
+	 */
+	passert(ike->sa.hidden_variables.st_skeyid_calculated);
+	struct msg_digest *protected_md; /* MUST md_delref() */
+	switch (md->message_payloads.present & (P(SK) | P(SKF))) {
+	case P(SKF):
+		switch (collect_v2_incoming_fragment(ike, md)) {
+		case FRAGMENT_IGNORED:
+			return;
+		case FRAGMENTS_MISSING:
+			dbg("waiting for more fragments");
+			return;
+		case FRAGMENTS_COMPLETE:
+			break;
+		}
+		/*
+		 * Replace MD with a message constructed starting with
+		 * fragment 1 (which also contains unencrypted
+		 * payloads).
+		 */
+		struct v2_incoming_fragments **frags = &ike->sa.st_v2_incoming[v2_msg_role(md)];
+		protected_md = reassemble_v2_incoming_fragments(frags);
+		break;
+	case P(SK):
+		if (!ikev2_decrypt_msg(ike, md)) {
+			llog_sa(RC_LOG, ike,
+				"encrypted payload seems to be corrupt; dropping packet");
+			/* Secure exchange: NEVER EVER RESPOND */
+			return;
+		}
+		protected_md = md_addref(md);
+		break;
+	default:
+		/* packet decode should have rejected this */
+		llog_pexpect(ike->sa.st_logger, HERE,
+			     "message contains both SK and SKF payloads");
+		return;
+	}
+
+	process_protected_v2_message(ike, st, protected_md);
+	md_delref(&protected_md);
+}
+
+void process_protected_v2_message(struct ike_sa *ike, struct state *st, struct msg_digest *md)
+{
 	const enum isakmp_xchg_type ix = md->hdr.isa_xchg;
 
 	/*
-	 * XXX: Unlike find_v2_state_transition(), the below scans
-	 * every single state transition and then, in the case of a
-	 * CREATE_CHILD_SA, ignores the "from" state.
+	 * The message successfully decrypted and passed integrity
+	 * protected so definitely sent by the other end of the
+	 * secured IKE SA channel.
 	 *
-	 * XXX: Unlike find_v2_state_transition(), this code detects
-	 * and decrypts packets and fragments in the middle of the
-	 * lookup.  Being more aggressive with decrypting fragments
-	 * will likely force that logic to be moved to before this
-	 * lookup.
+	 * However, for IKE_AUTH (and an INFORMATIONAL exchange
+	 * immediately following IKE_AUTH be due to failed
+	 * authentication), the other end hasn't yet been
+	 * authenticated so the secured contents can't always be
+	 * trusted.
+	 *
+	 * If there's something wrong with the message contents, then
+	 * the IKE SA gets abandoned, but a new new one may be
+	 * initiated.
+	 *
+	 * See "2.21.2.  Error Handling in IKE_AUTH"
+	 * and "2.21.3.  Error Handling after IKE SA is Authenticated".
+	 *
+	 * For UNSUPPORTED_CRITICAL_PAYLOAD, while the RFC clearly
+	 * states that for the initial exchanges and an INFORMATIONAL
+	 * exchange immediately following, the notification causes a
+	 * delete, it says nothing for exchanges that follow.
+	 *
+	 * For moment treat it the same.  Given the PAYLOAD ID that
+	 * should identify the problem isn't being returned this is
+	 * the least of our problems.
 	 */
-
-	const struct v2_state_transition *svm;
-	for (svm = v2_state_transition_table; svm->state != STATE_IKEv2_ROOF;
-	     svm++) {
-
-		/*
-		 * Does the message match the state transition?
-		 */
-		if (svm->recv_type != ix) {
-			continue;
-		}
-		if (svm->recv_role != v2_msg_role(md)) {
-			continue;
-		}
-
-		/*
-		 * Does the from state match the SA's current state?
-		 *
-		 * XXX: Eventually this part won't be needed as each
-		 * state will have its own list of transitions.  See
-		 * find_v2_state_transition() which is currently only
-		 * used by IKES_SA_INIT.
-		 *
-		 * Unfortunately ...
-		 *
-		 * For CREATE_CHILD_SA, the responder ignores the
-		 * .from_state and instead applies some other magic
-		 * (the .from_state ends up being used when creating
-		 * the Child SA).
-		 */
-		if (ix == ISAKMP_v2_CREATE_CHILD_SA &&
-		    /* matched above */ svm->recv_role == MESSAGE_REQUEST) {
-			dbg("potential CREATE_CHILD_SA responder stumbling through to process_v2_child_ix()");
-		} else if (svm->state != from_state->kind) {
-			continue;
-		}
-
-		/*
-		 * Check the message payloads are as expected.
-		 */
-		pexpect(md->message_payloads.parsed);
-		struct ikev2_payload_errors message_payload_errors
-			= ikev2_verify_payloads(md, &md->message_payloads,
-						&svm->message_payloads);
-		if (message_payload_errors.bad) {
-			/* Save this failure for later logging. */
-			message_payload_status = message_payload_errors;
-			continue;
-		}
-
-		/*
-		 * If there is no SK (or SKF) payload then checking is
-		 * complete and things have matched.
-		 *
-		 * (.seen&(P(SK)|P(SKF))!=0 is equivalent.
-		 */
-		if (!(svm->message_payloads.required & P(SK))) {
-			break;
-		}
-
-		/*
-		 * Since the encrypted payload appears plausible, deal
-		 * with fragmentation.
-		 */
-		if (!md->encrypted_payloads.parsed) {
-			/*
-			 * Deal with fragmentation.  The function
-			 * returns FALSE either when there are more
-			 * fragments, the fragment is corrupt, the
-			 * fragment is a duplicate, or the fragment
-			 * count changed (it also drops all
-			 * fragments).  Either way stop processing.
-			 *
-			 * Only upon _first_ arrival of the last
-			 * fragment, does the function return TRUE.
-			 * The the processing flow below can then
-			 * continue to the SKEYSEED check.
-			 *
-			 * However, if SKEYSEED (g^{xy}) needed to be
-			 * computed then this code will be re-entered
-			 * with all fragments present (so "the"
-			 * function should not be called).
-			 */
-			struct v2_incoming_fragments *frags =
-				ike->sa.st_v2_incoming[v2_msg_role(md)];
-			bool have_all_fragments =
-				(frags != NULL && frags->count == frags->total);
-			/*
-			 * XXX: Because fragments are only checked
-			 * all-at-once after they have all arrived, a
-			 * single corrupt fragment will cause all
-			 * fragments being thrown away, and the entire
-			 * process re-start (Is this tested?)
-			 *
-			 * XXX: This code should instead check
-			 * fragments as they arrive.  That means
-			 * kicking off the g^{xy} calculation in the
-			 * background (if it were in the foreground,
-			 * the fragments would be dropped).  Later.
-			 */
-			if (md->message_payloads.present & P(SKF)) {
-				if (have_all_fragments) {
-					dbg("already have all fragments, skipping fragment collection");
-				} else if (!ikev2_collect_fragment(md, ike)) {
-					return;
-				}
-			}
-			/*
-			 * For this state transition, does it only
-			 * apply when there's no SKEYSEED?  If so, and
-			 * SKEYSEED is missing, then things match; else
-			 * things can't match.
-			 */
-			if (svm->flags & SMF2_NO_SKEYSEED) {
-				if (ike->sa.hidden_variables.st_skeyid_calculated) {
-					continue;
-				} else {
-					break;
-				}
-			}
-			/*
-			 * XXX: Shouldn't reach this point without
-			 * SKEYSEED so bail if somehow that hasn't
-			 * happened.  No point in even calling
-			 * ikev2_decrypt_msg() (it will also fail).
-			 *
-			 * Suspect it would be cleaner if the state
-			 * machine included an explicit SMF2_SKEYSEED
-			 * flag and all states requiring integrity
-			 * were marked with that. Currently P(SK) and
-			 * P(SKF) imply this.
-			 */
-			if (!pexpect(ike->sa.hidden_variables.st_skeyid_calculated)) {
-				return;
-			}
-			/*
-			 * Decrypt the packet, checking it for
-			 * integrity.  Anything lacking integrity is
-			 * dropped.
-			 */
-			if (!ikev2_decrypt_msg(ike, md)) {
-				log_state(RC_LOG, &ike->sa,
-					  "encrypted payload seems to be corrupt; dropping packet");
-				return;
-			}
-			/*
-			 * The message is protected - the integrity
-			 * check passed - so it was definitely sent by
-			 * the other end of the secured IKE SA.
-			 *
-			 * However, for an AUTH packet, the other end
-			 * hasn't yet been authenticated (and an
-			 * INFORMATIONAL exchange immediately
-			 * following AUTH be due to failed
-			 * authentication).
-			 *
-			 * If there's something wrong with the message
-			 * contents, then the IKE SA gets abandoned,
-			 * but a new new one may be initiated.
-			 *
-			 * See "2.21.2.  Error Handling in IKE_AUTH"
-			 * and "2.21.3.  Error Handling after IKE SA
-			 * is Authenticated".
-			 *
-			 * For UNSUPPORTED_CRITICAL_PAYLOAD, while the
-			 * RFC clearly states that for the initial
-			 * exchanges and an INFORMATIONAL exchange
-			 * immediately following, the notification
-			 * causes a delete, it says nothing for
-			 * exchanges that follow.
-			 *
-			 * For moment treat it the same.  Given the
-			 * PAYLOAD ID that should identify the problem
-			 * isn't being returned this is the least of
-			 * our problems.
-			 */
-			struct payload_digest *sk = md->chain[ISAKMP_NEXT_v2SK];
-			md->encrypted_payloads = ikev2_decode_payloads(ike->sa.st_logger, md, &sk->pbs,
-								       sk->payload.generic.isag_np);
-			if (md->encrypted_payloads.n != v2N_NOTHING_WRONG) {
-				/*
-				 * XXX: Hack to get the
-				 * transition that would have
-				 * been run so it can be
-				 * 'failed'.
-				 */
-				hack_error_transition(st, md);
-				switch (v2_msg_role(md)) {
-				case MESSAGE_REQUEST:
-					/*
-					 * Send back a protected error
-					 * response.  Need to first
-					 * put the IKE SA into
-					 * responder mode.
-					 */
-					v2_msgid_start_responder(ike, st, md);
-					chunk_t data = chunk2(md->encrypted_payloads.data,
-							      md->encrypted_payloads.data_size);
-					record_v2N_response(st->st_logger, ike, md,
-							    md->encrypted_payloads.n, &data,
-							    ENCRYPTED_PAYLOAD);
-					break;
-				case MESSAGE_RESPONSE:
-					/*
-					 * Can't respond so kill the
-					 * IKE SA.  The secured
-					 * message contained crap so
-					 * there's little that can be
-					 * done.
-					 */
-					break;
-				default:
-					bad_case(v2_msg_role(md));
-				}
-				complete_v2_state_transition(st, md, STF_FATAL);
-				return;
-			}
-		} /* else { go ahead } */
-		struct ikev2_payload_errors encrypted_payload_errors
-			= ikev2_verify_payloads(md, &md->encrypted_payloads,
-						&svm->encrypted_payloads);
-		if (encrypted_payload_errors.bad) {
-			/* Save this failure for later logging. */
-			encrypted_payload_status = encrypted_payload_errors;
-			continue;
-		}
-
-		if (svm->state != from_state->kind && ix == ISAKMP_v2_CREATE_CHILD_SA) {
-			/*
-			 * The IKE SA is receiving a CREATE_CHILD_SA
-			 * request.  Unlike STATE_V2_PARENT_R0 (and the
-			 * initial responder) the R0 state isn't
-			 * obvious - rekey IKE SA, rekey CHILD SA, and
-			 * create CHILD SA are all slightly different.
-			 *
-			 * The code deals with this by ignoring the
-			 * from_state, and then later, forcing MD's
-			 * from state to values in the table.
-			 */
-			dbg("state #%lu forced to match CREATE_CHILD_SA from %s->%s by ignoring from state",
-			    st->st_serialno,
-			    finite_states[svm->state]->name,
-			    finite_states[svm->next_state]->name);
-		}
-
-		/* must be the right state machine entry */
-		break;
+	struct payload_digest *sk = md->chain[ISAKMP_NEXT_v2SK];
+	md->encrypted_payloads = ikev2_decode_payloads(ike->sa.st_logger, md, &sk->pbs,
+						       sk->payload.generic.isag_np);
+	if (md->encrypted_payloads.n != v2N_NOTHING_WRONG) {
+		chunk_t data = chunk2(md->encrypted_payloads.data,
+				      md->encrypted_payloads.data_size);
+		complete_protected_but_fatal_exchange(ike, md, md->encrypted_payloads.n, &data);
+		return;
 	}
 
-	dbg("selected state microcode %s", svm->story);
+	/*
+	 * XXX: is SECURED_PAYLOAD_FAILED redundant?  Earlier checks
+	 * that the message payload is valid mean this can only fail
+	 * on the secured payload?
+	 */
+
+	bool secured_payload_failed = false;
+	const struct v2_state_transition *svm =
+		find_v2_state_transition(st->st_logger, st->st_state, md, &secured_payload_failed);
 
 	/* no useful state microcode entry? */
-	if (svm->state == STATE_IKEv2_ROOF) {
+	if (svm == NULL) {
+		/* already logged */
 		/* count all the error notifications */
 		for (struct payload_digest *ntfy = md->chain[ISAKMP_NEXT_v2N];
 		     ntfy != NULL; ntfy = ntfy->next) {
 			pstat(ikev2_recv_notifies_e, ntfy->payload.v2n.isan_type);
 		}
-		/*
-		 * All branches: log error, [complete transition]
-		 * (why), return so first error wins.
-		 */
-		if (message_payload_status.bad) {
-			/*
-			 * A very messed up message - none of the
-			 * state transitions recognized it!.
-			 */
-			log_v2_payload_errors(st->st_logger, md,
-					      &message_payload_status);
-			return;
-		}
-		if (encrypted_payload_status.bad) {
-			/*
-			 * Payload decrypted and integrity was ok but
-			 * contents weren't valid.
-			 *
-			 * XXX: According to "2.21.2.  Error Handling
-			 * in IKE_AUTH" and "2.21.3.  Error Handling
-			 * after IKE SA is Authenticated" this should
-			 * be fatal, killing the IKE SA.  Oops.
-			 *
-			 * XXX: how can one complete a state
-			 * transition on something that was never
-			 * started?  Since this is fatal, the state
-			 * needs to be deleted.
-			 *
-			 * XXX: an alternative would be to treat this
-			 * like some new but as-of-yet not supported
-			 * message combination so just ignore it (but
-			 * update Message IDs).
-			 */
-			log_v2_payload_errors(st->st_logger, md,
-					      &encrypted_payload_status);
-			/*
-			 * XXX: Hack to get the transition
-			 * that would have been run so it can
-			 * be 'failed'.
-			 */
-			hack_error_transition(st, md);
-			switch (v2_msg_role(md)) {
-			case MESSAGE_REQUEST:
-				/*
-				 * Send back a protected error
-				 * response.  Need to first put the
-				 * IKE SA into responder mode.
-				 */
-				v2_msgid_start_responder(ike, st, md);
-				record_v2N_response(st->st_logger, ike, md,
-						    v2N_INVALID_SYNTAX, NULL,
-						    ENCRYPTED_PAYLOAD);
-				break;
-			case MESSAGE_RESPONSE:
-				/*
-				 * Can't respond so kill the IKE SA -
-				 * the secured message contained crap
-				 * so there's little that can be done.
-				 */
-				break;
-			default:
-				bad_case(v2_msg_role(md));
-			}
-			/* XXX: calls delete_state() */
-			complete_v2_state_transition(st, md, STF_FATAL);
-			return;
-		}
-		/*
-		 * Presumably things are pretty messed up.  While
-		 * there might be a state there probably isn't an
-		 * established IKE SA (so don't even consider trying
-		 * to send an encrypted response), for instance:
-		 *
-		 * - instead of an IKE_AUTH request, the initiator
-		 * sends something totally unexpected (such as an
-		 * informational) and things end up here
-		 *
-		 * - when an IKE_AUTH request's IKE SA succeeeds but
-		 * CHILD SA fails (and pluto screws up the IKE SA by
-		 * updating its state but not its Message ID and not
-		 * responding), the re-transmitted IKE_AUTH ends up
-		 * here
-		 *
-		 * If a request, should it send an un-encrypted
-		 * v2N_INVALID_SYNTAX?
-		 */
-		log_state(RC_LOG, &ike->sa, "no useful state microcode entry found for incoming packet");
-		/* "dropping message with no matching microcode" */
+		pexpect(secured_payload_failed);
+		/* XXX: calls delete_state() */
+		complete_protected_but_fatal_exchange(ike, md, v2N_INVALID_SYNTAX, NULL);
 		return;
 	}
+
+	dbg("selected state microcode %s", svm->story);
 
 	if (ix == ISAKMP_v2_CREATE_CHILD_SA) {
 		/*
@@ -2077,28 +2012,6 @@ void ikev2_process_state_packet(struct ike_sa *ike, struct state *st,
 		/* going to switch to child st. before that update parent */
 		if (!LHAS(ike->sa.hidden_variables.st_nat_traversal, NATED_HOST))
 			update_ike_endpoints(ike, md);
-
-		/* bit further processing of create CREATE_CHILD_SA exchange */
-
-		/*
-		 * let's get a child state either new or existing to
-		 * proceed
-		 */
-		struct child_sa *child;
-		if (v2_msg_role(md) == MESSAGE_RESPONSE) {
-			child = pexpect_child_sa(st);
-		} else {
-			pexpect(IS_IKE_SA(st));
-			child = process_v2_child_ix(ike, svm);
-		}
-
-		/*
-		 * Switch to child state (possibly from the same child
-		 * state, see above)
-		 */
-		dbg("forcing ST #%lu to CHILD #%lu.#%lu in FSM processor",
-		    st->st_serialno, ike->sa.st_serialno, child->sa.st_serialno);
-		st = &child->sa;
 	}
 
 	v2_dispatch(ike, st, md, svm);
@@ -2108,18 +2021,14 @@ void v2_dispatch(struct ike_sa *ike, struct state *st,
 		 struct msg_digest *md,
 		 const struct v2_state_transition *svm)
 {
-	md->svm = svm;
+	set_v2_transition(st, svm, HERE);
 
 	/*
 	 * For the responder, update the work-in-progress Message ID
 	 * window (since work has commenced).
-	 *
-	 * Exclude the SKEYSEED calculation - the message has yet to
-	 * be decrypted so true work on the message is yet to comence.
 	 */
-	if (v2_msg_role(md) == MESSAGE_REQUEST &&
-	    !(svm->flags & SMF2_NO_SKEYSEED)) {
-		v2_msgid_start_responder(ike, st, md);
+	if (v2_msg_role(md) == MESSAGE_REQUEST) {
+		v2_msgid_start_responder(ike, md);
 	}
 
 	if (DBGP(DBG_BASE)) {
@@ -2159,7 +2068,7 @@ void v2_dispatch(struct ike_sa *ike, struct state *st,
 	}
 
 	statetime_stop(&start, "processing: %s in %s()", svm->story, __func__);
-	/* our caller with release_any_md(mdp) */
+	/* our caller with md_delref(mdp) */
 }
 
 /*
@@ -2243,29 +2152,30 @@ void ikev2_log_parentSA(const struct state *st)
 	}
 }
 
-static void ikev2_child_emancipate(struct ike_sa *from, struct child_sa *to,
-				   const struct v2_state_transition *transition)
+void ikev2_child_emancipate(struct ike_sa *old_ike, struct child_sa *new_ike)
 {
 	/* initialize the the new IKE SA. reset and message ID */
-	to->sa.st_clonedfrom = SOS_NOBODY;
-	v2_msgid_init_ike(pexpect_ike_sa(&to->sa));
+	new_ike->sa.st_clonedfrom = SOS_NOBODY;
+	v2_msgid_init_ike(pexpect_ike_sa(&new_ike->sa));
 
 	/* Switch to the new IKE SPIs */
-	to->sa.st_ike_spis = to->sa.st_ike_rekey_spis;
-	rehash_state_cookies_in_db(&to->sa);
+	new_ike->sa.st_ike_spis = new_ike->sa.st_ike_rekey_spis;
+	rehash_state_cookies_in_db(&new_ike->sa);
 
-	/* TO has correct IKE_SPI so can migrate */
-	v2_migrate_children(from, to);
+	dbg("NEW_IKE has updated IKE_SPIs, migrate children");
+	v2_migrate_children(old_ike, new_ike);
 
 	dbg("moving over any pending requests");
-	v2_msgid_migrate_queue(from, to);
+	v2_msgid_migrate_queue(old_ike, new_ike);
+
+	/* complete the state transition */
+	change_state(&new_ike->sa, STATE_V2_ESTABLISHED_IKE_SA);
 
 	/* child is now a parent */
-	ikev2_ike_sa_established(pexpect_ike_sa(&to->sa),
-				 transition, transition->next_state);
+	v2_ike_sa_established(pexpect_ike_sa(&new_ike->sa));
 }
 
-static void jam_v2_ike_details(struct jambuf *buf, struct state *st)
+void jam_v2_ike_details(struct jambuf *buf, struct state *st)
 {
 	jam_parent_sa_details(buf, st);
 }
@@ -2299,10 +2209,10 @@ static void success_v2_state_transition(struct state *st, struct msg_digest *md,
 	bool established_before = (IS_IKE_SA_ESTABLISHED(st) ||
 				   IS_CHILD_SA_ESTABLISHED(st));
 
-	if (from_state == STATE_V2_REKEY_IKE_R0 ||
-	    from_state == STATE_V2_REKEY_IKE_I1) {
-		ikev2_child_emancipate(ike, pexpect_child_sa(st),
-				       transition);
+	if (from_state == STATE_V2_REKEY_IKE_I1) {
+		passert(transition->timeout_event == EVENT_SA_REPLACE);
+		passert(transition->next_state == STATE_V2_ESTABLISHED_IKE_SA);
+		ikev2_child_emancipate(ike, pexpect_child_sa(st));
 		/* Emancipated ST answers to no one - it's an IKE SA */
 		v2_msgid_schedule_next_initiator(pexpect_ike_sa(st));
 	} else {
@@ -2322,66 +2232,6 @@ static void success_v2_state_transition(struct state *st, struct msg_digest *md,
 		 * state.
 		 */
 		pstat_sa_established(st);
-	}
-
-	/*
-	 * Tell whack and logs our progress.
-	 *
-	 * If it's OE or a state transition we're not telling anyone
-	 * about, then be quiet.
-	 */
-
-	dbg("announcing the state transition");
-	enum rc_type w;
-	void (*jam_details)(struct jambuf *buf, struct state *st);
-	bool suppress_log = ((transition->flags & SMF2_SUPPRESS_SUCCESS_LOG) ||
-			     (c != NULL && (c->policy & POLICY_OPPORTUNISTIC)));
-	const char *sep = " ";
-	if (transition->state == transition->next_state) {
-		/*
-		 * HACK for seemingly going around in circles
-		 */
-		jam_details = NULL;
-		w = RC_NEW_V2_STATE + st->st_state->kind;
-	} else if (IS_CHILD_SA(st) && just_established) {
-		jam_details = jam_v2_child_details;
-		suppress_log = false;
-		sep = "; ";
-		w = RC_SUCCESS; /* also triggers detach */
-	} else if (IS_IKE_SA(st) && just_established) {
-		/* ike_sa_established() called elsewhere */
-		jam_details = jam_v2_ike_details;
-		w = RC_SUCCESS; /* also triggers detach */
-	} else if (transition->state == STATE_V2_PARENT_I1 &&
-		   transition->next_state == STATE_V2_PARENT_I2) {
-		jam_details = jam_v2_ike_details;
-		w = RC_NEW_V2_STATE + st->st_state->kind;
-	} else if (st->st_state->kind == STATE_V2_PARENT_R1) {
-		jam_details = jam_v2_ike_details;
-		w = RC_NEW_V2_STATE + st->st_state->kind;
-	} else {
-		jam_details = NULL;
-		w = RC_NEW_V2_STATE + st->st_state->kind;
-	}
-
-        if (suppress_log) {
-		LSWDBGP(DBG_BASE, buf) {
-			jam(buf, "%s", st->st_state->story);
-			/* document SA details for admin's pleasure */
-			if (jam_details != NULL) {
-				jam_string(buf, sep);
-				jam_details(buf, st);
-			}
-		}
-	} else {
-		LLOG_JAMBUF(w, st->st_logger, buf) {
-			jam(buf, "%s", st->st_state->story);
-			/* document SA details for admin's pleasure */
-			if (jam_details != NULL) {
-				jam_string(buf, sep);
-				jam_details(buf, st);
-			}
-		}
 	}
 
 	/*
@@ -2473,7 +2323,82 @@ static void success_v2_state_transition(struct state *st, struct msg_digest *md,
 		}
 	}
 
-	/* if requested, send the new reply packet */
+	/*
+	 * Schedule for whatever timeout is specified (and shut down
+	 * any short term timers).
+	 */
+	{
+		enum event_type kind = transition->timeout_event;
+		struct connection *c = st->st_connection;
+
+		switch (kind) {
+
+		case EVENT_RETRANSMIT:
+			/*
+			 * Event retransmit is really a secret code to
+			 * indicate that a request is being sent and a
+			 * retransmit should already be scheduled.
+			 */
+			dbg("checking that a retransmit timeout_event was already");
+			delete_event(st); /* relying on retransmit */
+			pexpect(ike->sa.st_retransmit_event != NULL);
+			pexpect(transition->send == MESSAGE_REQUEST);
+			break;
+
+		case EVENT_SA_REPLACE: /* IKE or Child SA replacement event */
+			delete_event(st); /* relying on replace */
+			schedule_v2_replace_event(st);
+			break;
+
+		case EVENT_SA_DISCARD:
+			delete_event(st);
+			event_schedule(kind, EXCHANGE_TIMEOUT_DELAY, st);
+			break;
+
+		case EVENT_NULL:
+			/*
+			 * Is there really no case where we want to
+			 * set no timer?  more likely an accident?
+			 */
+			pexpect_fail(st->st_logger, HERE,
+				     "v2 microcode entry (%s) has unspecified timeout_event",
+				     transition->story);
+			break;
+
+		case EVENT_RETAIN:
+			/* the previous lifetime event is retained */
+			if (pexpect(st->st_v2_lifetime_event != NULL)) {
+				delete_event(st); /* relying on retained */
+				dbg("#%lu is retaining %s with is previously set timeout",
+				    st->st_serialno,
+				    enum_name(&event_type_names, st->st_v2_lifetime_event->ev_type));
+			}
+			break;
+
+		default:
+			bad_case(kind);
+			break;
+		}
+		/*
+		 * start liveness checks if set, making sure we only
+		 * schedule once when moving from I2->I3 or R1->R2
+		 */
+		if (st->st_state->kind != from_state &&
+		    st->st_state->kind != STATE_UNDEFINED &&
+		    IS_CHILD_SA_ESTABLISHED(st) &&
+		    dpd_active_locally(st)) {
+			dbg("dpd enabled, scheduling ikev2 liveness checks");
+			deltatime_t delay = deltatime_max(c->dpd_delay, deltatime(MIN_LIVENESS));
+			event_schedule(EVENT_v2_LIVENESS, delay, st);
+		}
+	}
+
+	/*
+	 * If requested, send the new reply packet.
+	 *
+	 * XXX: On responder, should this schedule a timer that deletes the
+	 * re-transmit buffer?
+	 */
 	switch (transition->send) {
 	case MESSAGE_REQUEST:
 	case MESSAGE_RESPONSE:
@@ -2484,6 +2409,77 @@ static void success_v2_state_transition(struct state *st, struct msg_digest *md,
 		break;
 	default:
 		bad_case(transition->send);;
+	}
+
+	/*
+	 * Tell whack and logs our progress.
+	 *
+	 * If it's OE or a state transition we're not telling anyone
+	 * about, then be quiet.
+	 */
+
+	dbg("announcing the state transition");
+	enum rc_type w;
+	void (*jam_details)(struct jambuf *buf, struct state *st);
+	bool suppress_log = ((transition->flags & SMF2_SUPPRESS_SUCCESS_LOG) ||
+			     (c != NULL && (c->policy & POLICY_OPPORTUNISTIC)));
+	const char *sep = " ";
+	if (transition->state == transition->next_state) {
+		/*
+		 * HACK for seemingly going around in circles
+		 */
+		jam_details = NULL;
+		w = RC_NEW_V2_STATE + st->st_state->kind;
+	} else if (IS_CHILD_SA(st) && just_established) {
+		/*
+		 * XXX:
+		 *
+		 * This is a CREATE_CHILD_SA exchange initiator
+		 * completing its transition.  It has already been
+		 * announced.
+		 *
+		 * If the initiator's create child sa is made nested
+		 * then this code can be removed.
+		 */
+		jam_details = NULL;
+		suppress_log = true;
+		sep = "; ";
+		w = RC_SUCCESS; /* also triggers detach */
+	} else if (IS_IKE_SA(st) && just_established) {
+		/* ike_sa_established() called elsewhere */
+		jam_details = jam_v2_ike_details;
+		w = RC_SUCCESS; /* also triggers detach */
+	} else if (transition->state == STATE_V2_PARENT_I1 &&
+		   transition->next_state == STATE_V2_PARENT_I2) {
+		jam_details = jam_v2_ike_details;
+		w = RC_NEW_V2_STATE + st->st_state->kind;
+	} else if (st->st_state->kind == STATE_V2_PARENT_R1) {
+		jam_details = jam_v2_ike_details;
+		w = RC_NEW_V2_STATE + st->st_state->kind;
+	} else {
+		jam_details = NULL;
+		w = RC_NEW_V2_STATE + st->st_state->kind;
+	}
+
+        if (suppress_log) {
+		LSWDBGP(DBG_BASE, buf) {
+			jam_logger_prefix(buf, st->st_logger);
+			jam(buf, "%s: %s", transition->story, st->st_state->story);
+			/* document SA details for admin's pleasure */
+			if (jam_details != NULL) {
+				jam_string(buf, sep);
+				jam_details(buf, st);
+			}
+		}
+	} else {
+		LLOG_JAMBUF(w, st->st_logger, buf) {
+			jam(buf, "%s", st->st_state->story);
+			/* document SA details for admin's pleasure */
+			if (jam_details != NULL) {
+				jam_string(buf, sep);
+				jam_details(buf, st);
+			}
+		}
 	}
 
 	if (just_established) {
@@ -2507,16 +2503,14 @@ static void success_v2_state_transition(struct state *st, struct msg_digest *md,
 				struct spd_route *sr = &c->spd;
 				struct bare_shunt **bs = bare_shunt_ptr(&sr->this.client,
 									&sr->that.client,
-									sr->this.protocol,
 									"old bare shunt to delete");
 
 				if (bs != NULL) {
 					dbg("deleting old bare shunt");
 					if (!delete_bare_shunt(&c->spd.this.host_addr,
 							       &c->spd.that.host_addr,
-							       c->spd.this.protocol,
-							       SPI_PASS /* else its not bare */,
-							       /*skip_xfrm_policy_delete?*/true,
+							       protocol_by_ipproto(c->spd.this.client.ipproto),
+							       /*skip_policy_delete?*/true,
 							       "installed IPsec SA replaced old bare shunt",
 							       st->st_logger)) {
 						log_state(RC_LOG_SERIOUS, &ike->sa,
@@ -2531,74 +2525,6 @@ static void success_v2_state_transition(struct state *st, struct msg_digest *md,
 		release_any_whack(st, HERE, "ST per transition");
 		if (st != &ike->sa) {
 			release_any_whack(&ike->sa, HERE, "IKE per transition");
-		}
-	}
-
-	/* Schedule for whatever timeout is specified */
-	{
-		enum event_type kind = transition->timeout_event;
-		struct connection *c = st->st_connection;
-
-		switch (kind) {
-
-		case EVENT_RETRANSMIT:
-			/*
-			 * Event retransmit is really a secret code to
-			 * indicate that a request is being sent and a
-			 * retransmit should already be scheduled.
-			 */
-			dbg("checking that a retransmit timeout_event was already");
-			delete_event(st); /* relying on retransmit */
-			pexpect(ike->sa.st_retransmit_event != NULL);
-			pexpect(transition->send == MESSAGE_REQUEST);
-			break;
-
-		case EVENT_SA_REPLACE: /* IKE or Child SA replacement event */
-			schedule_v2_replace_event(st);
-			break;
-
-		case EVENT_SA_DISCARD:
-			delete_event(st);
-			event_schedule(kind, MAXIMUM_RESPONDER_WAIT_DELAY, st);
-			break;
-
-		case EVENT_NULL:
-			/*
-			 * Is there really no case where we want to
-			 * set no timer?  more likely an accident?
-			 */
-			pexpect_fail(st->st_logger, HERE,
-				     "V2 microcode entry (%s) has unspecified timeout_event",
-				     transition->story);
-			break;
-
-		case EVENT_v2_REDIRECT:
-			event_delete(EVENT_v2_REDIRECT, st);
-			event_schedule(EVENT_v2_REDIRECT, deltatime(0), st);
-			break;
-
-		case EVENT_RETAIN:
-			/* the previous event is retained */
-			dbg("#%lu is retaining %s with is previously set timeout",
-			    st->st_serialno, (st->st_event == NULL ? "<no-event>" :
-					      enum_name(&event_type_names, st->st_event->ev_type)));
-			break;
-
-		default:
-			bad_case(kind);
-			break;
-		}
-		/*
-		 * start liveness checks if set, making sure we only
-		 * schedule once when moving from I2->I3 or R1->R2
-		 */
-		if (st->st_state->kind != from_state &&
-			st->st_state->kind != STATE_UNDEFINED &&
-			IS_CHILD_SA_ESTABLISHED(st) &&
-			dpd_active_locally(st)) {
-			dbg("dpd enabled, scheduling ikev2 liveness checks");
-			deltatime_t delay = deltatime_max(c->dpd_delay, deltatime(MIN_LIVENESS));
-			event_schedule(EVENT_v2_LIVENESS, delay, st);
 		}
 	}
 }
@@ -2633,7 +2559,7 @@ static void success_v2_state_transition(struct state *st, struct msg_digest *md,
  * if a state is busy really really easy - if there's a
  * state-transition then it must be.
  *
- * This routine does not free (*MDP) (using release_any_md(mdp)).
+ * This routine does not free (*MDP) (using md_delref(mdp)).
  * However, when suspending a state transition, it will save it in ST
  * and zap (*MDP) so that the caller can't free it.  Hence, the caller
  * must be prepared for (*MDP) being set to NULL.
@@ -2659,6 +2585,7 @@ static void success_v2_state_transition(struct state *st, struct msg_digest *md,
  * - remember_received_packet(st, md);
  * - fragvid, dpd, nortel
  */
+
 void complete_v2_state_transition(struct state *st,
 				  struct msg_digest *md,
 				  stf_status result)
@@ -2696,46 +2623,22 @@ void complete_v2_state_transition(struct state *st,
 	 * and .st_v2_state_transition - it just isn't possible to
 	 * squeeze both the IKE and CHILD transitions into MD.ST.
 	 */
-#if 0
 	const struct v2_state_transition *transition = st->st_v2_transition;
-	if (!pexpect(transition != NULL) && md != NULL) {
-		transition = md->svm;
-	}
-#else
-	const struct v2_state_transition *transition = (md != NULL && md->svm != NULL ? md->svm :
-						       st->st_v2_transition);
-#endif
-	static const struct v2_state_transition undefined_transition = {
-		.story = "suspect message",
-		.state = STATE_UNDEFINED,
-		.next_state = STATE_UNDEFINED,
-	};
-	/* double negative */
-	if (!pexpect(transition != NULL)) {
-		transition = &undefined_transition;
-	}
+	passert(transition != NULL);
 
 	LSWDBGP(DBG_BASE, buf) {
-		const struct finite_state *transition_from = finite_states[transition->state];
-
 		jam(buf, "#%lu complete_v2_state_transition()", st->st_serialno);
-		if (st->st_state != transition_from) {
+		if (st->st_state->kind != transition->state) {
 			jam(buf, " in state %s", st->st_state->short_name);
 		}
 		jam(buf, " ");
 		jam_v2_transition(buf, transition);
 		jam(buf, " with status ");
-		jam_v2_stf_status(buf, result);
-		/* does MD.SVM diverge? */
-		if (md != NULL && transition != md->svm) {
-			jam(buf, "; md.svm=");
-			jam_v2_transition(buf, md->svm);
-		}
-		/* does ST.ST_V2_TRANSITION diverge? */
-		if (transition != st->st_v2_transition) {
-			jam(buf, "; .st_v2_transition=");
-			jam_v2_transition(buf, st->st_v2_transition);
-		}
+		jam_enum(buf, &stf_status_names, result);
+	}
+
+	if (DBGP(DBG_BASE)) {
+		check_state(st, HERE);
 	}
 
 	switch (result) {
@@ -2744,13 +2647,6 @@ void complete_v2_state_transition(struct state *st,
 		/*
 		 * If this transition was triggered by an
 		 * incoming packet, save it.
-		 *
-		 * XXX: some initiator code creates a fake MD
-		 * (there isn't a real one); save that as
-		 * well.
-		 *
-		 * XXX: should the helper code be responsible for
-		 * saving an MD reference?
 		 */
 		suspend_any_md(st, md);
 		return;
@@ -2768,7 +2664,7 @@ void complete_v2_state_transition(struct state *st,
 		 * processing the message.
 		 */
 		if (v2_msg_role(md) == MESSAGE_REQUEST) {
-			v2_msgid_cancel_responder(ike, st, md);
+			v2_msgid_cancel_responder(ike, md);
 		}
 		return;
 
@@ -2806,9 +2702,9 @@ void complete_v2_state_transition(struct state *st,
 		 * call v2_msgid_queue_initiator() with high priority
 		 * so this is performed as a separate transition?
 		 */
-		delete_ike_family(ike, DO_SEND_DELETE);
+		delete_ike_family(&ike, DO_SEND_DELETE);
 		/* get out of here -- everything is invalid */
-		ike = NULL;
+		pexpect(ike == NULL);
 		st = NULL;
 		return;
 
@@ -2843,8 +2739,8 @@ void complete_v2_state_transition(struct state *st,
 
 		/* if this was a child fail, don't destroy the IKE SA */
 		if (IS_IKE_SA(st)) {
-			delete_ike_family(ike, DONT_SEND_DELETE);
-			ike = NULL;
+			delete_ike_family(&ike, DONT_SEND_DELETE);
+			pexpect(ike == NULL);
 		}
 
 		/* kill all st pointers */
@@ -2878,73 +2774,54 @@ void complete_v2_state_transition(struct state *st,
 		break;
 
 	default: /* STF_FAIL+notification */
+	{
 		passert(result > STF_FAIL);
-		/*
-		 * XXX: For IKEv2, this code path isn't sufficient - a
-		 * message request can result in a response that
-		 * contains both a success and a fail.  Better to
-		 * record the responses and and then return
-		 * STF_ZOMBIFY signaling both that the message should
-		 * be sent and the state deleted.
-		 */
 		v2_notification_t notification = result - STF_FAIL;
-		/* Only the responder sends a notification */
-		if (v2_msg_role(md) == MESSAGE_REQUEST) {
-			dbg("sending a notification reply");
-			v2_msgid_update_recv(ike, st, md);
-			record_v2N_response(st->st_logger, ike, md,
-					    notification, NULL/*no data*/,
-					    ENCRYPTED_PAYLOAD);
-			v2_msgid_update_sent(ike, st, md, transition->send);
-			send_recorded_v2_message(ike, "STF_FAIL",
-						 MESSAGE_RESPONSE);
-			/*
-			 * XXX: is this always false; if true above
-			 * record would pexpect()?
-			 */
-			if (md->hdr.isa_xchg == ISAKMP_v2_IKE_SA_INIT) {
-				delete_state(st);
-				/* kill all st pointers */
-				st = NULL; ike = NULL;
-			} else {
-				dbg("forcing #%lu to a discard event",
-				    st->st_serialno);
-				delete_event(st);
-				event_schedule(EVENT_SA_DISCARD,
-					       MAXIMUM_RESPONDER_WAIT_DELAY,
-					       st);
-			}
-		} else {
-			log_state(RC_NOTIFICATION+notification, st,
-				  "state transition '%s' failed with %s",
-				  transition->story, enum_name(&ikev2_notify_names, notification));
-		}
+		llog_pexpect(st->st_logger, HERE,
+			     "state transition '%s' failed with %s",
+			     transition->story,
+			     enum_name(&v2_notification_names, notification));
+		delete_state(st);
+		st = NULL;
+		ike = NULL;
 		break;
 	}
-}
-
-void jam_v2_stf_status(struct jambuf *buf, unsigned status)
-{
-	if (status <= STF_FAIL) {
-		jam_enum(buf, &stf_status_names, status);
-	} else {
-		jam(buf, "STF_FAIL+");
-		jam_enum(buf, &ikev2_notify_names, status - STF_FAIL);
 	}
 }
 
-static void reinitiate_ike_sa_init(struct state *st, void *arg)
+static void reinitiate_ike_sa_init(const char *story, struct state *st, void *arg)
 {
+	stf_status (*resume)(struct ike_sa *ike) = arg;
+
 	if (st == NULL) {
-		dbg("re-initiate lost state");
+		dbg(" lost state for %s", story);
 		return;
 	}
-	struct ike_sa *ike = ike_sa(st, HERE);
+	struct ike_sa *ike = pexpect_ike_sa(st);
 	if (ike == NULL) {
 		/* already logged */
 		return;
 	}
-	stf_status (*resume)(struct ike_sa *ike) = arg;
+
+	/*
+	 * Need to re-open TCP.
+	 */
+	if (ike->sa.st_interface != NULL &&
+	    ike->sa.st_interface->io->protocol == &ip_protocol_tcp) {
+		dbg("TCP: freeing interface as "PRI_SO" is restarting", ike->sa.st_serialno);
+		/* create new-from-old first; must addref */
+		struct iface_endpoint *p = open_tcp_endpoint(ike->sa.st_interface->ip_dev,
+							     ike->sa.st_remote_endpoint,
+							     ike->sa.st_logger);
+		if (p == NULL) {
+			/* already logged */
+			complete_v2_state_transition(st, NULL, STF_FATAL);
+			return;
+		}
+		/* replace */
+		iface_endpoint_delref(&ike->sa.st_interface);
+		ike->sa.st_interface = iface_endpoint_addref(p);
+	}
 
 	/*
 	 * Need to wind back the Message ID counters so that the send
@@ -2955,8 +2832,21 @@ static void reinitiate_ike_sa_init(struct state *st, void *arg)
 	/*
 	 * Pretend to be running the initiate state.
 	 */
-	set_v2_transition(&ike->sa, finite_states[STATE_V2_PARENT_I0]->v2_transitions, HERE); /* first */
-	complete_v2_state_transition(&ike->sa, NULL/*no-MD*/, resume(ike));
+	set_v2_transition(&ike->sa, finite_states[STATE_V2_PARENT_I0]->v2.transitions, HERE); /* first */
+	so_serial_t old_st = st->st_serialno;
+	statetime_t start = statetime_start(st);
+	stf_status e = resume(ike);
+	if (e == STF_SKIP_COMPLETE_STATE_TRANSITION) {
+		/*
+		 * Danger! Processor did something dodgy like free ST!
+		 */
+		dbg("processor '%s' for #%lu suppresed complete st_v2_transition",
+		    story, old_st);
+	} else {
+		complete_v2_state_transition(st, NULL, e);
+	}
+	statetime_stop(&start, "processing: %s in %s()", story, __func__);
+	/* our caller with md_delref(mdp) */
 }
 
 void schedule_reinitiate_v2_ike_sa_init(struct ike_sa *ike,
@@ -2986,7 +2876,7 @@ bool already_has_larval_v2_child(struct ike_sa *ike, const struct connection *c)
 				       LELEM(STATE_V2_NEW_CHILD_I0) |
 				       LELEM(STATE_V2_NEW_CHILD_R0));
 
-	struct state_query query = {
+	struct state_filter sf = {
 		.where = HERE,
 		.ike_version = IKEv2,
 		.ike_spis = &ike->sa.st_ike_spis,
@@ -2994,8 +2884,8 @@ bool already_has_larval_v2_child(struct ike_sa *ike, const struct connection *c)
 		.ike = ike,
 	};
 
-	while (old2new_state(&query)) {
-		struct state *st = query.st;
+	while (next_state_old2new(&sf)) {
+		struct state *st = sf.st;
 
 		/* larval child state? */
 		if (!LHAS(pending_states, st->st_state->kind)) {

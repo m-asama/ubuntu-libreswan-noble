@@ -1334,7 +1334,7 @@ def send_virsh_cmd(args, hosts, c='shutdown'):
     tries = args.shutdownwait
     while len(running) and tries != 0:
         logger.info(
-            "Found %s guests [%s] running. Wait upto %d seconds to shutdown", len(
+            "Found %s guests [%s] running. Wait up to %d seconds to shutdown", len(
                 running),
             ' '.join(map(str, running)), tries)
 
@@ -1742,7 +1742,7 @@ def re_write_result(sanity):
         try:
             x = json.loads(line)
         except:
-            contine
+            continue
 
         if x and "result" in x and "testname" in x:
             if x["result"] == result:
@@ -1877,7 +1877,7 @@ def cmdline():
     exclusive_grp_trun = parser.add_mutually_exclusive_group()
     exclusive_grp_test_type = parser.add_mutually_exclusive_group()
 
-    # the add_argument lines bellow is sorted.
+    # the add_argument lines below are sorted.
 
     parser.add_argument("--bootwait", default=DEFAULTCONFIG['bootwait'],
                         type=int, help="seconds to reboot guest. Default %s seconds" % DEFAULTCONFIG['bootwait'])
@@ -1983,7 +1983,7 @@ def cmdline():
                         help="stop tests now. call from testing/pluto directory")
 
     parser.add_argument("--stoponerror", default=DEFAULTCONFIG['stoponerror'],
-                        action="store_true", help="Stop on kvm errors. Default coninues")
+                        action="store_true", help="Stop on kvm errors. Default continues")
 
     parser.add_argument("--tcpdump", default=DEFAULTCONFIG['tcpdump'],
                         help="tcpdump . The actual command is made of three parts, this one + -w <file> -i <interface> + tcpdumpfilter. Default %s" % DEFAULTCONFIG['tcpdump'])
@@ -2284,7 +2284,7 @@ def docker_add_net_bridges(args, test):
     pcap_file_ext = '.pcap'
     pcap_file = None
 
-    prefix = "192.0.2.1/24"  # rfc 5737. leave to netwrork restart
+    prefix = "192.0.2.1/24"  # rfc 5737. leave to network restart
 
     tcpdump_cmds = dict()
     brlist = dict()
@@ -2403,7 +2403,7 @@ def docker_run_script(host, testname, script, timer=90):
     dname = "%s-%s" % (host, testname)
     if not os.path.exists(script):
         logger.info(
-            "mssing file %s for host  %s testname %s", script, host, testname)
+            "missing file %s for host  %s testname %s", script, host, testname)
         return
     logger.debug("%s execute commands from file %s", host, script)
 
@@ -2600,82 +2600,102 @@ class NS_GuestNetwork():
         self.testname = testname
 
         self.tcsum = str(binascii.crc_hqx(str.encode(self.testname), 0))
-        self.eth0 = NS_IF(hostname, self.tcsum, '0')
-        self.eth1 = None
-        if hostname != "road":
-            self.eth1 = NS_IF(hostname, self.tcsum, '1')
         self.lo = NS_IF(hostname, self.tcsum, None)
+        self.eth = []
 
         if hostname == "east":
-            self.eth0.ipv4 = "192.0.2.254/24"
-            self.eth0.ipv6 = "2001:db8:0:2::254/64"
-            if eth0_bridge:
-                self.eth0.br = "brswan02-" + self.tcsum
 
-            self.eth1.ipv4 = "192.1.2.23/24"
-            self.eth1.gwv4 = "192.1.2.254"
-            self.eth1.ipv6 = "2001:db8:1:2::23/64"
-            self.eth1.gwv6 = "2001:db8:1:2::254"
-            self.eth1.routes = ['route add 192.0.1.0/24 via 192.1.2.45',
-                                'route add 2001:db8:0:1::/64 via 2001:db8:1:2::45']
-            self.eth1.br = "brswan12-" + self.tcsum
-            self.eth0.macaddress = "12:00:00:dc:bc:ff"
-            self.eth1.macaddress = "12:00:00:dc:bc:ff"
+            eth0 = NS_IF(hostname, self.tcsum, '0')
+            eth0.macaddress = "12:00:00:dc:bc:ff"
+            eth0.ipv4 = "192.0.2.254/24"
+            eth0.ipv6 = "2001:db8:0:2::254/64"
+            if eth0_bridge:
+                eth0.br = "brswan02-" + self.tcsum
+            self.eth.append(eth0)
+
+            eth1 = NS_IF(hostname, self.tcsum, '1')
+            eth1.macaddress = "12:00:00:dc:bc:ff"
+            eth1.ipv4 = "192.1.2.23/24"
+            eth1.gwv4 = "192.1.2.254"
+            eth1.ipv6 = "2001:db8:1:2::23/64"
+            eth1.gwv6 = "2001:db8:1:2::254"
+            eth1.routes = ['route add 192.0.1.0/24 via 192.1.2.45',
+                           'route add 2001:db8:0:1::/64 via 2001:db8:1:2::45']
+            eth1.br = "brswan12-" + self.tcsum
+            self.eth.append(eth1)
 
         elif hostname == "west":
-            self.eth0.ipv4 = "192.0.1.254/24"
-            self.eth0.ipv6 = "2001:db8:0:1::254/64"
-            if eth0_bridge:
-                self.eth0.br = "brswan01-" + self.tcsum
 
-            self.eth1.ipv4 = "192.1.2.45/24"
-            self.eth1.gwv4 = "192.1.2.254"
-            self.eth1.ipv6 = "2001:db8:1:2::45/64"
-            self.eth1.gwv6 = "2001:db8:1:2::254"
-            self.eth1.routes = ['route add 192.0.2.0/24 via 192.1.2.23',
-                                'route add 2001:db8:0:2::/64 via 2001:db8:1:2::23']
-            self.eth1.br = "brswan12-" + self.tcsum
-            self.eth0.macaddress = "12:00:00:ab:cd:ff"
-            self.eth1.macaddress = "12:00:00:64:64:45"
+            eth0 = NS_IF(hostname, self.tcsum, '0')
+            eth0.macaddress = "12:00:00:ab:cd:ff"
+            eth0.ipv4 = "192.0.1.254/24"
+            eth0.ipv6 = "2001:db8:0:1::254/64"
+            if eth0_bridge:
+                eth0.br = "brswan01-" + self.tcsum
+            self.eth.append(eth0)
+
+            eth1 = NS_IF(hostname, self.tcsum, '1')
+            eth1.macaddress = "12:00:00:64:64:45"
+            eth1.ipv4 = "192.1.2.45/24"
+            eth1.gwv4 = "192.1.2.254"
+            eth1.ipv6 = "2001:db8:1:2::45/64"
+            eth1.gwv6 = "2001:db8:1:2::254"
+            eth1.routes = ['route add 192.0.2.0/24 via 192.1.2.23',
+                           'route add 2001:db8:0:2::/64 via 2001:db8:1:2::23']
+            eth1.br = "brswan12-" + self.tcsum
+            self.eth.append(eth1)
 
         elif hostname == "road":
-            self.eth0.ipv4 = "192.1.3.209/24"
-            self.eth0.gwv4 = "192.1.3.254"
-            self.eth0.ipv6 = "2001:db8:1:3::209/64"
-            self.eth0.gwv6 = "2001:db8:1:3::254"
-            self.eth0.br = "brswan13-" + self.tcsum
-            self.eth0.macaddress = "12:00:00:ab:cd:02"
+
+            eth0 = NS_IF(hostname, self.tcsum, '0')
+            eth0.ipv4 = "192.1.3.209/24"
+            eth0.gwv4 = "192.1.3.254"
+            eth0.ipv6 = "2001:db8:1:3::209/64"
+            eth0.gwv6 = "2001:db8:1:3::254"
+            eth0.br = "brswan13-" + self.tcsum
+            eth0.macaddress = "12:00:00:ab:cd:02"
+            self.eth.append(eth0)
 
         elif hostname == "north":
-            self.eth0.ipv4 = "192.0.3.254/24"
-            self.eth0.ipv6 = "2001:db8:0:3::254/64"
-            if eth0_bridge:
-                self.eth0.br = "brswan03-" + self.tcsum
 
-            self.eth1.ipv4 = "192.1.3.33/24"
-            self.eth1.gwv4 = "192.1.3.254"
-            self.eth1.ipv6 = "2001:db8:1:3::33/64"
-            self.eth1.gwv6 = "2001:db8:1:3::254"
-            self.eth1.br = "brswan13-" + self.tcsum
-            self.eth0.macaddress = "12:00:00:de:cd:49"
-            self.eth1.macaddress = "12:00:00:96:96:49"
+            eth0 = NS_IF(hostname, self.tcsum, '0')
+            eth0.macaddress = "12:00:00:de:cd:49"
+            eth0.ipv4 = "192.0.3.254/24"
+            eth0.ipv6 = "2001:db8:0:3::254/64"
+            if eth0_bridge:
+                eth0.br = "brswan03-" + self.tcsum
+            self.eth.append(eth0)
+
+            eth1 = NS_IF(hostname, self.tcsum, '1')
+            eth1.macaddress = "12:00:00:96:96:49"
+            eth1.ipv4 = "192.1.3.33/24"
+            eth1.gwv4 = "192.1.3.254"
+            eth1.ipv6 = "2001:db8:1:3::33/64"
+            eth1.gwv6 = "2001:db8:1:3::254"
+            eth1.br = "brswan13-" + self.tcsum
+            self.eth.append(eth1)
 
         elif hostname == "nic":
-            self.eth0.ipv4 = "192.1.2.254/24"
-            self.eth0.ipv6 = "2001:db8:1:2::254/64"
-            self.eth0.br = "brswan12-" + self.tcsum
-            self.eth0.routes = ['route add 192.0.1.0/24 via 192.1.2.45',
-                                'route add 192.0.2.0/24 via 192.1.2.23',
-                                'route add 2001:db8:0:1::/64 via 2001:db8:1:2::45',
-                                'route add 2001:db8:0:2::/64 via 2001:db8:1:2::23']
 
-            self.eth1.ipv4 = "192.1.3.254/24"
-            self.eth1.ipv6 = "2001:db8:1:3::254/64"
-            self.eth1.br = "brswan13-" + self.tcsum
-            self.eth1.routes = ['route add 192.0.3.0/24 via 192.1.3.33',
-                                'route add 2001:db8:0:3::/64 via 2001:db8:1:3::33']
-            self.eth0.macaddress = "12:00:00:de:ad:ba"
-            self.eth1.macaddress = "12:00:00:32:64:ba"
+            eth1 = NS_IF(hostname, self.tcsum, '1')
+            eth1.macaddress = "12:00:00:de:ad:ba"
+            eth1.ipv4 = "192.1.2.254/24"
+            eth1.ipv6 = "2001:db8:1:2::254/64"
+            eth1.br = "brswan12-" + self.tcsum
+            eth1.routes = ['route add 192.0.1.0/24 via 192.1.2.45',
+                           'route add 192.0.2.0/24 via 192.1.2.23',
+                           'route add 2001:db8:0:1::/64 via 2001:db8:1:2::45',
+                           'route add 2001:db8:0:2::/64 via 2001:db8:1:2::23']
+            self.eth.append(eth1)
+
+            eth2 = NS_IF(hostname, self.tcsum, '2')
+            eth2.macaddress = "12:00:00:32:64:ba"
+            eth2.ipv4 = "192.1.3.254/24"
+            eth2.ipv6 = "2001:db8:1:3::254/64"
+            eth2.br = "brswan13-" + self.tcsum
+            eth2.routes = ['route add 192.0.3.0/24 via 192.1.3.33',
+                           'route add 2001:db8:0:3::/64 via 2001:db8:1:3::33']
+            self.eth.append(eth2)
 
         else:
             raise Exception("ERROR: unknown host name: '%s'" % hostname)
@@ -2968,7 +2988,7 @@ def ns_files_exist(nsname):
         err += " not found %s" % ns
 
     if not r:
-        logger.debug("%s no old namesapce directries %s", nsname, err)
+        logger.debug("%s no old namesapce directories %s", nsname, err)
     else:
         logger.debug("%s found namespace directories %s", nsname, err)
 
@@ -3089,8 +3109,7 @@ def ns_run_script_subprocess(console, host, script, timeout=120, testname=None):
 def localhost_sudo(args, testname):
     cmd = "%s /bin/bash -i" % DEF.sudo_c
     logger.debug("host sudo command : %s", cmd)
-    s = shell.Remote(cmd, hostname=args.node,
-                     username="root")
+    s = shell.Remote(cmd, logger, hostname=args.node, username="root")
     if s:
         logger.info("sudo pexpect '%s' pid %d", cmd, s.child.pid)
         s.sendline('export HISTFILE=/dev/null; export TERM=dumb; unset LS_COLORS')
@@ -3409,7 +3428,7 @@ class Docker:
         self.test_start_banner_pre = "***** DOCKER PLUTO RUNNING TEST"
         self.test_start_banner_suf = " *******"
 
-        # wrapers within class bellow
+        # wrapers within class below
         self.restart = self.docker_restart
         self.stop_inst = self.docker_del
         self.start_new_inst = self.docker_add
@@ -3441,12 +3460,9 @@ class Docker:
 
     def docker_add_network(self, test, shell):
         net = NS_GuestNetwork(test.name, test.sudo, guest=shell, eth0_bridge=True)
-        if net.docker_add_link(net.eth0,  "%s-%s" % (shell.hostname, test.name)):
-            logger.error("ERROR: failed add networking eth0")
-            return True
-        if net.eth1:
-            if net.docker_add_link(net.eth1,  "%s-%s" % (shell.hostname, test.name)):
-                logger.error("ERROR: failed add networking eth1")
+        for eth in net.eth:
+            if net.docker_add_link(eth,  "%s-%s" % (shell.hostname, test.name)):
+                logger.error("ERROR: failed add networking %s" % eth.name)
                 return True
 
     def docker_add(self, test):
@@ -3480,9 +3496,8 @@ class Docker:
                 logger.error("ERROR: '%s' non zero exit status" % cmd)
 
             net = NS_GuestNetwork(test.name, test.sudo, hostname=host, eth0_bridge=True)
-            net.link_del_veth(net.eth0, "%s-%s" % (host, test.name))
-            if net.eth1:
-                net.link_del_veth(net.eth1, "%s-%s" % (host, test.name))
+            for eth in net.eth:
+                net.link_del_veth(eth, "%s-%s" % (host, test.name))
 
     def docker_restart(self, test):
 
@@ -3500,7 +3515,7 @@ class Namespace:
         self.test_start_banner_pre = "***** NS PLUTO RUNNING TEST"
         self.test_start_banner_suf = " *******"
 
-        # wrapers within class bellow
+        # wrapers within class below
         self.restart = self.ns_restart
         self.stop_inst = self.ns_del
         self.start_new_inst = self.ns_add
@@ -3541,11 +3556,11 @@ class Namespace:
         ns = "%s-%s" % (host, test.name)
         cmd = self.nsenter_cmd(ns) + ' /bin/bash'
         logger.debug("nsenter full command : %s", cmd)
-        s = shell.Remote(cmd, hostname=host, username="root")
+        s = shell.Remote(cmd, logger, hostname=host, username="root")
         if s:
             logger.debug("Got console %s lets sanitize" % ns)
             # next few lines are bit hackery to get the local prompt behave
-            # carefull changing the order
+            # careful changing the order
             # s.child.delaybeforesend = 0.1
             s.sendline(' export HISTFILE=/dev/null; TERM=dumb; export TERM; unset LS_COLORS')
             s.sendline("export PS1='" + DEFAULTCONFIG["PS1"] + "'")
@@ -3575,9 +3590,8 @@ class Namespace:
 
     def ns_add_network(self, test, shell):
         net = NS_GuestNetwork(test.name, test.sudo, guest=shell)
-        net.link_add_veth(net.eth0, "%s-%s" % (shell.hostname, test.name))
-        if net.eth1:
-            net.link_add_veth(net.eth1, "%s-%s" % (shell.hostname, test.name))
+        for eth in net.eth:
+            net.link_add_veth(eth, "%s-%s" % (shell.hostname, test.name))
 
     def ns_add_testing_dir(self, testingdir, shell):
         d = "/testing"
@@ -3679,9 +3693,8 @@ class Namespace:
                     "no more previous instance of '%s-%s'", host, test.name)
 
             net = NS_GuestNetwork(test.name, test.sudo, hostname=host)
-            net.link_del_veth(net.eth0, "%s-%s" % (host, test.name))
-            if net.eth1:
-                net.link_del_veth(net.eth1, "%s-%s" % (host, test.name))
+            for eth in net.eth:
+                net.link_del_veth(eth, "%s-%s" % (host, test.name))
 
             logger.debug("ns_del cleaned test '%s'", test.name)
 
@@ -3774,7 +3787,7 @@ class Test():
         elif cwd:
             self.name = os.path.basename(cwd)
         else:
-            logger.error("ABORT cannot figure test directoy")
+            logger.error("ABORT cannot figure test directory")
             return
 
 
@@ -3807,7 +3820,8 @@ class Test():
                 "abort %s failed to create OUTPUT directory ", self.name)
             return True
 
-        with logger.debug_time("testing %s", self.name, logfile="OUTPUT/debug.log",
+        with logger.debug_time("testing %s", self.name,
+                               logfile="OUTPUT/debug.log",
                                loglevel=logutil.INFO) as test_runtime:
 
             self.script_start = time.time()
@@ -4057,7 +4071,7 @@ class TestListRun():
                         self.args.testlist, (self.dnottorun + self.knottorun + self.nsnottorun))
             return (odir, True, 0)
 
-        # in every retry check if directry need to be  created
+        # in every retry check if directory need to be  created
         if not os.path.isdir(self.odir):
             if not makedirs_log(self.odir, 0o775):
                 logger.error("failed to create directory %s. no results will be copied",
@@ -4190,7 +4204,7 @@ def setup_result_dir(args, to_create):
         os.chdir(cwd)
         logger.debug("cd %s; %s ; IPSECVERSION %s", dn, cmd, ipsecversion)
     else:
-        logger.debug("IPSECVERSION %s was set in enviroment", ipsecversion)
+        logger.debug("IPSECVERSION %s was set in environment", ipsecversion)
 
     if ipsecversion and args.rerun:
         output_dir = output_dir + ipsecversion

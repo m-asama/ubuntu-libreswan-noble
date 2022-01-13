@@ -17,7 +17,7 @@ establishing CHILD_SA westnet-eastnet-ikev2{1}
 generating IKE_AUTH request 1 [ IDi N(INIT_CONTACT) IDr AUTH N(IPCOMP_SUP) SA TSi TSr N(MOBIKE_SUP) N(ADD_4_ADDR) N(MULT_AUTH) N(EAP_ONLY) N(MSG_ID_SYN_SUP) ]
 sending packet: from 192.1.2.45[4500] to 192.1.2.23[4500] (XXX bytes)
 received packet: from 192.1.2.23[4500] to 192.1.2.45[4500] (XXX bytes)
-parsed IKE_AUTH response 1 [ IDr AUTH N(IPCOMP_SUP) SA TSi TSr N(AUTH_LFT) N(MOBIKE_SUP) N(ADD_4_ADDR) ]
+parsed IKE_AUTH response 1 [ IDr AUTH N(IPCOMP_SUP) SA TSi TSr N(MOBIKE_SUP) N(ADD_4_ADDR) ]
 authentication of 'east' with pre-shared key successful
 IKE_SA westnet-eastnet-ikev2[1] established between 192.1.2.45[west]...192.1.2.23[east]
 scheduling reauthentication in XXXs
@@ -34,37 +34,37 @@ done
 west #
  ip xfrm policy
 src 192.0.1.0/24 dst 192.0.2.0/24 
-	dir out priority 375423 ptype main 
+	dir out priority PRIORITY ptype main 
 	tmpl src 192.1.2.45 dst 192.1.2.23
 		proto comp spi 0xSPISPI reqid REQID mode tunnel
 	tmpl src 0.0.0.0 dst 0.0.0.0
 		proto esp spi 0xSPISPI reqid REQID mode transport
 src 192.0.2.0/24 dst 192.0.1.0/24 
-	dir fwd priority 375423 ptype main 
+	dir fwd priority PRIORITY ptype main 
 	tmpl src 192.1.2.23 dst 192.1.2.45
 		proto comp reqid REQID mode tunnel
 		level use 
 	tmpl src 0.0.0.0 dst 0.0.0.0
 		proto esp reqid REQID mode transport
 src 192.0.2.0/24 dst 192.0.1.0/24 
-	dir in priority 375423 ptype main 
+	dir in priority PRIORITY ptype main 
 	tmpl src 192.1.2.23 dst 192.1.2.45
 		proto comp reqid REQID mode tunnel
 		level use 
 	tmpl src 0.0.0.0 dst 0.0.0.0
 		proto esp reqid REQID mode transport
 src 192.1.2.0/24 dst 192.1.2.0/24 
-	dir fwd priority 175423 ptype main 
+	dir fwd priority PRIORITY ptype main 
 src 192.1.2.0/24 dst 192.1.2.0/24 
-	dir in priority 175423 ptype main 
+	dir in priority PRIORITY ptype main 
 src 192.1.2.0/24 dst 192.1.2.0/24 
-	dir out priority 175423 ptype main 
+	dir out priority PRIORITY ptype main 
 src 192.0.1.0/24 dst 192.0.1.0/24 
-	dir fwd priority 175423 ptype main 
+	dir fwd priority PRIORITY ptype main 
 src 192.0.1.0/24 dst 192.0.1.0/24 
-	dir in priority 175423 ptype main 
+	dir in priority PRIORITY ptype main 
 src 192.0.1.0/24 dst 192.0.1.0/24 
-	dir out priority 175423 ptype main 
+	dir out priority PRIORITY ptype main 
 src 0.0.0.0/0 dst 0.0.0.0/0 
 	socket in priority 0 ptype main 
 src 0.0.0.0/0 dst 0.0.0.0/0 

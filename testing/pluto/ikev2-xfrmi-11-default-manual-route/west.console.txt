@@ -30,8 +30,8 @@ west #
 1v2 "west" #1: sent IKE_SA_INIT request
 1v2 "west" #1: sent IKE_AUTH request {cipher=AES_GCM_16_256 integ=n/a prf=HMAC_SHA2_512 group=MODP2048}
 003 "west" #1: established IKE SA; authenticated using authby=secret and peer ID_FQDN '@east'
-002 "west" #2: route-client output: leftsubet == rightsubnet = 0.0.0.0/0 cannot add route
-004 "west" #2: established Child SA; IPsec tunnel [0.0.0.0-255.255.255.255:0-65535 0] -> [0.0.0.0-255.255.255.255:0-65535 0] {ESP=>0xESPESP <0xESPESP xfrm=AES_GCM_16_256-NONE NATOA=none NATD=none DPD=passive}
+002 "west" #2: route-client output: leftsubnet == rightsubnet = 0.0.0.0/0 cannot add route
+004 "west" #2: established Child SA using #1; IPsec tunnel [0.0.0.0-255.255.255.255:0-65535 0] -> [0.0.0.0-255.255.255.255:0-65535 0] {ESP/ESN=>0xESPESP <0xESPESP xfrm=AES_GCM_16_256-NONE DPD=passive}
 west #
  # route is not installed both letfsubnet=rightsubnet
 west #
@@ -52,7 +52,7 @@ rtt min/avg/max/mdev = 0.XXX/0.XXX/0.XXX/0.XXX ms
 west #
  ip -s link show ipsec1
 X: ipsec1@eth1: <NOARP,UP,LOWER_UP> mtu 1500 state UNKNOWN
-    RX: bytes  packets  errors  dropped overrun mcast   
+    RX: bytes  packets  errors  dropped missed  mcast   
     168        2        0       0       0       0       
     TX: bytes  packets  errors  dropped carrier collsns 
     168        2        0       0       0       0       
@@ -152,16 +152,16 @@ west #
 000  
 000 Connection list:
 000  
-000 "west": 0.0.0.0/0===192.1.2.45<192.1.2.45>[@west]...192.1.2.23<192.1.2.23>[@east]===0.0.0.0/0; erouted; eroute owner: #2
+000 "west": 0.0.0.0/0===192.1.2.45[@west]...192.1.2.23[@east]===0.0.0.0/0; erouted; eroute owner: #2
 000 "west":     oriented; my_ip=unset; their_ip=unset; my_updown=ipsec _updown;
 000 "west":   xauth us:none, xauth them:none,  my_username=[any]; their_username=[any]
-000 "west":   our auth:secret, their auth:secret
+000 "west":   our auth:secret, their auth:secret, our autheap:none, their autheap:none;
 000 "west":   modecfg info: us:none, them:none, modecfg policy:push, dns:unset, domains:unset, cat:unset;
 000 "west":   sec_label:unset;
-000 "west":   ike_life: 28800s; ipsec_life: 28800s; replay_window: 32; rekey_margin: 540s; rekey_fuzz: 100%; keyingtries: 0;
+000 "west":   ike_life: 28800s; ipsec_life: 28800s; replay_window: 128; rekey_margin: 540s; rekey_fuzz: 100%; keyingtries: 0;
 000 "west":   retransmit-interval: 9999ms; retransmit-timeout: 99s; iketcp:no; iketcp-port:4500;
 000 "west":   initial-contact:no; cisco-unity:no; fake-strongswan:no; send-vendorid:no; send-no-esp-tfc:no;
-000 "west":   policy: IKEv2+PSK+ENCRYPT+TUNNEL+PFS+UP+IKE_FRAG_ALLOW+ESN_NO;
+000 "west":   policy: IKEv2+PSK+ENCRYPT+TUNNEL+PFS+UP+IKE_FRAG_ALLOW+ESN_NO+ESN_YES;
 000 "west":   v2-auth-hash-policy: none;
 000 "west":   conn_prio: 0,0; interface: ipsec1@eth1; metric: 0; mtu: unset; sa_prio:auto; sa_tfc:none;
 000 "west":   nflog-group: unset; mark: unset; vti-iface:unset; vti-routing:no; vti-shared:no; nic-offload:auto;
@@ -177,8 +177,8 @@ west #
 000 IKE SAs: total(1), half-open(0), open(0), authenticated(1), anonymous(0)
 000 IPsec SAs: total(1), authenticated(1), anonymous(0)
 000  
-000 #1: "west":500 STATE_V2_ESTABLISHED_IKE_SA (established IKE SA); REKEY in XXs; newest ISAKMP; idle;
-000 #2: "west":500 STATE_V2_ESTABLISHED_CHILD_SA (established Child SA); REKEY in XXs; newest IPSEC; eroute owner; isakmp#1; idle;
+000 #1: "west":500 STATE_V2_ESTABLISHED_IKE_SA (established IKE SA); REKEY in XXs; REPLACE in XXs; newest; idle;
+000 #2: "west":500 STATE_V2_ESTABLISHED_CHILD_SA (established Child SA); REKEY in XXs; REPLACE in XXs; newest; eroute owner; IKE SA #1; idle;
 000 #2: "west" esp.ESPSPIi@192.1.2.23 esp.ESPSPIi@192.1.2.45 tun.0@192.1.2.23 tun.0@192.1.2.45 Traffic: ESPin=168B ESPout=168B ESPmax=0B 
 000  
 000 Bare Shunt list:

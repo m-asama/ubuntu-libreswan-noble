@@ -14,8 +14,10 @@ Loading conn west
 Loading conn west-bogus
 Loading conn east
 loading named conns: west
-seeking_src = 0, seeking_gateway = 0, has_peer = 1
-seeking_src = 0, seeking_gateway = 0, has_peer = 0
+resolving src = %eth1 gateway = <not-set> peer 192.1.2.23
+  seeking nothing
+resolving src = 192.1.2.23 gateway = <not-set> peer %eth1
+  seeking nothing
 conn: "west" modecfgdns=<unset>
 conn: "west" modecfgdomains=<unset>
 conn: "west" modecfgbanner=<unset>
@@ -38,8 +40,10 @@ Loading conn west
 Loading conn west-bogus
 Loading conn east
 loading named conns: west-bogus
-seeking_src = 0, seeking_gateway = 0, has_peer = 1
-seeking_src = 0, seeking_gateway = 0, has_peer = 0
+resolving src = %bogus1 gateway = <not-set> peer 192.1.2.23
+  seeking nothing
+resolving src = 192.1.2.23 gateway = <not-set> peer %bogus1
+  seeking nothing
 conn: "west-bogus" modecfgdns=<unset>
 conn: "west-bogus" modecfgdomains=<unset>
 conn: "west-bogus" modecfgbanner=<unset>
@@ -61,7 +65,7 @@ west #
 1v2 "west" #1: sent IKE_SA_INIT request
 1v2 "west" #1: sent IKE_AUTH request {cipher=AES_GCM_16_256 integ=n/a prf=HMAC_SHA2_512 group=MODP2048}
 003 "west" #1: established IKE SA; authenticated using authby=secret and peer ID_FQDN '@west'
-004 "west" #2: established Child SA; IPsec tunnel [192.1.2.45-192.1.2.45:0-65535 0] -> [192.1.2.23-192.1.2.23:0-65535 0] {ESP=>0xESPESP <0xESPESP xfrm=AES_GCM_16_256-NONE NATOA=none NATD=none DPD=passive}
+004 "west" #2: established Child SA using #1; IPsec tunnel [192.1.2.45-192.1.2.45:0-65535 0] -> [192.1.2.23-192.1.2.23:0-65535 0] {ESP/ESN=>0xESPESP <0xESPESP xfrm=AES_GCM_16_256-NONE DPD=passive}
 west #
  echo done
 done

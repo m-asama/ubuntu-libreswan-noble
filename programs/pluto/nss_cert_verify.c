@@ -32,7 +32,6 @@
 #include "x509.h"
 #include "nss_cert_verify.h"
 #include "lswfips.h" /* for libreswan_fipsmode() */
-#include "nss_err.h"
 #include "certs.h"
 #include <secder.h>
 #include <secerr.h>
@@ -45,25 +44,6 @@
 #include "root_certs.h"
 #include "ip_info.h"
 #include "log.h"
-
-/*
- * set up the slot/handle/trust things that NSS needs
- */
-static bool prepare_nss_import(PK11SlotInfo **slot)
-{
-	/*
-	 * possibly need to handle passworded db case here
-	 */
-	*slot = PK11_GetInternalKeySlot();
-	if (*slot == NULL) {
-		LSWDBGP(DBG_BASE, buf) {
-			jam(buf, "NSS: cert import calling PK11_GetInternalKeySlot() failed: ");
-			jam_nss_error(buf);
-		}
-		return false;
-	}
-	return true;
-}
 
 static bool crl_is_current(CERTSignedCrl *crl)
 {
@@ -129,23 +109,10 @@ static void log_bad_cert(struct logger *logger, const char *prefix,
 
 		last_sn = node->cert->subjectName;
 		last_error = node->error;
-		llog(RC_LOG_SERIOUS, logger,
-			    "certificate %s failed %s verification",
-			    node->cert->subjectName, usage);
 		/* ??? we ignore node->depth and node->arg */
-		llog(RC_LOG_SERIOUS, logger, "NSS %s: %s", prefix,
-			    nss_err_str(node->error));
-		/*
-		 * XXX: this redundant log message is to keep tests happy -
-		 * the above ERROR: line will have already explained the the
-		 * problem.
-		 *
-		 * Two things should change - drop the below, and prefix the
-		 * above with "NSS ERROR: ".
-		 */
-		if (node->error == SEC_ERROR_REVOKED_CERTIFICATE) {
-			llog(RC_LOG_SERIOUS, logger, "certificate revoked!");
-		}
+		llog_nss_error_code(RC_LOG_SERIOUS, logger, node->error,
+				    "%s: %s certificate %s invalid",
+				    prefix, usage, node->cert->subjectName);
 	}
 }
 
@@ -413,12 +380,11 @@ static void add_decoded_cert(CERTCertDBHandle *handle,
 	if (libreswan_fipsmode()) {
 		SECKEYPublicKey *pk = CERT_ExtractPublicKey(cert);
 		passert(pk != NULL);
-		if (pk->keyType == rsaKey &&
-			((pk->u.rsa.modulus.len * BITS_PER_BYTE) < FIPS_MIN_RSA_KEY_SIZE)) {
+		unsigned key_bit_size = pk->u.rsa.modulus.len * BITS_PER_BYTE;
+		if (pk->keyType == rsaKey && key_bit_size < FIPS_MIN_RSA_KEY_SIZE) {
 			llog(RC_LOG, logger,
-			     "FIPS: rejecting peer cert with key size %d under %d: %s",
-			     pk->u.rsa.modulus.len * BITS_PER_BYTE,
-			     FIPS_MIN_RSA_KEY_SIZE,
+			     "FIPS: rejecting peer cert with key size %u under %u: %s",
+			     key_bit_size, FIPS_MIN_RSA_KEY_SIZE,
 			     cert->subjectName);
 			SECKEY_DestroyPublicKey(pk);
 			CERT_DestroyCertificate(cert);
@@ -541,22 +507,20 @@ struct verified_certs find_and_verify_certs(struct logger *logger,
 		return result;
 	}
 
-	PK11SlotInfo *slot = NULL;
-	if (!prepare_nss_import(&slot)) {
-		/* logged by above */
-		return result;
-	}
-
 	if (root_certs_empty(root_certs)) {
-		llog(RC_LOG, logger, "no Certificate Authority in NSS Certificate DB! certificate payloads discarded");
+		llog(RC_LOG, logger,
+		     "no Certificate Authority in NSS Certificate DB! certificate payloads discarded");
 		return result;
 	}
 
 	/*
-	 * CERT_GetDefaultCertDB() simply returns the contents of a
-	 * static variable set by NSS_Initialize().  It doesn't check
-	 * the value and doesn't set PR error.  Short of calling
-	 * CERT_SetDefaultCertDB(NULL), the value can never be NULL.
+	 * CERT_GetDefaultCertDB() returns the contents of a static
+	 * variable set by NSS_Initialize().  It doesn't check the
+	 * value, doesn't set PR error, and doesn't add a reference
+	 * count.
+	 *
+	 * Short of calling CERT_SetDefaultCertDB(NULL), the value can
+	 * never be NULL.
 	 */
 	CERTCertDBHandle *handle = CERT_GetDefaultCertDB();
 	passert(handle != NULL);

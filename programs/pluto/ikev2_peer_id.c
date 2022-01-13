@@ -37,170 +37,7 @@
 #include "demux.h"
 #include "unpack.h"
 #include "pluto_x509.h"
-
-static diag_t responder_match_initiator_id_counted(struct ike_sa *ike,
-						   struct id peer_id,
-						   struct id *tarzan_id,
-						   struct msg_digest *md, int depth)
-{
-	if (depth > 10) {
-		/* should not happen, but it would be nice to survive */
-		return diag("decoding IKEv2 peer ID failed due to confusion");
-	}
-
-	bool must_switch = false;
-
-	/* start considering connection */
-
-	struct connection *c = ike->sa.st_connection;
-
-	/*
-	 * If there are certs, try re-running the id check.
-	 */
-	bool remote_cert_matches_id = false;
-	if (ike->sa.st_remote_certs.verified != NULL) {
-		diag_t d = match_end_cert_id(ike->sa.st_remote_certs.verified,
-					     &c->spd.that.id /*ID_FROMCERT => updated*/);
-		if (d == NULL) {
-			dbg("X509: CERT and ID matches current connection");
-			remote_cert_matches_id = true;
-		} else {
-			llog_diag(RC_LOG_SERIOUS, ike->sa.st_logger, &d, "%s", "");
-			if (!LIN(POLICY_ALLOW_NO_SAN, c->policy)) {
-				diag_t d = diag("X509: connection failed due to unmatched IKE ID in certificate SAN");
-				llog_diag(RC_LOG, ike->sa.st_logger, &d, "%s", "");
-				must_switch = true;
-			} else {
-				log_state(RC_LOG, &ike->sa, "X509: connection allows unmatched IKE ID and certificate SAN");
-			}
-		}
-	}
-
-	/* process any CERTREQ payloads */
-	ikev2_decode_cr(md, ike->sa.st_logger);
-
-	/*
-	 * Figure out the authentication, use both what the initiator
-	 * suggested and what the current connection contains.
-	 */
-	uint16_t auth = md->chain[ISAKMP_NEXT_v2AUTH]->payload.v2auth.isaa_auth_method;
-	enum keyword_authby authby = AUTHBY_NEVER;
-
-	switch (auth) {
-	case IKEv2_AUTH_RSA:
-		authby = AUTHBY_RSASIG;
-		break;
-	case IKEv2_AUTH_PSK:
-		authby = AUTHBY_PSK;
-		break;
-	case IKEv2_AUTH_NULL:
-		authby = AUTHBY_NULL;
-		break;
-	case IKEv2_AUTH_DIGSIG:
-		if (c->policy & POLICY_RSASIG) {
-			authby = AUTHBY_RSASIG;
-			break;
-		}
-		if (c->policy & POLICY_ECDSA) {
-			authby = AUTHBY_ECDSA;
-			break;
-		}
-		/* FALL THROUGH */
-	case IKEv2_AUTH_NONE:
-	default:
-		dbg("ikev2 skipping refine_host_connection due to unknown policy");
-	}
-
-	/*
-	 * Now that we've decoded the ID payload, let's see if we
-	 * need to switch connections.
-	 * We must not switch horses if we initiated:
-	 * - if the initiation was explicit, we'd be ignoring user's intent
-	 * - if opportunistic, we'll lose our HOLD info
-	 */
-
-	if (authby != AUTHBY_NEVER) {
-		struct connection *r = NULL;
-		id_buf peer_str;
-		bool fromcert = peer_id.kind == ID_DER_ASN1_DN;
-
-		if (authby != AUTHBY_NULL) {
-			r = refine_host_connection_on_responder(&ike->sa, &peer_id, tarzan_id,
-								LEMPTY /* auth_policy */,
-								authby, &fromcert);
-		}
-
-		if (r == NULL) {
-			/* no "improvement" on c found */
-			if (DBGP(DBG_BASE)) {
-				id_buf peer_str;
-				DBG_log("no suitable connection for peer '%s'",
-					str_id(&peer_id, &peer_str));
-			}
-			/* can we continue with what we had? */
-			if (must_switch) {
-				return diag("Peer ID '%s' is not specified on the certificate SubjectAltName (SAN) and no better connection found",
-					    str_id(&peer_id, &peer_str));
-			}
-			/* if X.509, we should have valid peer/san */
-			if (ike->sa.st_remote_certs.verified != NULL && !remote_cert_matches_id) {
-				return diag("`Peer ID '%s' is not specified on the certificate SubjectAltName (SAN) and no better connection found",
-					    str_id(&peer_id, &peer_str));
-			}
-			if (!remote_cert_matches_id &&
-			    !same_id(&c->spd.that.id, &peer_id) &&
-			    c->spd.that.id.kind != ID_FROMCERT) {
-				if (LIN(POLICY_AUTH_NULL, c->policy) &&
-				    tarzan_id != NULL && tarzan_id->kind == ID_NULL) {
-					log_state(RC_LOG, &ike->sa,
-						  "Peer ID '%s' expects us to have ID_NULL and connection allows AUTH_NULL - allowing",
-						  str_id(&peer_id, &peer_str));
-					ike->sa.st_peer_wants_null = true;
-				} else {
-					id_buf peer_str;
-					return diag("Peer ID '%s' mismatched on first found connection and no better connection found",
-						    str_id(&peer_id, &peer_str));
-				}
-			} else {
-				dbg("peer ID matches and no better connection found - continuing with existing connection");
-			}
-		} else if (r != c) {
-			/* r is an improvement on c -- replace */
-			connection_buf cb, rb;
-			log_state(RC_LOG, &ike->sa,
-				  "switched from "PRI_CONNECTION" to "PRI_CONNECTION,
-				  pri_connection(c, &cb),
-				  pri_connection(r, &rb));
-			if (r->kind == CK_TEMPLATE || r->kind == CK_GROUP) {
-				/* instantiate it, filling in peer's ID */
-				r = rw_instantiate(r, &c->spd.that.host_addr,
-						   NULL, &peer_id);
-			}
-
-			update_state_connection(&ike->sa, r);
-			/* redo from scratch so we read and check CERT payload */
-			dbg("retrying ikev2_decode_peer_id_and_certs() with new conn");
-			return responder_match_initiator_id_counted(ike, peer_id, tarzan_id, md, depth + 1);
-		} else if (must_switch) {
-			id_buf peer_str;
-			return diag("Peer ID '%s' mismatched on first found connection and no better connection found",
-				    str_id(&peer_id, &peer_str));
-		}
-
-		if (c->spd.that.has_id_wildcards) {
-			duplicate_id(&c->spd.that.id, &peer_id);
-			c->spd.that.has_id_wildcards = false;
-		} else if (fromcert) {
-			dbg("copying ID for fromcert");
-			duplicate_id(&c->spd.that.id, &peer_id);
-		}
-	}
-
-	dn_buf dnb;
-	dbg("offered CA: '%s'", str_dn_or_null(c->spd.this.ca, "%none", &dnb));
-
-	return NULL;
-}
+#include "peer_id.h"
 
 static diag_t decode_v2_peer_id(const char *peer, struct payload_digest *const id_peer, struct id *peer_id)
 {
@@ -225,32 +62,96 @@ static diag_t decode_v2_peer_id(const char *peer, struct payload_digest *const i
 
 diag_t ikev2_responder_decode_initiator_id(struct ike_sa *ike, struct msg_digest *md)
 {
+	/* c = ike->sa.st_connection; <- not yet known */
 	passert(ike->sa.st_sa_role == SA_RESPONDER);
 
-	struct id initiator_id;
-	diag_t d = decode_v2_peer_id("initiator", md->chain[ISAKMP_NEXT_v2IDi], &initiator_id);
+	struct id peer_id;
+	diag_t d = decode_v2_peer_id("initiator", md->chain[ISAKMP_NEXT_v2IDi], &peer_id);
 	if (d != NULL) {
 		return d;
 	}
 
 	/* You Tarzan, me Jane? */
-	struct id tarzan_id;	/* may be unset */
-	struct id *tip = NULL;	/* tarzan ID pointer (or NULL) */
+	struct id tarzan_id_val;	/* may be unset */
+	struct id *tarzan_id = NULL;	/* tarzan ID pointer (or NULL) */
 	{
 		const struct payload_digest *const tarzan_pld = md->chain[ISAKMP_NEXT_v2IDr];
 
 		if (tarzan_pld != NULL) {
-			dbg("received IDr payload - extracting our alleged ID");
 			diag_t d = unpack_peer_id(tarzan_pld->payload.v2id.isai_type,
-						  &tarzan_id, &tarzan_pld->pbs);
+						  &tarzan_id_val, &tarzan_pld->pbs);
 			if (d != NULL) {
 				return diag_diag(&d, "IDr payload extraction failed: ");
 			}
-			tip = &tarzan_id;
+			tarzan_id = &tarzan_id_val;
+			id_buf idb;
+			dbg("received IDr - our alleged ID '%s'", str_id(tarzan_id, &idb));
 		}
 	}
 
-	return responder_match_initiator_id_counted(ike, initiator_id, tip, md, 0);
+	/*
+	 * Process any CERTREQ payloads.
+	 *
+	 * These are used as hints when selecting a better connection
+	 * based on ID.
+	 */
+	decode_v2_certificate_requests(&ike->sa, md);
+
+	/*
+	 * Convert the proposed connections into something this
+	 * responder might accept.
+	 *
+	 * DIGSIG seems a bit of a dodge, should this be looking
+	 * inside the auth proposal?
+	 */
+
+	enum ikev2_auth_method atype =
+		md->chain[ISAKMP_NEXT_v2AUTH]->payload.v2auth.isaa_auth_method;
+	enum keyword_authby proposed_authbys;
+	switch (atype) {
+	case IKEv2_AUTH_RSA:
+		proposed_authbys = LELEM(AUTHBY_RSASIG);
+		break;
+	case IKEv2_AUTH_PSK:
+		proposed_authbys = LELEM(AUTHBY_PSK);
+		break;
+	case IKEv2_AUTH_NULL:
+		proposed_authbys = LELEM(AUTHBY_NULL);
+		break;
+	case IKEv2_AUTH_DIGSIG:
+		proposed_authbys = LELEM(AUTHBY_RSASIG) | LELEM(AUTHBY_ECDSA);
+		break;
+	default:
+		dbg("ikev2 skipping refine_host_connection due to unknown policy");
+		return NULL;
+	}
+
+	/*
+	 * IS_MOST_REFINED is subtle.
+	 *
+	 * IS_MOST_REFINED: the state's (possibly updated) connection
+	 * is known to be the best there is (best can include the
+	 * current connection).
+	 *
+	 * !IS_MOST_REFINED: is less specific.  For IKEv1, the search
+	 * didn't find a best; for IKEv2 it can additionally mean that
+	 * there was no search because the initiator proposed
+	 * AUTHBY_NULL.  AUTHBY_NULL never switches as it is assumed
+	 * that the perfect connection was chosen during IKE_SA_INIT.
+	 *
+	 * Either way, !IS_MOST_REFINED leads to a same_id() and other
+	 * checks.
+	 *
+	 * This may change st->st_connection!
+	 * Our caller might be surprised!
+	 */
+       if (!LHAS(proposed_authbys, AUTHBY_NULL)) {
+	       refine_host_connection_of_state_on_responder(&ike->sa,
+							    proposed_authbys,
+							    &peer_id, tarzan_id);
+       }
+
+       return update_peer_id(ike, &peer_id, tarzan_id);
 }
 
 diag_t ikev2_initiator_decode_responder_id(struct ike_sa *ike, struct msg_digest *md)
@@ -263,56 +164,10 @@ diag_t ikev2_initiator_decode_responder_id(struct ike_sa *ike, struct msg_digest
 		return d;
 	}
 
-	/* start considering connection */
-
-	struct connection *c = ike->sa.st_connection;
-
-	/*
-	 * If there are certs, try running the id check.
-	 */
-	bool remote_cert_matches_id = false;
-	if (ike->sa.st_remote_certs.verified != NULL) {
-		diag_t d = match_end_cert_id(ike->sa.st_remote_certs.verified,
-					     &c->spd.that.id /*ID_FROMCERT => updated*/);
-		if (d == NULL) {
-			dbg("X509: CERT and ID matches current connection");
-			remote_cert_matches_id = true;
-		} else if (!LIN(POLICY_ALLOW_NO_SAN, c->policy)) {
-			return diag_diag(&d, "X509: authentication failed; ");
-		} else {
-			llog_diag(RC_LOG_SERIOUS, ike->sa.st_logger, &d, "%s", "");
-			log_state(RC_LOG, &ike->sa, "X509: connection allows unmatched IKE ID and certificate SAN");
-		}
-	}
-
 	/* process any CERTREQ payloads */
-	ikev2_decode_cr(md, ike->sa.st_logger);
+	decode_v2_certificate_requests(&ike->sa, md);
 
-	/*
-	 * Now that we've decoded the ID payload, let's see if we
-	 * need to switch connections.
-	 * We must not switch horses if we initiated:
-	 * - if the initiation was explicit, we'd be ignoring user's intent
-	 * - if opportunistic, we'll lose our HOLD info
-	 */
-	if (!remote_cert_matches_id &&
-	    !same_id(&c->spd.that.id, &responder_id) &&
-	    c->spd.that.id.kind != ID_FROMCERT) {
-		id_buf expect, found;
-		return diag("we require IKEv2 peer to have ID '%s', but peer declares '%s'",
-			    str_id(&c->spd.that.id, &expect),
-			    str_id(&responder_id, &found));
-	}
+	/* start considering connection */
+	return update_peer_id(ike, &responder_id, NULL/*tarzan isn't interesting*/);
 
-	if (c->spd.that.id.kind == ID_FROMCERT) {
-		if (responder_id.kind != ID_DER_ASN1_DN) {
-			return diag("peer ID is not a certificate type");
-		}
-		duplicate_id(&c->spd.that.id, &responder_id);
-	}
-
-	dn_buf dnb;
-	dbg("offered CA: '%s'", str_dn_or_null(c->spd.this.ca, "%none", &dnb));
-
-	return NULL;
 }

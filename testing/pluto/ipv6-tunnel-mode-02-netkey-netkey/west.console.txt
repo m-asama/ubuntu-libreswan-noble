@@ -119,16 +119,16 @@ west #
 000  
 000 Connection list:
 000  
-000 "v6-tunnel": 2001:db8:1:2::45<2001:db8:1:2::45>[@west]...2001:db8:1:2::23<2001:db8:1:2::23>[@east]; unrouted; eroute owner: #0
+000 "v6-tunnel": 2001:db8:1:2::45[@west]...2001:db8:1:2::23[@east]; unrouted; eroute owner: #0
 000 "v6-tunnel":     oriented; my_ip=unset; their_ip=unset; my_updown=ipsec _updown;
 000 "v6-tunnel":   xauth us:none, xauth them:none,  my_username=[any]; their_username=[any]
-000 "v6-tunnel":   our auth:rsasig, their auth:rsasig
+000 "v6-tunnel":   our auth:rsasig, their auth:rsasig, our autheap:none, their autheap:none;
 000 "v6-tunnel":   modecfg info: us:none, them:none, modecfg policy:push, dns:unset, domains:unset, cat:unset;
 000 "v6-tunnel":   sec_label:unset;
-000 "v6-tunnel":   ike_life: 28800s; ipsec_life: 28800s; replay_window: 32; rekey_margin: 540s; rekey_fuzz: 100%; keyingtries: 0;
+000 "v6-tunnel":   ike_life: 28800s; ipsec_life: 28800s; replay_window: 128; rekey_margin: 540s; rekey_fuzz: 100%; keyingtries: 0;
 000 "v6-tunnel":   retransmit-interval: 9999ms; retransmit-timeout: 99s; iketcp:no; iketcp-port:4500;
 000 "v6-tunnel":   initial-contact:no; cisco-unity:no; fake-strongswan:no; send-vendorid:no; send-no-esp-tfc:no;
-000 "v6-tunnel":   policy: IKEv1+RSASIG+ENCRYPT+TUNNEL+PFS+IKE_FRAG_ALLOW+ESN_NO;
+000 "v6-tunnel":   policy: IKEv1+RSASIG+ENCRYPT+TUNNEL+PFS+IKE_FRAG_ALLOW+ESN_NO+ESN_YES;
 000 "v6-tunnel":   conn_prio: 128,128; interface: eth1; metric: 0; mtu: unset; sa_prio:auto; sa_tfc:none;
 000 "v6-tunnel":   nflog-group: unset; mark: unset; vti-iface:unset; vti-routing:no; vti-shared:no; nic-offload:auto;
 000 "v6-tunnel":   our idtype: ID_FQDN; our id=@west; their idtype: ID_FQDN; their id=@east
@@ -155,9 +155,9 @@ west #
 002 "v6-tunnel" #1: Peer ID is ID_FQDN: '@east'
 003 "v6-tunnel" #1: authenticated using RSA with SHA1 and preloaded certificate '@east'
 004 "v6-tunnel" #1: IKE SA established {auth=RSA_SIG cipher=AES_CBC_256 integ=HMAC_SHA2_256 group=MODP2048}
-002 "v6-tunnel" #2: initiating Quick Mode IKEv1+RSASIG+ENCRYPT+TUNNEL+PFS+UP+IKE_FRAG_ALLOW+ESN_NO
+002 "v6-tunnel" #2: initiating Quick Mode IKEv1+RSASIG+ENCRYPT+TUNNEL+PFS+UP+IKE_FRAG_ALLOW+ESN_NO+ESN_YES
 1v1 "v6-tunnel" #2: sent Quick Mode request
-004 "v6-tunnel" #2: IPsec SA established tunnel mode {ESP=>0xESPESP <0xESPESP xfrm=AES_CBC_128-HMAC_SHA1_96 NATOA=none NATD=none DPD=passive}
+004 "v6-tunnel" #2: IPsec SA established tunnel mode {ESP=>0xESPESP <0xESPESP xfrm=AES_CBC_128-HMAC_SHA1_96 DPD=passive}
 west #
  ping6 -n -q -c 4 -I 2001:db8:1:2::45 2001:db8:1:2::23
 PING 2001:db8:1:2::23(2001:db8:1:2::23) from 2001:db8:1:2::45 : 56 data bytes
@@ -170,39 +170,47 @@ west NOW
 XFRM state:
 src 2001:db8:1:2::23 dst 2001:db8:1:2::45
 	proto esp spi 0xSPISPI reqid REQID mode tunnel
-	replay-window 32 flag af-unspec
+	replay-window 0 flag af-unspec
 	auth-trunc hmac(sha1) 0xHASHKEY 96
 	enc cbc(aes) 0xENCKEY
+	anti-replay esn context:
+	 seq-hi 0x0, seq 0xXX, oseq-hi 0x0, oseq 0xXX
+	 replay_window 128, bitmap-length 4
+	 00000000 00000000 00000000 XXXXXXXX 
 src 2001:db8:1:2::45 dst 2001:db8:1:2::23
 	proto esp spi 0xSPISPI reqid REQID mode tunnel
-	replay-window 32 flag af-unspec
+	replay-window 0 flag af-unspec
 	auth-trunc hmac(sha1) 0xHASHKEY 96
 	enc cbc(aes) 0xENCKEY
+	anti-replay esn context:
+	 seq-hi 0x0, seq 0xXX, oseq-hi 0x0, oseq 0xXX
+	 replay_window 128, bitmap-length 4
+	 00000000 00000000 00000000 XXXXXXXX 
 XFRM policy:
 src 2001:db8:1:2::23/128 dst 2001:db8:1:2::45/128
-	dir fwd priority 2031358 ptype main
+	dir fwd priority PRIORITY ptype main
 	tmpl src 2001:db8:1:2::23 dst 2001:db8:1:2::45
 		proto esp reqid REQID mode tunnel
 src 2001:db8:1:2::23/128 dst 2001:db8:1:2::45/128
-	dir in priority 2031358 ptype main
+	dir in priority PRIORITY ptype main
 	tmpl src 2001:db8:1:2::23 dst 2001:db8:1:2::45
 		proto esp reqid REQID mode tunnel
 src 2001:db8:1:2::45/128 dst 2001:db8:1:2::23/128
-	dir out priority 2031358 ptype main
+	dir out priority PRIORITY ptype main
 	tmpl src 2001:db8:1:2::45 dst 2001:db8:1:2::23
 		proto esp reqid REQID mode tunnel
 src ::/0 dst ::/0 proto ipv6-icmp type 135
-	dir fwd priority 1 ptype main
+	dir fwd priority PRIORITY ptype main
 src ::/0 dst ::/0 proto ipv6-icmp type 135
-	dir in priority 1 ptype main
+	dir in priority PRIORITY ptype main
 src ::/0 dst ::/0 proto ipv6-icmp type 135
-	dir out priority 1 ptype main
+	dir out priority PRIORITY ptype main
 src ::/0 dst ::/0 proto ipv6-icmp type 136
-	dir fwd priority 1 ptype main
+	dir fwd priority PRIORITY ptype main
 src ::/0 dst ::/0 proto ipv6-icmp type 136
-	dir in priority 1 ptype main
+	dir in priority PRIORITY ptype main
 src ::/0 dst ::/0 proto ipv6-icmp type 136
-	dir out priority 1 ptype main
+	dir out priority PRIORITY ptype main
 XFRM done
 IPSEC mangle TABLES
 NEW_IPSEC_CONN mangle TABLES
@@ -229,39 +237,47 @@ west NOW
 XFRM state:
 src 2001:db8:1:2::23 dst 2001:db8:1:2::45
 	proto esp spi 0xSPISPI reqid REQID mode tunnel
-	replay-window 32 flag af-unspec
+	replay-window 0 flag af-unspec
 	auth-trunc hmac(sha1) 0xHASHKEY 96
 	enc cbc(aes) 0xENCKEY
+	anti-replay esn context:
+	 seq-hi 0x0, seq 0xXX, oseq-hi 0x0, oseq 0xXX
+	 replay_window 128, bitmap-length 4
+	 00000000 00000000 00000000 XXXXXXXX 
 src 2001:db8:1:2::45 dst 2001:db8:1:2::23
 	proto esp spi 0xSPISPI reqid REQID mode tunnel
-	replay-window 32 flag af-unspec
+	replay-window 0 flag af-unspec
 	auth-trunc hmac(sha1) 0xHASHKEY 96
 	enc cbc(aes) 0xENCKEY
+	anti-replay esn context:
+	 seq-hi 0x0, seq 0xXX, oseq-hi 0x0, oseq 0xXX
+	 replay_window 128, bitmap-length 4
+	 00000000 00000000 00000000 XXXXXXXX 
 XFRM policy:
 src 2001:db8:1:2::23/128 dst 2001:db8:1:2::45/128
-	dir fwd priority 2031358 ptype main
+	dir fwd priority PRIORITY ptype main
 	tmpl src 2001:db8:1:2::23 dst 2001:db8:1:2::45
 		proto esp reqid REQID mode tunnel
 src 2001:db8:1:2::23/128 dst 2001:db8:1:2::45/128
-	dir in priority 2031358 ptype main
+	dir in priority PRIORITY ptype main
 	tmpl src 2001:db8:1:2::23 dst 2001:db8:1:2::45
 		proto esp reqid REQID mode tunnel
 src 2001:db8:1:2::45/128 dst 2001:db8:1:2::23/128
-	dir out priority 2031358 ptype main
+	dir out priority PRIORITY ptype main
 	tmpl src 2001:db8:1:2::45 dst 2001:db8:1:2::23
 		proto esp reqid REQID mode tunnel
 src ::/0 dst ::/0 proto ipv6-icmp type 135
-	dir fwd priority 1 ptype main
+	dir fwd priority PRIORITY ptype main
 src ::/0 dst ::/0 proto ipv6-icmp type 135
-	dir in priority 1 ptype main
+	dir in priority PRIORITY ptype main
 src ::/0 dst ::/0 proto ipv6-icmp type 135
-	dir out priority 1 ptype main
+	dir out priority PRIORITY ptype main
 src ::/0 dst ::/0 proto ipv6-icmp type 136
-	dir fwd priority 1 ptype main
+	dir fwd priority PRIORITY ptype main
 src ::/0 dst ::/0 proto ipv6-icmp type 136
-	dir in priority 1 ptype main
+	dir in priority PRIORITY ptype main
 src ::/0 dst ::/0 proto ipv6-icmp type 136
-	dir out priority 1 ptype main
+	dir out priority PRIORITY ptype main
 XFRM done
 IPSEC mangle TABLES
 NEW_IPSEC_CONN mangle TABLES

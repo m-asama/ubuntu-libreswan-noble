@@ -67,6 +67,7 @@
 #include "pluto_stats.h"
 #include "pending.h"
 #include "kernel.h"			/* for raw_policy() hack */
+#include "ikev2_proposals.h"
 
 static bool has_v2_IKE_AUTH_child_sa_payloads(const struct msg_digest *md)
 {
@@ -247,7 +248,7 @@ v2_notification_t process_v2_child_request_payloads(struct ike_sa *ike,
 {
 	struct connection *cc = larval_child->sa.st_connection;
 
-	pexpect(larval_child->sa.st_accepted_esp_or_ah_proposal != NULL);
+	pexpect(larval_child->sa.st_v2_accepted_proposal != NULL);
 
 	/*
 	 * Verify if transport / tunnel mode matches; update the
@@ -366,7 +367,7 @@ bool emit_v2_child_response_payloads(struct ike_sa *ike,
 		const struct ipsec_proto_info *proto_info = ikev2_child_sa_proto_info(larval_child);
 		shunk_t local_spi = THING_AS_SHUNK(proto_info->our_spi);
 		if (!ikev2_emit_sa_proposal(outpbs,
-					    larval_child->sa.st_accepted_esp_or_ah_proposal,
+					    larval_child->sa.st_v2_accepted_proposal,
 					    local_spi)) {
 			dbg("problem emitting accepted proposal");
 			return false;
@@ -671,55 +672,42 @@ bool ikev2_parse_cp_r_body(struct payload_digest *cp_pd, struct child_sa *child)
 	return true;
 }
 
-stf_status process_v2_childs_sa_payload(const char *what,
-					struct ike_sa *ike, struct child_sa *child,
-					struct msg_digest *md, bool expect_accepted_proposal)
+v2_notification_t process_v2_childs_sa_payload(const char *what,
+					       struct ike_sa *ike UNUSED,
+					       struct child_sa *child,
+					       struct msg_digest *md,
+					       const struct ikev2_proposals *child_proposals,
+					       bool expect_accepted_proposal)
 {
 	struct connection *c = child->sa.st_connection;
 	struct payload_digest *const sa_pd = md->chain[ISAKMP_NEXT_v2SA];
 	enum isakmp_xchg_type isa_xchg = md->hdr.isa_xchg;
 	struct ipsec_proto_info *proto_info = ikev2_child_sa_proto_info(child);
-	stf_status ret;
+	v2_notification_t n;
 
-	struct ikev2_proposals *child_proposals;
-	if (isa_xchg == ISAKMP_v2_CREATE_CHILD_SA) {
-		const struct dh_desc *default_dh = (c->policy & POLICY_PFS) != LEMPTY
-			? ike->sa.st_oakley.ta_dh
-			: &ike_alg_dh_none;
-		child_proposals = get_v2_create_child_proposals(c, what, default_dh,
-								child->sa.st_logger);
-	} else {
-		child_proposals = get_v2_ike_auth_child_proposals(c, what,
-								  child->sa.st_logger);
-	}
-
-	ret = ikev2_process_sa_payload(what,
-				       &sa_pd->pbs,
-				       /*expect_ike*/ false,
-				       /*expect_spi*/ true,
-				       expect_accepted_proposal,
-				       LIN(POLICY_OPPORTUNISTIC, c->policy),
-				       &child->sa.st_accepted_esp_or_ah_proposal,
-				       child_proposals, child->sa.st_logger);
-
-	if (ret != STF_OK) {
-		LLOG_JAMBUF(RC_LOG_SERIOUS, child->sa.st_logger, buf) {
-			jam_string(buf, what);
-			jam(buf, " failed, responder SA processing returned ");
-			jam_v2_stf_status(buf, ret);
-		}
-		pexpect(ret > STF_FAIL);
-		return ret;
+	n = ikev2_process_sa_payload(what,
+				     &sa_pd->pbs,
+				     /*expect_ike*/ false,
+				     /*expect_spi*/ true,
+				     expect_accepted_proposal,
+				     LIN(POLICY_OPPORTUNISTIC, c->policy),
+				     &child->sa.st_v2_accepted_proposal,
+				     child_proposals, child->sa.st_logger);
+	if (n != v2N_NOTHING_WRONG) {
+		llog_sa(RC_LOG_SERIOUS, child,
+			"%s failed, responder SA processing returned %s",
+			what, enum_name_short(&v2_notification_names, n));
+		return n;
 	}
 
 	if (DBGP(DBG_BASE)) {
-		DBG_log_ikev2_proposal(what, child->sa.st_accepted_esp_or_ah_proposal);
+		DBG_log_ikev2_proposal(what, child->sa.st_v2_accepted_proposal);
 	}
-	if (!ikev2_proposal_to_proto_info(child->sa.st_accepted_esp_or_ah_proposal, proto_info,
+	if (!ikev2_proposal_to_proto_info(child->sa.st_v2_accepted_proposal, proto_info,
 					  child->sa.st_logger)) {
-		log_state(RC_LOG_SERIOUS, &child->sa,
-			  "%s proposed/accepted a proposal we don't actually support!", what);
-		return STF_FATAL;
+		llog_sa(RC_LOG_SERIOUS, child,
+			"%s proposed/accepted a proposal we don't actually support!", what);
+		return v2N_NO_PROPOSAL_CHOSEN; /* lie */
 	}
 
 	/*
@@ -740,11 +728,11 @@ stf_status process_v2_childs_sa_payload(const char *what,
 	case SA_INITIATOR:
 		pexpect(expect_accepted_proposal);
 		if (accepted_dh != NULL && accepted_dh != child->sa.st_pfs_group) {
-			log_state(RC_LOG_SERIOUS, &child->sa,
-				  "expecting %s but remote's accepted proposal includes %s",
-				  child->sa.st_pfs_group == NULL ? "no DH" : child->sa.st_pfs_group->common.fqn,
-				  accepted_dh->common.fqn);
-			return STF_FATAL;
+			llog_sa(RC_LOG_SERIOUS, child,
+				"expecting %s but remote's accepted proposal includes %s",
+				child->sa.st_pfs_group == NULL ? "no DH" : child->sa.st_pfs_group->common.fqn,
+				accepted_dh->common.fqn);
+			return v2N_NO_PROPOSAL_CHOSEN;
 		}
 		child->sa.st_pfs_group = accepted_dh;
 		break;
@@ -778,29 +766,32 @@ stf_status process_v2_childs_sa_payload(const char *what,
 		child->sa.st_oakley = accepted_oakley;
 	}
 
-	return STF_OK;
+	return v2N_NOTHING_WRONG;
 }
 
-void jam_v2_child_details(struct jambuf *buf, struct state *child_sa)
+void llog_v2_child_sa_established(struct ike_sa *ike, struct child_sa *child)
 {
-	/* log Child SA Traffic Selector details for admin's pleasure */
-	struct connection *c = child_sa->st_connection;
-
-	const struct traffic_selector a = traffic_selector_from_end(&c->spd.this, "this");
-	const struct traffic_selector b = traffic_selector_from_end(&c->spd.that, "that");
-	range_buf ba, bb;
-	jam(buf, "IPsec %s [%s:%d-%d %d] -> [%s:%d-%d %d]",
-	    (c->policy & POLICY_TUNNEL ? "tunnel" : "transport"),
-	    str_range(&a.net, &ba),
-	    a.startport,
-	    a.endport,
-	    a.ipprotoid,
-	    str_range(&b.net, &bb),
-	    b.startport,
-	    b.endport,
-	    b.ipprotoid);
-	jam(buf, " ");
-	jam_child_sa_details(buf, child_sa);
+	struct connection *c = child->sa.st_connection;
+	LLOG_JAMBUF(RC_SUCCESS, child->sa.st_logger, buf) {
+		jam(buf, "established Child SA using "PRI_SO"; ",
+		    ike->sa.st_serialno);
+		/* log Child SA Traffic Selector details for admin's pleasure */
+		const struct traffic_selector a = traffic_selector_from_end(&c->spd.this, "this");
+		const struct traffic_selector b = traffic_selector_from_end(&c->spd.that, "that");
+		range_buf ba, bb;
+		jam(buf, "IPsec %s [%s:%d-%d %d] -> [%s:%d-%d %d]",
+		    (c->policy & POLICY_TUNNEL ? "tunnel" : "transport"),
+		    str_range(&a.net, &ba),
+		    a.startport,
+		    a.endport,
+		    a.ipprotoid,
+		    str_range(&b.net, &bb),
+		    b.startport,
+		    b.endport,
+		    b.ipprotoid);
+		jam(buf, " ");
+		jam_child_sa_details(buf, &child->sa);
+	}
 }
 
 void v2_child_sa_established(struct ike_sa *ike, struct child_sa *child)
@@ -809,10 +800,7 @@ void v2_child_sa_established(struct ike_sa *ike, struct child_sa *child)
 
 	pstat_sa_established(&child->sa);
 
-	LLOG_JAMBUF(RC_SUCCESS, child->sa.st_logger, buf) {
-		jam(buf, "%s; ", child->sa.st_state->story);
-		jam_v2_child_details(buf, &child->sa);
-	}
+	llog_v2_child_sa_established(ike, child);
 
 	schedule_v2_replace_event(&child->sa);
 
@@ -895,7 +883,7 @@ v2_notification_t process_v2_child_response_payloads(struct ike_sa *ike, struct 
 		esb_buf esb;
 		log_state(RC_LOG_SERIOUS, &child->sa, "received ERROR NOTIFY (%d): %s ",
 			  md->v2N_error,
-			  enum_show(&ikev2_notify_names, md->v2N_error, &esb));
+			  enum_show(&v2_notification_names, md->v2N_error, &esb));
 		return md->v2N_error;
 	}
 
@@ -1032,21 +1020,14 @@ v2_notification_t process_v2_IKE_AUTH_request_child_sa_payloads(struct ike_sa *i
 		return n;
 	}
 
-	stf_status ret;
-	ret = process_v2_childs_sa_payload("IKE_AUTH responder matching remote ESP/AH proposals",
-					   ike, child, md,
-					   /*expect-accepted-proposal?*/false);
-	LSWDBGP(DBG_BASE, buf) {
-		jam(buf, "process_v2_childs_sa_payload returned ");
-		jam_v2_stf_status(buf, ret);
-	}
-	if (ret != STF_OK) {
+	n = process_v2_childs_sa_payload("IKE_AUTH responder matching remote ESP/AH proposals",
+					 ike, child, md,
+					 child->sa.st_connection->config->v2_ike_auth_child_proposals,
+					 /*expect-accepted-proposal?*/false);
+	dbg("process_v2_childs_sa_payload returned %s", enum_name(&v2_notification_names, n));
+	if (n != v2N_NOTHING_WRONG) {
 		/* already logged */
 		delete_state(&child->sa);
-		if (ret <= STF_FAIL) {
-			return v2N_INVALID_SYNTAX; /* fatal */
-		}
-		v2_notification_t n = ret - STF_FAIL;
 		return n;
 	}
 
@@ -1107,6 +1088,8 @@ v2_notification_t process_v2_IKE_AUTH_request_child_sa_payloads(struct ike_sa *i
 v2_notification_t process_v2_IKE_AUTH_response_child_sa_payloads(struct ike_sa *ike,
 								 struct msg_digest *response_md)
 {
+	v2_notification_t n;
+
 	if (impair.ignore_v2_ike_auth_child) {
 		/* Try to ignore the CHILD SA payloads. */
 		if (!has_v2_IKE_AUTH_child_sa_payloads(response_md)) {
@@ -1164,10 +1147,10 @@ v2_notification_t process_v2_IKE_AUTH_response_child_sa_payloads(struct ike_sa *
 			 * now.  It provides an anchor when looking at
 			 * test changes.
 			 */
-			esb_buf esb;
+			enum_buf esb;
 			llog_sa(RC_LOG_SERIOUS, child,
 				"IKE_AUTH response rejected Child SA with %s",
-				enum_show_short(&ikev2_notify_names, n, &esb));
+				str_enum_short(&v2_notification_names, n, &esb));
 			connection_buf cb;
 			dbg("unpending IKE SA #%lu CHILD SA #%lu connection "PRI_CONNECTION,
 			    ike->sa.st_serialno, child->sa.st_serialno,
@@ -1216,16 +1199,13 @@ v2_notification_t process_v2_IKE_AUTH_response_child_sa_payloads(struct ike_sa *
 	}
 
 	/* examine and accept SA ESP/AH proposals */
-	stf_status res;
 
-	res = process_v2_childs_sa_payload("IKE_AUTH initiator accepting remote ESP/AH proposal",
-					   ike, child,
-					   response_md, /*expect-accepted-proposal?*/true);
-	if (res > STF_FAIL) {
-		v2_notification_t n = res - STF_FAIL;
+	n = process_v2_childs_sa_payload("IKE_AUTH initiator accepting remote ESP/AH proposal",
+					 ike, child, response_md,
+					 child->sa.st_connection->config->v2_ike_auth_child_proposals,
+					 /*expect-accepted-proposal?*/true);
+	if (n != v2N_NOTHING_WRONG) {
 		return n;
-	} else if (res != STF_OK) {
-		return v2N_INVALID_SYNTAX; /* fatal */
 	}
 
 	/*
@@ -1248,16 +1228,16 @@ v2_notification_t process_v2_IKE_AUTH_response_child_sa_payloads(struct ike_sa *
 		}
 	}
 
-	v2_notification_t n = process_v2_child_response_payloads(ike, child, response_md);
+	n = process_v2_child_response_payloads(ike, child, response_md);
 	if (n != v2N_NOTHING_WRONG) {
 		if (v2_notification_fatal(n)) {
 			llog_sa(RC_LOG_SERIOUS, child,
 				"CHILD SA encountered fatal error: %s",
-				enum_name_short(&ikev2_notify_names, n));
+				enum_name_short(&v2_notification_names, n));
 		} else {
 			llog_sa(RC_LOG_SERIOUS, child,
 				"CHILD SA failed: %s",
-				enum_name_short(&ikev2_notify_names, n));
+				enum_name_short(&v2_notification_names, n));
 		}
 		return n;
 	}
@@ -1271,8 +1251,8 @@ v2_notification_t process_v2_IKE_AUTH_response_child_sa_payloads(struct ike_sa *
 	 */
 	v2_child_sa_established(ike, child);
 	/* hack; cover all bases; handled by close any whacks? */
-	close_any(&child->sa.st_logger->object_whackfd);
-	close_any(&child->sa.st_logger->global_whackfd);
+	fd_delref(&child->sa.st_logger->object_whackfd);
+	fd_delref(&child->sa.st_logger->global_whackfd);
 
 	return v2N_NOTHING_WRONG;
 }

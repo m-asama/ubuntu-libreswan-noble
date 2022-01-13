@@ -33,12 +33,13 @@
 
 struct state;   /* forward declaration of tag */
 struct iface_endpoint;
+struct logger;
 
 /*
  * Used by UDP and TCP to inject packets.
  */
 
-void process_iface_packet(/*evutil_socket_t*/int fd, const short event, void *ifp_arg);
+void process_iface_packet(int fd, void *ifp_arg, struct logger *logger);
 
 /* State transition function infrastructure
  *
@@ -139,12 +140,11 @@ enum v1_pb {
 struct msg_digest {
 	refcnt_t refcnt;
 	chunk_t raw_packet;			/* (v1) if encrypted, received packet before decryption */
-	const struct iface_endpoint *iface;		/* interface on which message arrived */
+	struct iface_endpoint *iface;		/* interface on which message arrived */
 	ip_endpoint sender;			/* address:port where message came from */
 	struct isakmp_hdr hdr;			/* message's header */
 	bool encrypted;				/* (v1) was it encrypted? */
 	const struct state_v1_microcode *smc;	/* (v1) microcode for initial state */
-	const struct v2_state_transition *svm;	/* (v2) microcode for initial state */
 	bool new_iv_set;			/* (v1) */
 	struct state *v1_st;			/* (v1) current state object */
 	struct logger *md_logger;		/* logger for this MD */
@@ -156,8 +156,8 @@ struct msg_digest {
 	bool ikev2;				/* Peer supports IKEv2 */
 	bool fragvid;				/* (v1) Peer supports FRAGMENTATION */
 	bool nortel;				/* (v1) Peer requires Nortel specific workaround */
-	bool event_already_set;			/* (v1) */
 	bool fake_clone;			/* is this a fake (clone) message */
+	unsigned v2_frags_total;		/* total fragments */
 
 	/*
 	 * Note that .pd[] is indexed using either enum v1_pd or enum
@@ -228,29 +228,26 @@ struct msg_digest {
 enum ike_version hdr_ike_version(const struct isakmp_hdr *hdr);
 enum message_role v2_msg_role(const struct msg_digest *md);
 
-extern struct msg_digest *alloc_md(const struct iface_endpoint *ifp,
+extern struct msg_digest *alloc_md(struct iface_endpoint *ifp,
 				   const ip_endpoint *sender,
 				   where_t where);
-struct msg_digest *md_addref(struct msg_digest *md, where_t where);
-void md_delref(struct msg_digest **mdp, where_t where);
+struct msg_digest *md_addref_where(struct msg_digest *md, where_t where);
+#define md_addref(MD) md_addref_where(MD, HERE)
+void md_delref_where(struct msg_digest **mdp, where_t where);
+#define md_delref(MDP) md_delref_where(MDP, HERE)
 
 /* only the buffer */
 struct msg_digest *clone_raw_md(struct msg_digest *md, where_t where);
 
-void schedule_md_event(const char *name, struct msg_digest *md);
+void schedule_md_event(const char *story, struct msg_digest *md);
 
 extern void process_packet(struct msg_digest **mdp);
 
 extern char *cisco_stringify(pb_stream *pbs, const char *attr_name,
 			     bool keep, struct logger *logger);
 
-extern void lswlog_msg_digest(struct jambuf *log, const struct msg_digest *md);
+extern void jam_msg_digest(struct jambuf *log, const struct msg_digest *md);
 
-/*
- * old stuff.
- */
-#define release_any_md(MDP) md_delref(MDP, HERE)
-
-void free_demux(void);
+void shutdown_demux(void);
 
 #endif /* _DEMUX_H */

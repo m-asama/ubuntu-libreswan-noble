@@ -28,7 +28,6 @@ class Test:
                  saved_test_output_directory=None,
                  testsuite_output_directory=None,
                  kind="kvmplutotest", status="good"):
-        self.logger = logutil.getLogger(__name__)
         # basics
         self.kind = kind
         self.status = status
@@ -41,6 +40,8 @@ class Test:
         # The test's name is the same as the directory's basename.
         self.name = os.path.basename(test_directory)
         self.full_name = "test " + self.name
+
+        self.logger = logutil.getLogger(self.name)
 
         # Construct the test's relative directory path such that it
         # always contains the test directory name (i.e., the test
@@ -193,7 +194,7 @@ def add_arguments(parser):
 
     group.add_argument("--testing-directory", metavar="DIRECTORY",
                        default=utilsdir.relpath(".."),
-                       help="directory containg 'sanitizers/', 'default-testparams.sh' and 'pluto' along with other scripts and files used to perform test postmortem; default: '%(default)s/'")
+                       help="directory containing 'sanitizers/', 'default-testparams.sh' and 'pluto' along with other scripts and files used to perform test postmortem; default: '%(default)s/'")
 
     # There are two outputs: old and new; how to differentiate?
     group.add_argument("--testsuite-output", metavar="OUTPUT-DIRECTORY",

@@ -25,7 +25,6 @@
 #include "demux.h"
 #include "impair_message.h"
 #include "state.h"
-#include "state_db.h"		/* for FOR_EACH_STATE */
 
 /*
  * Track each unique message.
@@ -158,8 +157,10 @@ bool impair_incoming_message(struct msg_digest *md)
 	}
 
 	/* hack to also log to whack */
-	struct state *st;
-	FOR_EACH_STATE_NEW2OLD(st) {
+
+	struct state_filter sf = { .where = HERE, };
+	while (next_state_new2old(&sf)) {
+		struct state *st = sf.st;
 		if (st->st_logger->object_whackfd != NULL) {
 			llog(RC_LOG, st->st_logger, "IMPAIR: drop incoming message %u",
 				    impairment.message_nr);

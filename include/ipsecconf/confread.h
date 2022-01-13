@@ -42,8 +42,8 @@ struct logger;
 #define ALSO_LIMIT 32
 
 enum keyword_set {
-	k_unset   = FALSE,
-	k_set     = TRUE,
+	k_unset   = false,
+	k_set     = true,
 	k_default = 2
 };
 typedef char *ksf[KEY_STRINGS_ROOF];
@@ -108,6 +108,9 @@ struct starter_conn {
 	enum ike_version ike_version;
 	lset_t policy;
 	lset_t sighash_policy;
+	enum shunt_policy prospective_shunt;
+	enum shunt_policy negotiation_shunt;
+	enum shunt_policy failure_shunt;
 
 	char **alsos;	/* pointer to NULL-terminated array of strings */
 

@@ -51,8 +51,8 @@ bool oriented(const struct connection *c)
 static void swap_ends(struct connection *c)
 {
 	struct spd_route *sr = &c->spd;
-	struct end this = sr->this;
 
+	struct end this = sr->this;
 	sr->this = sr->that;
 	sr->that = this;
 
@@ -64,10 +64,10 @@ static void swap_ends(struct connection *c)
 	 * In case of asymmetric auth c->policy contains left.authby.
 	 * This magic will help responder to find connection during INIT.
 	 */
-	if (sr->this.authby != sr->that.authby)
+	if (sr->this.host->config->authby != sr->that.host->config->authby)
 	{
 		c->policy &= ~POLICY_ID_AUTH_MASK;
-		switch (sr->this.authby) {
+		switch (sr->this.host->config->authby) {
 		case AUTHBY_PSK:
 			c->policy |= POLICY_PSK;
 			break;
@@ -84,17 +84,21 @@ static void swap_ends(struct connection *c)
 			/* nothing to add */
 			break;
 		default:
-			bad_case(sr->this.authby);
+			bad_case(sr->this.host->config->authby);
 		}
 	}
 	/* re-compute the base policy priority using the swapped left/right */
 	set_policy_prio(c);
+	/* rehash end dependent hashes */
+	rehash_db_connection_that_id(c);
+	for (struct spd_route *sr = &c->spd; sr != NULL; sr = sr->spd_next) {
+		rehash_db_spd_route_remote_client(sr);
+	}
 }
 
-static bool orient_new_iface_endpoint(struct connection *c, struct fd *whackfd, bool this)
+static bool orient_new_iface_endpoint(struct connection *c, struct end *end)
 {
-	struct end *end = (this ? &c->spd.this : &c->spd.that);
-	if (end->config->host.ikeport == 0) {
+	if (end->host->config->ikeport == 0) {
 		return false;
 	}
 	if (address_is_unset(&end->host_addr)) {
@@ -105,33 +109,60 @@ static bool orient_new_iface_endpoint(struct connection *c, struct fd *whackfd, 
 		return false;
 	}
 	/*
-	 * assume UDP for now
-	 *
 	 * A custom IKEPORT should not float away to port 4500.
 	 * Assume a custom port always has the prefix (like 4500 and
 	 * not 500).  Perhaps it doesn't belong in iface?
 	 *
-	 * XXX: should this log globally, or against the connection,
-	 * or against the state?
+	 * Log against the connection that is causing the interface's
+	 * port to be opened.
+	 *
+	 * XXX: what happens if a second connection is also interested
+	 * in the interface?
+	 *
+	 * XXX: what about IPv4 vs IPv6, host_addr would have pinned
+	 * that down?
 	 */
-	struct logger logger[1] = { GLOBAL_LOGGER(whackfd), };
-	struct iface_endpoint *ifp = bind_iface_endpoint(dev, &udp_iface_io,
-							 ip_hport(end->config->host.ikeport),
-							 true/*esp_encapsulation_enabled*/,
-							 false/*float_nat_initiator*/,
-							 logger);
-	if (ifp == NULL) {
-		dbg("could not create new interface");
+	const bool esp_encapsulation_enabled = true;
+	const bool float_nat_initiator = false;
+
+	struct iface_endpoint *ifp = NULL;
+	switch (c->iketcp) {
+	case IKE_TCP_NO:
+		if (pluto_listen_udp) {
+			ifp = bind_iface_endpoint(dev, &udp_iface_io,
+						  ip_hport(end->host->config->ikeport),
+						  esp_encapsulation_enabled,
+						  float_nat_initiator,
+						  c->logger);
+			if (ifp == NULL) {
+				dbg("could not create new UDP interface");
+				return false;
+			}
+		}
+		break;
+	case IKE_TCP_ONLY:
+		if (pluto_listen_tcp) {
+			ifp = bind_iface_endpoint(dev, &iketcp_iface_io,
+						  ip_hport(end->host->config->ikeport),
+						  esp_encapsulation_enabled,
+						  float_nat_initiator,
+						  c->logger);
+			if (ifp == NULL) {
+				dbg("could not create new TCP interface");
+				return false;
+			}
+		}
+		break;
+	case IKE_TCP_FALLBACK:
 		return false;
 	}
+
 	/* already logged */
-	c->interface = ifp;
-	if (!this) {
-		dbg("swapping to that; new interface");
-		swap_ends(c);
-	}
+	pexpect(ifp != NULL);
+	pexpect(c->interface == NULL);
+	c->interface = iface_endpoint_addref(ifp); /* from bind */
 	if (listening) {
-		listen_on_iface_endpoint(ifp, logger);
+		listen_on_iface_endpoint(ifp, c->logger);
 	}
 	return true;
 }
@@ -151,7 +182,7 @@ static bool end_matches_iface_endpoint(const struct end *end,
 	 */
 	ip_port port = end_host_port(end, other_end);
 	ip_endpoint host_end = endpoint_from_address_protocol_port(host_addr,
-								   ifp->protocol,
+								   ifp->io->protocol,
 								   port);
 	return endpoint_eq_endpoint(host_end, ifp->local_endpoint);
 }
@@ -175,8 +206,17 @@ bool orient(struct connection *c, struct logger *logger)
 	    pri_hport(end_host_port(&c->spd.that, &c->spd.this)),
 	    c->remote->host.ikeport, bool_str(c->spd.that.host_encap));
 	set_policy_prio(c); /* for updates */
-	bool swap = false;
-	for (const struct iface_endpoint *ifp = interfaces; ifp != NULL; ifp = ifp->next) {
+
+	/*
+	 * Save match; don't update the connection until all the
+	 * interfaces have been checked.  More than one could match,
+	 * oops!
+	 */
+	pexpect(c->interface == NULL); /* aka not oriented */
+	bool matching_swaps_end = false;
+	struct iface_endpoint *matching_ifp = NULL;
+
+	for (struct iface_endpoint *ifp = interfaces; ifp != NULL; ifp = ifp->next) {
 
 		/* XXX: check connection allows p->protocol? */
 		bool this = end_matches_iface_endpoint(&c->spd.this, &c->spd.that, ifp);
@@ -190,7 +230,6 @@ bool orient(struct connection *c, struct logger *logger)
 			     pri_connection(c, &cib),
 			     ifp->ip_dev->id_rname);
 			terminate_connections_by_name(c->name, /*quiet?*/false, logger);
-			c->interface = NULL; /* withdraw orientation */
 			return false;
 		}
 
@@ -201,11 +240,15 @@ bool orient(struct connection *c, struct logger *logger)
 			    c->spd.this.config->leftright, c->spd.that.config->leftright);
 			continue;
 		}
+
 		pexpect(this != that); /* only one */
 
-		if (oriented(c)) {
-			/* oops, second match */
-			if (c->interface->ip_dev == ifp->ip_dev) {
+		if (matching_ifp != NULL) {
+			/*
+			 * Oops there's already a MATCHING_IFP.  Try
+			 * to be helpful with the log line.
+			 */
+			if (matching_ifp->ip_dev == ifp->ip_dev) {
 				connection_buf cib;
 				llog(RC_LOG_SERIOUS, logger,
 				     "both sides of "PRI_CONNECTION" are our interface %s!",
@@ -221,39 +264,40 @@ bool orient(struct connection *c, struct logger *logger)
 				connection_buf cib;
 				address_buf cb, ifpb;
 				llog(RC_LOG_SERIOUS, logger,
-				     "two interfaces match \"%s\"%s (%s %s, %s %s)",
+				     "two interfaces match "PRI_CONNECTION" (%s %s, %s %s)",
 				     pri_connection(c, &cib),
-				     c->interface->ip_dev->id_rname,
-				     str_address(&c->interface->ip_dev->id_address, &cb),
+				     matching_ifp->ip_dev->id_rname,
+				     str_address(&matching_ifp->ip_dev->id_address, &cb),
 				     ifp->ip_dev->id_rname,
 				     str_address(&ifp->ip_dev->id_address, &ifpb));
 			}
 			terminate_connections_by_name(c->name, /*quiet?*/false, logger);
-			c->interface = NULL; /* withdraw orientation */
 			return false;
 		}
 
-		/* orient then continue search */
+		/* save match, and then continue search */
+		matching_ifp = ifp;
 		passert(this != that); /* only one */
 		if (this) {
 			endpoint_buf eb;
 			dbg("  interface endpoint %s matches %s(THIS); orienting",
 			    str_endpoint(&ifp->local_endpoint, &eb),
 			    c->spd.this.config->leftright);
-			swap = false;
+			matching_swaps_end = false;
 		}
 		if (that) {
 			endpoint_buf eb;
 			dbg("  interface endpoint %s matches %s(THAT); orienting and swapping",
 			    str_endpoint(&ifp->local_endpoint, &eb),
 			    c->spd.that.config->leftright);
-			swap = true;
+			matching_swaps_end = true;
 		}
-		c->interface = ifp;
-		passert(oriented(c));
 	}
-	if (oriented(c)) {
-		if (swap) {
+
+	if (matching_ifp != NULL) {
+		pexpect(c->interface == NULL); /* wasn't updated */
+		c->interface = iface_endpoint_addref(matching_ifp);
+		if (matching_swaps_end) {
 			dbg("  swapping ends so that %s(THAT) is oriented as (THIS)",
 			    c->spd.that.config->leftright);
 			swap_ends(c);
@@ -261,13 +305,19 @@ bool orient(struct connection *c, struct logger *logger)
 		return true;
 	}
 
-	/* No existing interface worked, should a new one be created? */
+	/*
+	 * No existing interface worked, create a new one?
+	 */
 
-	if (orient_new_iface_endpoint(c, logger->global_whackfd, true)) {
+	if (orient_new_iface_endpoint(c, &c->spd.this)) {
 		return true;
 	}
-	if (orient_new_iface_endpoint(c, logger->global_whackfd, false)) {
+
+	if (orient_new_iface_endpoint(c, &c->spd.that)) {
+		dbg("  swapping to that; new interface");
+		swap_ends(c);
 		return true;
 	}
+
 	return false;
 }

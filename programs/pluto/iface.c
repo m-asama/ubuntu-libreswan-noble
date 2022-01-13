@@ -45,22 +45,28 @@
 
 struct iface_endpoint *interfaces = NULL;  /* public interfaces */
 
+static void jam_iface_endpoint(struct jambuf *buf, const struct iface_endpoint *ifp)
+{
+	jam(buf, "%d", ifp->fd);
+}
+
+LIST_INFO(iface_endpoint, entry, iface_endpoint_info, jam_iface_endpoint);
+static struct list_head iface_endpoints = INIT_LIST_HEAD(&iface_endpoints,
+							 &iface_endpoint_info);
+
 /*
  * The interfaces - eth0 ...
  */
 
-static void jam_iface_dev(struct jambuf *buf, const void *data)
+static void jam_iface_dev(struct jambuf *buf, const struct iface_dev *ifd)
 {
-	const struct iface_dev *ifd = data;
 	jam_string(buf, ifd->id_rname);
 }
 
-static const struct list_info iface_dev_info = {
-	.name = "interface_dev",
-	.jam = jam_iface_dev,
-};
+LIST_INFO(iface_dev, ifd_entry, iface_dev_info, jam_iface_dev);
 
-static struct list_head interface_dev = INIT_LIST_HEAD(&interface_dev, &iface_dev_info);
+static struct list_head interface_dev = INIT_LIST_HEAD(&interface_dev,
+						       &iface_dev_info);
 
 static void free_iface_dev(void *obj, where_t where UNUSED)
 {
@@ -78,7 +84,7 @@ static void add_iface_dev(const struct raw_iface *ifp, struct logger *logger)
 	ifd->id_nic_offload = kernel_ops->detect_offload(ifp, logger);
 	ifd->id_address = ifp->addr;
 	ifd->ifd_change = IFD_ADD;
-	ifd->ifd_entry = list_entry(&iface_dev_info, ifd);
+	init_list_entry(&iface_dev_info, ifd, &ifd->ifd_entry);
 	insert_list_entry(&interface_dev, &ifd->ifd_entry);
 	dbg("iface: marking %s add", ifd->id_rname);
 }
@@ -120,7 +126,7 @@ void add_or_keep_iface_dev(struct raw_iface *ifp, struct logger *logger)
 
 void release_iface_dev(struct iface_dev **id)
 {
-	delref(id, HERE);
+	delref(id);
 }
 
 static void free_dead_ifaces(struct logger *logger)
@@ -158,8 +164,9 @@ static void free_dead_ifaces(struct logger *logger)
 		delete_states_dead_interfaces(logger);
 		for (struct iface_endpoint **pp = &interfaces; (p = *pp) != NULL; ) {
 			if (p->ip_dev->ifd_change == IFD_DELETE) {
-				*pp = p->next; /* advance *pp */
-				free_any_iface_endpoint(&p);
+				*pp = p->next; /* advance *pp (skip p) */
+				p->next = NULL;
+				iface_endpoint_delref(&p);
 			} else {
 				pp = &p->next; /* advance pp */
 			}
@@ -187,25 +194,56 @@ static void free_dead_ifaces(struct logger *logger)
 	}
 }
 
-void free_ifaces(struct logger *logger)
-{
-	mark_ifaces_dead();
-	free_dead_ifaces(logger);
-}
 
-void free_any_iface_endpoint(struct iface_endpoint **ifp)
+static void free_iface_endpoint(void *o, where_t where UNUSED)
 {
+	struct iface_endpoint *ifp = o;
+	/* drop any lists */
+	pexpect(ifp->next == NULL);
+	remove_list_entry(&ifp->entry);
 	/* generic stuff */
-	(*ifp)->io->cleanup(*ifp);
-	release_iface_dev(&(*ifp)->ip_dev);
+	ifp->io->cleanup(ifp);
+	release_iface_dev(&ifp->ip_dev);
 	/* XXX: after cleanup so code can log FD */
-	close((*ifp)->fd);
-	(*ifp)->fd = -1;
-	pfree((*ifp));
-	*ifp = NULL;
+	close(ifp->fd);
+	ifp->fd = -1;
+	pfree(ifp);
 }
 
-struct iface_endpoint *bind_iface_endpoint(struct iface_dev *ifd, const struct iface_io *io,
+struct iface_endpoint *alloc_iface_endpoint(int fd,
+					    struct iface_dev *ifd,
+					    const struct iface_io *io,
+					    bool esp_encapsulation_enabled,
+					    bool float_nat_initiator,
+					    ip_endpoint local_endpoint,
+					    where_t where)
+{
+	struct iface_endpoint *ifp = refcnt_alloc(struct iface_endpoint,
+						  free_iface_endpoint,
+						  where);
+	ifp->fd = fd;
+	ifp->ip_dev = addref_where(ifd, where);
+	ifp->io = io;
+	ifp->esp_encapsulation_enabled = esp_encapsulation_enabled;
+	ifp->float_nat_initiator = float_nat_initiator;
+	ifp->local_endpoint = local_endpoint;
+	init_list_entry(&iface_endpoint_info, ifp, &ifp->entry);
+	insert_list_entry(&iface_endpoints, &ifp->entry);
+	return ifp;
+}
+
+void iface_endpoint_delref_where(struct iface_endpoint **ifp, where_t where)
+{
+	delref_where(ifp, where);
+}
+
+struct iface_endpoint *iface_endpoint_addref_where(struct iface_endpoint *ifp, where_t where)
+{
+	return addref_where(ifp, where);
+}
+
+struct iface_endpoint *bind_iface_endpoint(struct iface_dev *ifd,
+					   const struct iface_io *io,
 					   ip_port port,
 					   bool esp_encapsulation_enabled,
 					   bool float_nat_initiator,
@@ -217,10 +255,10 @@ struct iface_endpoint *bind_iface_endpoint(struct iface_dev *ifd, const struct i
 	    io->protocol->encap_esp->encap_type == 0) {
 		endpoint_buf b;
 		llog(RC_LOG, logger,
-			    "%s encapsulation on %s interface %s %s is not configured (problem with kernel headers?)",
-			    io->protocol->encap_esp->name,
-			    io->protocol->name,
-			    ifd->id_rname, str_endpoint(&local_endpoint, &b));
+		     "%s encapsulation on %s interface %s %s is not configured (problem with kernel headers?)",
+		     io->protocol->encap_esp->name,
+		     io->protocol->name,
+		     ifd->id_rname, str_endpoint(&local_endpoint, &b));
 		return NULL;
 	}
 
@@ -230,25 +268,27 @@ struct iface_endpoint *bind_iface_endpoint(struct iface_dev *ifd, const struct i
 		return NULL;
 	}
 
-	struct iface_endpoint *ifp = alloc_thing(struct iface_endpoint,
-					     "struct iface_endpoint");
-	ifp->fd = fd;
-	ifp->ip_dev = addref(ifd, HERE);
-	ifp->io = io;
-	ifp->esp_encapsulation_enabled = esp_encapsulation_enabled;
-	ifp->float_nat_initiator = float_nat_initiator;
-	ifp->protocol = io->protocol;
-	ifp->local_endpoint = local_endpoint;
+	struct iface_endpoint *ifp =
+		alloc_iface_endpoint(fd, ifd, io,
+				     esp_encapsulation_enabled,
+				     float_nat_initiator,
+				     local_endpoint,
+				     HERE);
 
-	/* insert */
+	/*
+	 * Insert into public interface list.
+	 *
+	 * This is the first reference, caller, if it wants to save
+	 * IFP must addref.
+	 */
 	ifp->next = interfaces;
 	interfaces = ifp;
 
 	endpoint_buf b;
 	llog(RC_LOG, logger,
-		    "adding %s interface %s %s",
-		    io->protocol->name, ifp->ip_dev->id_rname,
-		    str_endpoint(&ifp->local_endpoint, &b));
+	     "adding %s interface %s %s",
+	     io->protocol->name, ifp->ip_dev->id_rname,
+	     str_endpoint(&ifp->local_endpoint, &b));
 	return ifp;
 }
 
@@ -268,9 +308,9 @@ static void add_new_ifaces(struct logger *logger)
 		 * And, when NAT is detected, float away.
 		 */
 
-		if (pluto_listen_udp)
-		{
-			if (bind_iface_endpoint(ifd, &udp_iface_io, ip_hport(IKE_UDP_PORT),
+		if (pluto_listen_udp) {
+			if (bind_iface_endpoint(ifd, &udp_iface_io,
+						ip_hport(IKE_UDP_PORT),
 						false /*esp_encapsulation_enabled*/,
 						true /*float_nat_initiator*/,
 						logger) == NULL) {
@@ -287,13 +327,14 @@ static void add_new_ifaces(struct logger *logger)
 			 * on IPv6, because the kernel did not support it, and
 			 * gave an error it one tried to turn it on.
 			 *
-			 * Who should we believe?
+			 * XXX: Who should we believe?
 			 *
 			 * Port 4500 can add the ESP encapsulation prefix.
 			 * Let it float to itself - code might rely on it?
 			 */
 			if (address_type(&ifd->id_address) == &ipv4_info) {
-				bind_iface_endpoint(ifd, &udp_iface_io, ip_hport(NAT_IKE_UDP_PORT),
+				bind_iface_endpoint(ifd, &udp_iface_io,
+						    ip_hport(NAT_IKE_UDP_PORT),
 						    true /*esp_encapsulation_enabled*/,
 						    true /*float_nat_initiator*/,
 						    logger);
@@ -312,7 +353,8 @@ static void add_new_ifaces(struct logger *logger)
 		 * See comments in iface.h.
 		 */
 		if (pluto_listen_tcp) {
-			bind_iface_endpoint(ifd, &iketcp_iface_io, ip_hport(NAT_IKE_UDP_PORT),
+			bind_iface_endpoint(ifd, &iketcp_iface_io,
+					    ip_hport(NAT_IKE_UDP_PORT),
 					    true /*esp_encapsulation_enabled*/,
 					    false /*float_nat_initiator*/,
 					    logger);
@@ -327,7 +369,7 @@ void listen_on_iface_endpoint(struct iface_endpoint *ifp, struct logger *logger)
 	dbg("setup callback for interface %s %s fd %d on %s",
 	    ifp->ip_dev->id_rname,
 	    str_endpoint(&ifp->local_endpoint, &b),
-	    ifp->fd, ifp->protocol->name);
+	    ifp->fd, ifp->io->protocol->name);
 }
 
 static struct raw_iface *find_raw_ifaces4(struct logger *logger)
@@ -507,7 +549,19 @@ void show_ifaces_status(struct show *s)
 		endpoint_buf b;
 		show_comment(s, "interface %s %s %s",
 			     p->ip_dev->id_rname,
-			     p->protocol->name,
+			     p->io->protocol->name,
 			     str_endpoint(&p->local_endpoint, &b));
+	}
+}
+
+void shutdown_ifaces(struct logger *logger)
+{
+	/* clean up public interfaces */
+	mark_ifaces_dead();
+	free_dead_ifaces(logger);
+	/* clean up remaining hidden interfaces */
+	struct iface_endpoint *ifp;
+	FOR_EACH_LIST_ENTRY_NEW2OLD(&iface_endpoints, ifp) {
+		iface_endpoint_delref(&ifp);
 	}
 }

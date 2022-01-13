@@ -71,21 +71,31 @@ bool selector_contains_one_address(const ip_selector selector)
 
 size_t jam_selector(struct jambuf *buf, const ip_selector *selector)
 {
-	if (selector_is_unset(selector)) {
-		return jam_string(buf, "<unset-selector>");
+	if (selector == NULL) {
+		return jam_string(buf, "<selector:null>");
+	}
+
+	if (!selector->is_set) {
+		return jam(buf, PRI_SELECTOR, pri_selector(selector));
 	}
 
 	const struct ip_info *afi = selector_type(selector);
 	if (afi == NULL) {
-		return jam_string(buf, "<unknown-selector>");
+		return jam(buf, PRI_SELECTOR, pri_selector(selector));
 	}
 
 	size_t s = 0;
 	ip_address sa = selector_prefix(*selector);
-	s += jam_address(buf, &sa); /* sensitive? */
+	s += jam_address(buf, &sa);
 	s += jam(buf, "/%u", selector->maskbits);
 	if (selector->ipproto != 0 || selector->hport != 0) {
-		s += jam(buf, ":%d", selector->hport);
+		s += jam(buf, ":");
+		s += jam(buf, "%s/", selector_protocol(*selector)->name);
+		if (selector->hport == 0) {
+			s += jam_string(buf, "0-65535");
+		} else {
+			s += jam(buf, "%d", selector->hport);
+		}
 	}
 	return s;
 }
@@ -97,26 +107,10 @@ const char *str_selector(const ip_selector *selector, selector_buf *out)
 	return out->buf;
 }
 
-size_t jam_selector_sensitive(struct jambuf *buf, const ip_selector *selector)
-{
-	if (!log_ip) {
-		return jam_string(buf, "<selector>");
-	}
-
-	return jam_selector(buf, selector);
-}
-
-const char *str_selector_sensitive(const ip_selector *selector, selector_buf *out)
-{
-	struct jambuf buf = ARRAY_AS_JAMBUF(out->buf);
-	jam_selector_sensitive(&buf, selector);
-	return out->buf;
-}
-
 size_t jam_selector_subnet(struct jambuf *buf, const ip_selector *selector)
 {
 	if (selector_is_unset(selector)) {
-		return jam_string(buf, "<unset-selector>");
+		return jam(buf, PRI_SELECTOR, pri_selector(selector));
 	}
 
 	ip_address address = selector_prefix(*selector);
@@ -132,6 +126,34 @@ const char *str_selector_subnet(const ip_selector *selector, subnet_buf *out)
 	return out->buf;
 }
 
+size_t jam_selector_subnet_port(struct jambuf *buf, const ip_selector *selector)
+{
+	if (selector_is_unset(selector)) {
+		return jam_string(buf, "<unset-selector>");
+	}
+
+	const struct ip_info *afi = selector_type(selector);
+	if (afi == NULL) {
+		return jam_string(buf, "<unknown-selector>");
+	}
+
+	size_t s = 0;
+	ip_address sa = selector_prefix(*selector);
+	s += jam_address(buf, &sa);
+	s += jam(buf, "/%u", selector->maskbits);
+	if (selector->ipproto != 0 || selector->hport != 0) {
+		s += jam(buf, ":%d", selector->hport);
+	}
+	return s;
+}
+
+const char *str_selector_subnet_port(const ip_selector *selector, selector_buf *out)
+{
+	struct jambuf buf = ARRAY_AS_JAMBUF(out->buf);
+	jam_selector_subnet_port(&buf, selector);
+	return out->buf;
+}
+
 size_t jam_selectors(struct jambuf *buf, const ip_selector *src, const ip_selector *dst)
 {
 	if (selector_is_unset(src) || selector_is_unset(dst)) {
@@ -141,11 +163,11 @@ size_t jam_selectors(struct jambuf *buf, const ip_selector *src, const ip_select
 	const struct ip_protocol *srcp = selector_protocol(*src);
 	const struct ip_protocol *dstp = selector_protocol(*dst);
 	size_t s = 0;
-	s += jam_selector(buf, src);
+	s += jam_selector_subnet_port(buf, src);
 	s += jam_char(buf, ' ');
 	s += jam_protocols(buf, srcp, '-', dstp);
 	s += jam_char(buf, ' ');
-	s += jam_selector(buf, dst);
+	s += jam_selector_subnet_port(buf, dst);
 	return s;
 }
 
@@ -172,9 +194,9 @@ const char *str_selectors_sensitive(const ip_selector *src, const ip_selector *d
 	return out->buf;
 }
 
-static ip_selector selector_from_raw(where_t where, enum ip_version version,
-				     const struct ip_bytes bytes, unsigned prefix_bits,
-				     const struct ip_protocol *protocol, const ip_port port)
+ip_selector selector_from_raw(where_t where, enum ip_version version,
+			      const struct ip_bytes bytes, unsigned prefix_bits,
+			      const struct ip_protocol *protocol, const ip_port port)
 {
 	ip_selector selector = {
 		.is_set = true,
@@ -197,7 +219,7 @@ ip_selector selector_from_address(const ip_address address)
 
 	return selector_from_raw(HERE, address.version,
 				 address.bytes, afi->mask_cnt,
-				 &ip_protocol_unset, unset_port);
+				 &ip_protocol_all, unset_port);
 }
 
 ip_selector selector_from_address_protocol(const ip_address address,
@@ -247,7 +269,7 @@ ip_selector selector_from_subnet(const ip_subnet subnet)
 
 	return selector_from_raw(HERE, subnet.version,
 				 subnet.bytes, subnet.maskbits,
-				 &ip_protocol_unset, unset_port);
+				 &ip_protocol_all, unset_port);
 }
 
 ip_selector selector_from_range(const ip_range range)
@@ -258,7 +280,7 @@ ip_selector selector_from_range(const ip_range range)
 
 	ip_subnet subnet;
 	happy(range_to_subnet(range, &subnet));
-	return selector_from_subnet_protocol_port(subnet, &ip_protocol_unset, unset_port);
+	return selector_from_subnet_protocol_port(subnet, &ip_protocol_all, unset_port);
 }
 
 ip_selector selector_from_subnet_protocol_port(const ip_subnet subnet,
@@ -514,9 +536,7 @@ void pexpect_selector(const ip_selector *s, where_t where)
 
 	if (s->is_set == false ||
 	    s->version == 0) {
-		selector_buf b;
-		log_pexpect(where, "invalid selector: "PRI_SELECTOR,
-			    pri_selector(s, &b));
+		log_pexpect(where, "invalid selector: "PRI_SELECTOR, pri_selector(s));
 	}
 }
 
@@ -602,7 +622,7 @@ err_t numeric_to_selector(shunk_t input,
 	shunk_t protocol_token = shunk_token(&input, &protocol_term, "/");
 	/* fprintf(stderr, "protocol="PRI_SHUNK"\n", pri_shunk(protocol_token)); */
 
-	const ip_protocol *protocol = &ip_protocol_unset; /*0*/
+	const ip_protocol *protocol = &ip_protocol_all; /*0*/
 	if (protocol_token.len > 0) {
 		if (protocol_term != '/') {
 			return "protocol must be followed by '/'";
@@ -631,7 +651,7 @@ err_t numeric_to_selector(shunk_t input,
 		if (oops != NULL) {
 			return oops;
 		}
-		if (protocol == &ip_protocol_unset && hport != 0) {
+		if (protocol == &ip_protocol_all && hport != 0) {
 			return "a non-zero port requires a valid protocol";
 		}
 		port = ip_hport(hport);

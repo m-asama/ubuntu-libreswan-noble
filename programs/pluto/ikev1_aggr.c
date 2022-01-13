@@ -53,6 +53,8 @@
 #endif
 #include "unpack.h"
 #include "ikev1_host_pair.h"
+#include "ikev1_peer_id.h"
+#include "peer_id.h"	/* for update_peer_id_cert() */
 
 /* STATE_AGGR_R0: HDR, SA, KE, Ni, IDii
  *           --> HDR, SA, KE, Nr, IDir, HASH_R/SIG_R
@@ -101,7 +103,7 @@ static stf_status aggr_inI1_outR1_continue1(struct state *st,
 	unpack_nonce(&st->st_nr, nonce);
 
 	/* set up second calculation */
-	submit_dh_shared_secret(st, st->st_gi/*initiator's KE*/,
+	submit_dh_shared_secret(st, st, st->st_gi/*initiator's KE*/,
 				aggr_inI1_outR1_continue2, HERE);
 
 	/*
@@ -147,29 +149,11 @@ stf_status aggr_inI1_outR1(struct state *unused_st UNUSED,
 		ppeer_id = &peer_id;
 	}
 
-	struct connection *c = find_v1_host_connection(md->iface->ip_dev->id_address,
-						       endpoint_address(md->sender),
-						       policy, policy_exact_mask, ppeer_id);
-
+	struct connection *c = find_v1_aggr_mode_connection(md, policy, policy_exact_mask, ppeer_id);
 	if (c == NULL) {
-		c = find_v1_host_connection(md->iface->ip_dev->id_address, unset_address,
-					    policy, policy_exact_mask, ppeer_id);
-		if (c == NULL) {
-			endpoint_buf b;
-			policy_buf pb;
-			llog(RC_LOG_SERIOUS, md->md_logger,
-			     "initial Aggressive Mode message from %s but no (wildcard) connection has been configured with policy %s",
-			     str_endpoint(&md->sender, &b),
-			     str_policy(policy, &pb));
-			/* XXX notification is in order! */
-			return STF_IGNORE;
-		}
-		passert(LIN(policy, c->policy));
-		/* Create a temporary connection that is a copy of this one.
-		 * Peers ID isn't declared yet.
-		 */
-		ip_address sender_address = endpoint_address(md->sender);
-		c = rw_instantiate(c, &sender_address, NULL, NULL);
+		/* XXX: already logged */
+		/* XXX notification is in order! */
+		return STF_IGNORE;
 	}
 
 	/* Set up state */
@@ -197,10 +181,10 @@ stf_status aggr_inI1_outR1(struct state *unused_st UNUSED,
 	}
 
 	/*
-	 * note: ikev1_decode_peer_id may change which connection is referenced by md->v1_st->st_connection.
-	 * But not in this case because we are Aggressive Mode
+	 * Note: Aggressive mode so this cannot change the connection.
 	 */
-	if (!ikev1_decode_peer_id(md, false, true)) {
+
+	if (!ikev1_decode_peer_id_aggr_mode_responder(st, md)) {
 		id_buf buf;
 		endpoint_buf b;
 		log_state(RC_LOG_SERIOUS, st,
@@ -211,7 +195,7 @@ stf_status aggr_inI1_outR1(struct state *unused_st UNUSED,
 		return STF_FAIL + INVALID_ID_INFORMATION;
 	}
 
-	passert(c == st->st_connection);
+	passert(c == st->st_connection); /* no switch */
 
 	st->st_try = 0;                                 /* Not our job to try again from start */
 	st->st_policy = c->policy & ~POLICY_IPSEC_MASK; /* only as accurate as connection */
@@ -281,7 +265,7 @@ static stf_status aggr_inI1_outR1_continue2(struct state *st,
 
 	const struct connection *c = st->st_connection;
 	struct payload_digest *const sa_pd = md->chain[ISAKMP_NEXT_SA];
-	const struct cert *mycert = c->spd.this.cert.nss_cert != NULL ? &c->spd.this.cert : NULL;
+	const struct cert *mycert = c->local->host.cert.nss_cert != NULL ? &c->local->host.cert : NULL;
 
 	/* parse_isakmp_sa also spits out a winning SA into our reply,
 	 * so we have to build our reply_stream and emit HDR before calling it.
@@ -293,10 +277,10 @@ static stf_status aggr_inI1_outR1_continue2(struct state *st,
 	calc_v1_skeyid_and_iv(st);
 
 	/* decode certificate requests */
-	ikev1_decode_cr(md, st->st_logger);
+	decode_v1_certificate_requests(st, md);
 
 	if (st->st_requested_ca != NULL)
-		st->hidden_variables.st_got_certrequest = true;
+		st->hidden_variables.st_v1_got_certrequest = true;
 
 	/*
 	 * send certificate if we have one and auth is RSA, and we were
@@ -305,9 +289,9 @@ static stf_status aggr_inI1_outR1_continue2(struct state *st,
 	 */
 	bool send_cert = (st->st_oakley.auth == OAKLEY_RSA_SIG &&
 			  mycert != NULL &&
-			  ((c->spd.this.sendcert == CERT_SENDIFASKED &&
-			    st->hidden_variables.st_got_certrequest) ||
-			   c->spd.this.sendcert == CERT_ALWAYSSEND));
+			  ((c->local->host.sendcert == CERT_SENDIFASKED &&
+			    st->hidden_variables.st_v1_got_certrequest) ||
+			   c->local->host.sendcert == CERT_ALWAYSSEND));
 
 	bool send_authcerts = (send_cert && c->send_ca != CA_SEND_NONE);
 
@@ -328,8 +312,8 @@ static stf_status aggr_inI1_outR1_continue2(struct state *st,
 	}
 
 	doi_log_cert_thinking(st->st_oakley.auth, cert_ike_type(mycert),
-			      c->spd.this.sendcert,
-			      st->hidden_variables.st_got_certrequest,
+			      c->local->host.sendcert,
+			      st->hidden_variables.st_v1_got_certrequest,
 			      send_cert, send_authcerts);
 
 	/* send certificate request, if we don't have a preloaded RSA public key */
@@ -447,7 +431,7 @@ static stf_status aggr_inI1_outR1_continue2(struct state *st,
 	/* CERTREQ out */
 	if (send_cr) {
 		log_state(RC_LOG, st, "I am sending a certificate request");
-		if (!ikev1_build_and_ship_CR(cert_ike_type(mycert), c->spd.that.ca, &rbody))
+		if (!ikev1_build_and_ship_CR(cert_ike_type(mycert), c->remote->host.ca, &rbody))
 			return STF_INTERNAL_ERROR;
 	}
 
@@ -512,10 +496,12 @@ static dh_shared_secret_cb aggr_inR1_outI2_crypto_continue;	/* forward decl and 
 
 stf_status aggr_inR1_outI2(struct state *st, struct msg_digest *md)
 {
-	/* With Aggressive Mode, we get an ID payload in this, the second
-	 * message, so we can use it to index the preshared-secrets
-	 * when the IP address would not be meaningful (i.e. Road
-	 * Warrior).  So our first task is to unravel the ID payload.
+	/*
+	 * With Aggressive Mode, we get an ID payload in this, the
+	 * second message (first response), so we can use it to index
+	 * the preshared-secrets when the IP address would not be
+	 * meaningful (i.e. Road Warrior).  So our first task is to
+	 * unravel the ID payload.
 	 */
 	if (impair.drop_i2) {
 		dbg("dropping Aggressive Mode I2 packet as per impair");
@@ -530,13 +516,14 @@ stf_status aggr_inR1_outI2(struct state *st, struct msg_digest *md)
 	}
 
 	/*
-	 * note: ikev1_decode_peer_id may change which connection is referenced by md->v1_st->st_connection.
-	 * But not in this case because we are Aggressive Mode
+	 * Note: Initiator (and Aggressive Mode) so this cannot change
+	 * the connection.
 	 */
-	if (!ikev1_decode_peer_id(md, true, true)) {
+
+	struct connection *c = st->st_connection;
+	if (!ikev1_decode_peer_id_initiator(st, md)) {
 		id_buf buf;
 		endpoint_buf b;
-
 		log_state(RC_LOG_SERIOUS, st,
 			  "initial Aggressive Mode packet claiming to be from %s on %s but no connection has been authorized",
 			  str_id(&st->st_connection->spd.that.id, &buf),
@@ -544,6 +531,8 @@ stf_status aggr_inR1_outI2(struct state *st, struct msg_digest *md)
 		/* XXX notification is in order! */
 		return STF_FAIL + INVALID_ID_INFORMATION;
 	}
+
+	passert(c == st->st_connection); /* no switch */
 
 	/* verify echoed SA */
 	{
@@ -576,7 +565,7 @@ stf_status aggr_inR1_outI2(struct state *st, struct msg_digest *md)
 	ikev1_natd_init(st, md);
 
 	/* set up second calculation */
-	submit_dh_shared_secret(st, st->st_gr/*initiator needs responder's KE*/,
+	submit_dh_shared_secret(st, st, st->st_gr/*initiator needs responder's KE*/,
 				aggr_inR1_outI2_crypto_continue, HERE);
 	return STF_SUSPEND;
 }
@@ -585,6 +574,8 @@ static stf_status aggr_inR1_outI2_crypto_continue(struct state *st,
 						  struct msg_digest *md)
 {
 	dbg("aggr inR1_outI2: calculated DH, sending I2");
+
+	struct connection *c = st->st_connection;
 
 	passert(st != NULL);
 	passert(md != NULL);
@@ -595,34 +586,24 @@ static stf_status aggr_inR1_outI2_crypto_continue(struct state *st,
 	}
 	calc_v1_skeyid_and_iv(st);
 
-	if (!v1_decode_certs(md)) {
-		log_state(RC_LOG, st, "X509: CERT payload bogus or revoked");
-		return STF_FAIL + INVALID_ID_INFORMATION;
-	}
 	/* HASH_R or SIG_R in */
-	{
-		/*
-		 * Note: oakley_id_and_auth won't switch connections
-		 * because we are Aggressive Mode.
-		 */
-		stf_status r = oakley_id_and_auth(md, true, true);
 
-		if (r != STF_OK)
-			return r;
+	stf_status r = oakley_auth(md, true);
+	if (r != STF_OK) {
+		return r;
 	}
 
-	struct connection *c = st->st_connection;
-	const struct cert *mycert = c->spd.this.cert.nss_cert != NULL ? &c->spd.this.cert : NULL;
+	const struct cert *mycert = c->local->host.cert.nss_cert != NULL ? &c->local->host.cert : NULL;
 
 	enum next_payload_types_ikev1 auth_payload =
 		st->st_oakley.auth == OAKLEY_PRESHARED_KEY ?
 			ISAKMP_NEXT_HASH : ISAKMP_NEXT_SIG;
 
 	/* decode certificate requests */
-	ikev1_decode_cr(md, st->st_logger);
+	decode_v1_certificate_requests(st, md);
 
 	if (st->st_requested_ca != NULL)
-		st->hidden_variables.st_got_certrequest = true;
+		st->hidden_variables.st_v1_got_certrequest = true;
 
 	/*
 	 * send certificate if we have one and auth is RSA, and we were
@@ -631,9 +612,9 @@ static stf_status aggr_inR1_outI2_crypto_continue(struct state *st,
 	 */
 	bool send_cert = (st->st_oakley.auth == OAKLEY_RSA_SIG &&
 			  mycert != NULL &&
-			  ((c->spd.this.sendcert == CERT_SENDIFASKED &&
-			    st->hidden_variables.st_got_certrequest) ||
-			   c->spd.this.sendcert == CERT_ALWAYSSEND));
+			  ((c->local->host.sendcert == CERT_SENDIFASKED &&
+			    st->hidden_variables.st_v1_got_certrequest) ||
+			   c->local->host.sendcert == CERT_ALWAYSSEND));
 
 	bool send_authcerts = (send_cert && c->send_ca != CA_SEND_NONE);
 
@@ -654,8 +635,8 @@ static stf_status aggr_inR1_outI2_crypto_continue(struct state *st,
 	}
 
 	doi_log_cert_thinking(st->st_oakley.auth, cert_ike_type(mycert),
-			      c->spd.this.sendcert,
-			      st->hidden_variables.st_got_certrequest,
+			      c->local->host.sendcert,
+			      st->hidden_variables.st_v1_got_certrequest,
 			      send_cert, send_authcerts);
 
 	/**************** build output packet: HDR, HASH_I/SIG_I **************/
@@ -772,7 +753,7 @@ static stf_status aggr_inR1_outI2_crypto_continue(struct state *st,
 	/* It seems as per Cisco implementation, XAUTH and MODECFG
 	 * are not supposed to be performed again during rekey
 	 */
-	if (c->newest_ike_sa != SOS_NOBODY && c->spd.this.xauth_client &&
+	if (c->newest_ike_sa != SOS_NOBODY && c->spd.this.host->config->xauth.client &&
 	    c->remotepeertype == CISCO) {
 		dbg("skipping XAUTH for rekey for Cisco Peer compatibility.");
 		st->hidden_variables.st_xauth_client_done = true;
@@ -785,7 +766,7 @@ static stf_status aggr_inR1_outI2_crypto_continue(struct state *st,
 		}
 	}
 
-	if (c->newest_ike_sa != SOS_NOBODY && c->spd.this.xauth_client &&
+	if (c->newest_ike_sa != SOS_NOBODY && c->spd.this.host->config->xauth.client &&
 	    c->remotepeertype == CISCO) {
 		dbg("this seems to be rekey, and XAUTH is not supposed to be done again");
 		st->hidden_variables.st_xauth_client_done = true;
@@ -868,25 +849,52 @@ stf_status aggr_inI2(struct state *st, struct msg_digest *md)
 	 * ??? this looks like a really rude assignment
 	 *
 	 * - we are rewriting the input.  Sheesh!
-	 * - at least we undo the damage after calling oakley_id_and_auth.
+	 * - at least we undo the damage after calling oakley_auth().
 	 */
 	struct payload_digest *save_id = md->chain[ISAKMP_NEXT_ID];
 	md->chain[ISAKMP_NEXT_ID] = &id_pd;
 
-	if (!v1_decode_certs(md)) {
-		log_state(RC_LOG, st, "X509: CERT payload bogus or revoked");
-		return STF_FAIL + INVALID_ID_INFORMATION;
+	/*
+	 * If the first message contained verified certs then
+	 * .verified!=NULL; and when .verified!=NULL the certs either
+	 * passed muster or the exchange was rejected.
+	 *
+	 * The first message has already tried to unpack certs, hence
+	 * .st_remote_certs.processed is expected to be true.
+	 */
+
+	pexpect(st->st_remote_certs.processed); /* not our first time */
+	bool new_certs_to_verify = false;
+	if (st->st_remote_certs.verified == NULL) {
+		if (!v1_decode_certs(md)) {
+			log_state(RC_LOG, st, "X509: CERT payload bogus or revoked");
+			return STF_FAIL + INVALID_ID_INFORMATION;
+		}
+		new_certs_to_verify = (st->st_remote_certs.verified != NULL);
 	}
 
+	/*
+	 * ID Payload in.
+	 *
+	 * Note: won't switch connections because we are in Aggressive
+	 * Mode (responder).
+	 */
+
+	if (new_certs_to_verify) {
+		diag_t d = update_peer_id_certs(pexpect_ike_sa(st));
+		if (d != NULL) {
+			llog_diag(RC_LOG_SERIOUS, st->st_logger, &d, "%s", "");
+			return STF_FAIL + INVALID_ID_INFORMATION;
+		}
+	}
+
+	passert(c == st->st_connection); /* no switch */
+
 	/* HASH_I or SIG_I in */
-	{
-		/*
-		 * Note: oakley_id_and_auth won't switch connections
-		 * because we are Aggressive Mode.
-		 */
-		stf_status r = oakley_id_and_auth(md, false, true);
-		if (r != STF_OK)
-			return r;
+
+	stf_status r = oakley_auth(md, false);
+	if (r != STF_OK) {
+		return r;
 	}
 
 	/* And reset the md to not leave stale pointers to our private id payload */
@@ -898,7 +906,7 @@ stf_status aggr_inI2(struct state *st, struct msg_digest *md)
 	 * are not supposed to be performed again during rekey
 	 */
 	if (c->newest_ike_sa != SOS_NOBODY &&
-	    st->st_connection->spd.this.xauth_client &&
+	    st->st_connection->spd.this.host->config->xauth.client &&
 	    st->st_connection->remotepeertype == CISCO) {
 		dbg("skipping XAUTH for rekey for Cisco Peer compatibility.");
 		st->hidden_variables.st_xauth_client_done = true;
@@ -912,7 +920,7 @@ stf_status aggr_inI2(struct state *st, struct msg_digest *md)
 	}
 
 	if (c->newest_ike_sa != SOS_NOBODY &&
-	    st->st_connection->spd.this.xauth_client &&
+	    st->st_connection->spd.this.host->config->xauth.client &&
 	    st->st_connection->remotepeertype == CISCO) {
 		dbg("this seems to be rekey, and XAUTH is not supposed to be done again");
 		st->hidden_variables.st_xauth_client_done = true;
@@ -1045,11 +1053,11 @@ static stf_status aggr_outI1_continue_tail(struct state *st,
 {
 	passert(unused_md == NULL); /* no packet */
 	struct connection *c = st->st_connection;
-	const struct cert *mycert = c->spd.this.cert.nss_cert != NULL ? &c->spd.this.cert : NULL;
+	const struct cert *mycert = c->local->host.cert.nss_cert != NULL ? &c->local->host.cert : NULL;
 	bool send_cr = (mycert != NULL &&
 			!has_preloaded_public_key(st) &&
-			(c->spd.this.sendcert == CERT_SENDIFASKED ||
-			 c->spd.this.sendcert == CERT_ALWAYSSEND));
+			(c->local->host.sendcert == CERT_SENDIFASKED ||
+			 c->local->host.sendcert == CERT_ALWAYSSEND));
 
 	dbg("aggr_outI1_tail for #%lu", st->st_serialno);
 
@@ -1114,7 +1122,7 @@ static stf_status aggr_outI1_continue_tail(struct state *st,
 	/* CERTREQ out */
 	if (send_cr) {
 		log_state(RC_LOG, st, "I am sending a certificate request");
-		if (!ikev1_build_and_ship_CR(cert_ike_type(mycert), c->spd.that.ca, &rbody))
+		if (!ikev1_build_and_ship_CR(cert_ike_type(mycert), c->remote->host.ca, &rbody))
 			return STF_INTERNAL_ERROR;
 	}
 

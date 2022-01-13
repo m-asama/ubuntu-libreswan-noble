@@ -46,7 +46,7 @@
 #include "connections.h"	/* for delete_every_connection() */
 #include "fetch.h"		/* for stop_crl_fetch_helper() et.al. */
 #include "crl_queue.h"		/* for free_crl_queue() */
-#include "iface.h"		/* for free_ifaces() */
+#include "iface.h"		/* for shutdown_ifaces() */
 #include "kernel.h"		/* for kernel_ops.shutdown() and free_kernel() */
 #include "virtual_ip.h"		/* for free_virtual_ip() */
 #include "server.h"		/* for free_server() */
@@ -99,7 +99,7 @@ static void exit_prologue(enum pluto_exit_code exit_code)
 
 void exit_epilogue(void)
 {
-	struct logger logger[1] = { GLOBAL_LOGGER(null_fd), };
+	struct logger logger[1] = { global_logger, };
 
 	if (pluto_exit_code == PLUTO_EXIT_LEAVE_STATE) {
 		lsw_nss_shutdown();
@@ -163,7 +163,8 @@ void exit_epilogue(void)
 
 	lsw_conf_free_oco();	/* free global_oco containing path names */
 
-	free_ifaces(logger);	/* free interface list from memory */
+	shutdown_demux();
+	shutdown_ifaces(logger);	/* free interface list from memory */
 	shutdown_kernel(logger);
 	lsw_nss_shutdown();
 	delete_lock();	/* delete any lock files */
@@ -177,7 +178,6 @@ void exit_epilogue(void)
 	free_server();
 
 	free_virtual_ip();	/* virtual_private= */
-	free_demux();
 	free_pluto_main();	/* our static chars */
 	free_impair_message(logger);
 

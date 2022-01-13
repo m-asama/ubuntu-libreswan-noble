@@ -639,17 +639,16 @@ stf_status encrypt_v2SK_payload(struct v2SK_payload *sk)
  * the actual starting-variable (a.k.a. IV).
  */
 
-static bool ikev2_verify_and_decrypt_sk_payload(struct ike_sa *ike,
-						struct msg_digest *md,
-						chunk_t text,
-						chunk_t *plain,
-						size_t iv_offset)
+static bool verify_and_decrypt_v2_payload(struct ike_sa *ike,
+					  chunk_t text,
+					  chunk_t *plain,
+					  size_t iv_offset)
 {
 	if (!ike->sa.hidden_variables.st_skeyid_calculated) {
 		endpoint_buf b;
 		pexpect_fail(ike->sa.st_logger, HERE,
 			     "received encrypted packet from %s but no exponents for state #%lu to decrypt it",
-			     str_endpoint(&md->sender, &b),
+			     str_endpoint_sensitive(&ike->sa.st_remote_endpoint, &b),
 			     ike->sa.st_serialno);
 		return false;
 	}
@@ -861,164 +860,312 @@ static bool ikev2_verify_and_decrypt_sk_payload(struct ike_sa *ike,
 }
 
 /*
- * The IKE SA is responsible for fragments; which means this code can
- * only handle a message window size of one.
- *
- * (the message may contain a delete, but that delete could contain
- * multiple CHILD SAs so the assumption that the child could hold the
- * fragments was flawed).
+ * Incoming IKEv2 fragments.
  */
 
-static bool ikev2_check_fragment(struct msg_digest *md, struct ike_sa *ike)
+static const char *ignore_v2_incoming_fragment(struct v2_incoming_fragments *frags,
+					       struct msg_digest *md,
+					       struct ikev2_skf *skf_hdr)
 {
-	struct v2_incoming_fragments **frags = &ike->sa.st_v2_incoming[v2_msg_role(md)];
-	struct ikev2_skf *skf = &md->chain[ISAKMP_NEXT_v2SKF]->payload.v2skf;
+	/* Sanity check header */
 
-	/* ??? CLANG 3.5 thinks st might be NULL */
+	if (skf_hdr->isaskf_number == 0) {
+		return "fragment number must be 1 or greater (not 0)";
+	}
+
+	if (skf_hdr->isaskf_number > skf_hdr->isaskf_total) {
+		return "fragment number must be no greater than the total number of fragments";
+	}
+
+	if (skf_hdr->isaskf_total > MAX_IKE_FRAGMENTS) {
+		return "total number of fragments must be no more than MAX_IKE_FRAGMENTS";
+	}
+
+	if (skf_hdr->isaskf_number == 1 && skf_hdr->isaskf_np == ISAKMP_NEXT_v2NONE) {
+		return "first fragment's next payload must not be ISAKMP_NEXT_v2NONE";
+	}
+
+	if (skf_hdr->isaskf_number > 1 && skf_hdr->isaskf_np != ISAKMP_NEXT_v2NONE) {
+		return "later fragment's next payload must be ISAKMP_NEXT_v2NONE";
+	}
+
+	/* header's ok; if it's the first it is always good */
+
+	if (frags == NULL) {
+		return NULL;
+	}
+
+	/* is it consistent with previous fragments */
+
+	if (md->hdr.isa_xchg != frags->xchg) {
+		return "message exchange does not match";
+	}
+
+	if (frags->total == 0) {
+		return "message is not fragmented";
+	}
+
+	if (skf_hdr->isaskf_total != frags->total) {
+		return "fragment total changed";
+	}
+
+	if (frags->frags[skf_hdr->isaskf_number].text.ptr != NULL) {
+		/* retain earlier fragment with same index */
+		return "repeat";
+	}
+
+	return NULL;
+}
+
+/*
+ * IKEv2 message fragment:
+ *
+ *                       1                   2                   3
+ *     0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
+ * message_pbs.start (AAD):
+ *   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ *   |                       IKE SA Initiator's SPI                  |
+ *   |                                                               |
+ *   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ *   |                       IKE SA Responder's SPI                  |
+ *   |                                                               |
+ *   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ *   |  Next Payload | MjVer | MnVer | Exchange Type |     Flags     |
+ *   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ *   |                          Message ID                           |
+ *   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ *   |                            Length                             |
+ *   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ * skf_pbs.start:
+ *   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ *   | Next Payload  |C|  RESERVED   |         Payload Length        |
+ *   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ *   |        Fragment Number        |        Total Fragments        |
+ *   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ * skf_pbs.cur:
+ * pointed to by iv_offset; IV length determined by crypto suite
+ *   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ *   |                     Initialization Vector                     |
+ *   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ * cipher text (plain text after trimming):
+ *   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ *   ~                      Encrypted content                        ~
+ *   +               +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ *   |               |             Padding (0-255 octets)            |
+ *   +-+-+-+-+-+-+-+-+                               +-+-+-+-+-+-+-+-+
+ *   |                                               |  Pad Length   |
+ *   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ *   ~                    Integrity Checksum Data                    ~
+ *   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ * skf_pbs.roof:
+ * message_pbs.roof:
+ */
+
+enum collected_fragment collect_v2_incoming_fragment(struct ike_sa *ike,
+						     struct msg_digest *md)
+{
 	if (!(ike->sa.st_connection->policy & POLICY_IKE_FRAG_ALLOW)) {
-		dbg("discarding IKE encrypted fragment - fragmentation not allowed by local policy (ike_frag=no)");
+		llog_sa(RC_LOG_SERIOUS, ike, "ignoring fragment as not allowed by local policy");
 		return false;
 	}
 
 	if (!(ike->sa.st_seen_fragmentation_supported)) {
-		dbg("discarding IKE encrypted fragment - remote never proposed fragmentation");
+		llog_sa(RC_LOG_SERIOUS, ike, "ignoring fragment as peer never proposed fragmentation");
 		return false;
 	}
+
+	struct v2_incoming_fragments **frags = &ike->sa.st_v2_incoming[v2_msg_role(md)];
+	struct ikev2_skf *skf_hdr = &md->chain[ISAKMP_NEXT_v2SKF]->payload.v2skf;
 
 	dbg("received IKE encrypted fragment number '%u', total number '%u', next payload '%u'",
-	    skf->isaskf_number, skf->isaskf_total, skf->isaskf_np);
+	    skf_hdr->isaskf_number, skf_hdr->isaskf_total, skf_hdr->isaskf_np);
 
-	/*
-	 * Sanity check:
-	 * fragment number must be 1 or greater (not 0)
-	 * fragment number must be no greater than the total number of fragments
-	 * total number of fragments must be no more than MAX_IKE_FRAGMENTS
-	 * first fragment's next payload must not be ISAKMP_NEXT_v2NONE.
-	 * later fragments' next payload must be ISAKMP_NEXT_v2NONE.
-	 */
-	if (!(skf->isaskf_number != 0 &&
-	      skf->isaskf_number <= skf->isaskf_total &&
-	      skf->isaskf_total <= MAX_IKE_FRAGMENTS &&
-	      (skf->isaskf_number == 1) != (skf->isaskf_np == ISAKMP_NEXT_v2NONE))) {
-		dbg("ignoring invalid IKE encrypted fragment");
+	const char *why = ignore_v2_incoming_fragment((*frags), md, skf_hdr);
+	if (why != NULL) {
+		llog_sa(RC_LOG_SERIOUS, ike, "dropping fragment %u of %u as %s",
+			skf_hdr->isaskf_number, skf_hdr->isaskf_total, why);
 		return false;
 	}
 
-	if (*frags == NULL) {
-		/* first fragment, so must be good */
-		return true;
-	}
+	/* locate what is interesting */
 
-	if (skf->isaskf_total != (*frags)->total) {
+	/* entire SKF pbs; cur points past SKF header */
+	const struct pbs_in *skf_pbs = &md->chain[ISAKMP_NEXT_v2SKF]->pbs;
+	/* entire payload: AAD+SKF-header+IV+cipher-text) */
+	chunk_t text = chunk2(md->packet_pbs.start, skf_pbs->roof - md->packet_pbs.start);
+	/* first thing after SKF header is Initialization Vector */
+	unsigned iv_offset = skf_pbs->cur - md->packet_pbs.start;
+
+	/* if possible, decrypt (in place) */
+
+	chunk_t plain = empty_chunk;
+	if (ike->sa.hidden_variables.st_skeyid_calculated) {
 		/*
-		 * total number of fragments changed.
-		 * Either this fragment is wrong or all the
-		 * stored fragments are wrong or superseded.
-		 * The only reason the other end would have
-		 * started over with a different number of fragments
-		 * is because it decided to ratchet down the packet size
-		 * (and thus increase total).
-		 * OK: skf->isaskf_total > i->total
-		 * Bad: skf->isaskf_total < i->total
+		 * Try to decrypt in-place.
+		 *
+		 * If this fails, don't even bother saving the
+		 * packet.
+		 *
+		 * After the call, PLAIN is pointing at the
+		 * decrypted plain-text within TEXT.
 		 */
-		if (skf->isaskf_total > (*frags)->total) {
-			dbg("discarding saved fragments because this fragment has larger total");
-			free_v2_incoming_fragments(frags);
-			return true;
-		} else {
-			dbg("ignoring odd IKE encrypted fragment (total shrank)");
-			return false;
+		if (!verify_and_decrypt_v2_payload(ike, text, &plain,
+						   iv_offset)) {
+			llog_sa(RC_LOG_SERIOUS, ike,
+				"fragment %u of %u invalid",
+				skf_hdr->isaskf_number,
+				skf_hdr->isaskf_total);
+			return FRAGMENT_IGNORED;
 		}
-	} else if ((*frags)->frags[skf->isaskf_number].text.ptr != NULL) {
-		/* retain earlier fragment with same index */
-		dbg("ignoring repeated IKE encrypted fragment");
-		return false;
-	} else {
-		return true;
-	}
-}
-
-bool ikev2_collect_fragment(struct msg_digest *md, struct ike_sa *ike)
-{
-	struct v2_incoming_fragments **frags = &ike->sa.st_v2_incoming[v2_msg_role(md)];
-	struct ikev2_skf *skf = &md->chain[ISAKMP_NEXT_v2SKF]->payload.v2skf;
-	struct pbs_in *e_pbs = &md->chain[ISAKMP_NEXT_v2SKF]->pbs;
-
-	if (!ike->sa.st_seen_fragmentation_supported) {
-		dbg(" fragments claiming to be from peer while peer did not signal fragmentation support - dropped");
-		return false;
+		dbg("fragment %u of %u decrypted",
+		    skf_hdr->isaskf_number,
+		    skf_hdr->isaskf_total);
 	}
 
-	if (!ikev2_check_fragment(md, ike)) {
-		return false;
-	}
+	/* make space for the fragment (it's worth saving) */
 
-	/*
-	 * Since the fragment check above can result in all fragments
-	 * so-far being discarded; always check/fix frags.
-	 */
 	if ((*frags) == NULL) {
 		*frags = alloc_thing(struct v2_incoming_fragments, "incoming v2_ike_rfrags");
-		(*frags)->total = skf->isaskf_total;
+		(*frags)->total = skf_hdr->isaskf_total;
+		(*frags)->xchg = md->hdr.isa_xchg;
+		/* may not be fragment 1; will replace when it arrives */
+		(*frags)->md = md_addref(md);
 	}
 
-	passert(skf->isaskf_number < elemsof((*frags)->frags));
-	struct v2_incoming_fragment *frag = &(*frags)->frags[skf->isaskf_number];
-	passert(frag->text.ptr == NULL);
-	frag->iv_offset = e_pbs->cur - md->packet_pbs.start;
-	frag->text = clone_bytes_as_chunk(md->packet_pbs.start,
-					  e_pbs->roof - md->packet_pbs.start,
-					  "incoming IKEv2 encrypted fragment");
-
-	if (skf->isaskf_number == 1) {
-		(*frags)->first_np = skf->isaskf_np;
-	}
+	/* save the fragment */
 
 	passert((*frags)->count < (*frags)->total);
 	(*frags)->count++;
-	return (*frags)->count == (*frags)->total;
+	struct v2_incoming_fragment *frag = &(*frags)->frags[skf_hdr->isaskf_number];
+	passert(skf_hdr->isaskf_number < elemsof((*frags)->frags));
+	passert(frag->text.ptr == NULL);
+	passert(frag->plain.ptr == NULL);
+	frag->text = clone_hunk(text, "incoming IKEv2 encrypted fragment");
+	frag->iv_offset = iv_offset;
+	if (ike->sa.hidden_variables.st_skeyid_calculated) {
+		/* point into saved text */
+		frag->plain = chunk2(frag->text.ptr + (plain.ptr - text.ptr), plain.len);
+	}
+
+	/*
+	 * Additionally, save fragment 1.  The first fragment's
+	 * message is needed for two reasons:
+	 *
+	 * - the next-payload field in the first fragment's SKF header
+	 * is used as the next-payload field of the reconstituted SK
+	 * payload header
+	 *
+	 * - any unencrypted payloads from the first message are
+	 * included in the reconstituted message
+	 *
+	 * RFC 7383:
+	 *  2.5.3.  Fragmenting Messages Containing Unprotected Payloads
+	 *
+	 *  Currently, there are no IKEv2 exchanges that define
+	 *  messages, containing both unprotected payloads and
+	 *  payloads, that are protected by the Encrypted payload.
+	 *  However, IKEv2 does not prohibit such construction.  If
+	 *  some future IKEv2 extension defines such a message and it
+	 *  needs to be fragmented, all unprotected payloads MUST be
+	 *  placed in the first fragment (with the Fragment Number
+	 *  field equal to 1), along with the Encrypted Fragment
+	 *  payload, which MUST be present in every IKE Fragment
+	 *  message and be the last payload in it.
+	 *
+	 * XXX: to be honest, the use of "protected" here seems
+	 * confused.  The entire message is protected, it is just that
+	 * the SKF payload is encrypted.
+	 *
+	 * If .md contains some other fragment saved earlier by the
+	 * above, replace it now.
+	 */
+	if (skf_hdr->isaskf_number == 1) {
+		(*frags)->first_np = skf_hdr->isaskf_np;
+		md_delref(&(*frags)->md);
+		(*frags)->md = md_addref(md);
+	}
+
+	return (*frags)->count == (*frags)->total ? FRAGMENTS_COMPLETE : FRAGMENTS_MISSING;
 }
 
-static bool ikev2_reassemble_fragments(struct ike_sa *ike,
-				       struct msg_digest *md)
+bool decrypt_v2_incoming_fragments(struct ike_sa *ike,
+				   struct v2_incoming_fragments **frags)
 {
-	if (md->chain[ISAKMP_NEXT_v2SK] != NULL) {
-		pexpect_fail(ike->sa.st_logger, HERE,
-			     "state #%lu has both SK ans SKF payloads",
-			     ike->sa.st_serialno);
-		return false;
-	}
-
-	if (md->digest_roof >= elemsof(md->digest)) {
-		log_state(RC_LOG, &ike->sa,
-			  "packet contains too many payloads; discarded");
-		return false;
-	}
-
-	struct v2_incoming_fragments **frags = &ike->sa.st_v2_incoming[v2_msg_role(md)];
-	passert(*frags != NULL);
-
-	unsigned int size = 0;
 	for (unsigned i = 1; i <= (*frags)->total; i++) {
 		struct v2_incoming_fragment *frag = &(*frags)->frags[i];
-		/*
-		 * Point PLAIN at the encrypted fragment and then
-		 * decrypt in-place.  After the decryption, PLAIN will
-		 * have been adjusted to just point at the data.
-		 */
-		if (!ikev2_verify_and_decrypt_sk_payload(ike, md, frag->text,
-							 &frag->plain, frag->iv_offset)) {
-			log_state(RC_LOG_SERIOUS, &ike->sa,
-				  "fragment %u of %u invalid", i, (*frags)->total);
-			free_v2_incoming_fragments(frags);
-			return false;
+		if (frag->text.ptr != NULL) {
+			/*
+			 * Point PLAIN at the encrypted fragment and
+			 * then decrypt in-place.  After the
+			 * decryption, PLAIN will have been adjusted
+			 * to just point at the data.
+			 *
+			 * For moment log the individual fragments
+			 * that are invalid (too verbose VS helping
+			 * responder figure out where things go
+			 * wrong).
+			 */
+			if (!verify_and_decrypt_v2_payload(ike, frag->text,
+							   &frag->plain,
+							   frag->iv_offset)) {
+				llog_sa(RC_LOG_SERIOUS, ike,
+					"saved fragment %u of %u invalid; dropped",
+					i, (*frags)->total);
+				/* release the frag */
+				(*frags)->count--;
+				free_chunk_content(&frag->text);
+				frag->text = empty_chunk;
+				frag->plain = empty_chunk;
+				frag->iv_offset = 0;
+			}
+			dbg("saved fragment %u of %u decrypted",
+			    i, (*frags)->total);
 		}
+	}
+
+	/* see what, if anything, is left */
+
+	if ((*frags)->count == 0) {
+		/*
+		 * Without a valid fragment there's no way to trust
+		 * .md and .total, start again from scratch.
+		 */
+		dbg("all fragments were invalid, .total can NOT be trusted");
+		free_v2_incoming_fragments(frags);
+		return false;
+	}
+
+	if ((*frags)->count < (*frags)->total) {
+		/* more to do */
+		dbg("some, but not all fragments were invalid, .total can be trusted");
+		return false;
+	}
+
+	return true;
+}
+
+struct msg_digest *reassemble_v2_incoming_fragments(struct v2_incoming_fragments **frags)
+{
+	dbg("reassembling incoming fragments");
+	struct msg_digest *md = md_addref((*frags)->md);
+	passert(md->chain[ISAKMP_NEXT_v2SK] == NULL);
+	passert(md->chain[ISAKMP_NEXT_v2SKF] != NULL);
+	pexpect(md->chain[ISAKMP_NEXT_v2SKF]->payload.v2skf.isaskf_number == 1);
+	passert(md->digest_roof < elemsof(md->digest));
+
+	/*
+	 * Pass 1: Compute the total payload size.
+	 */
+	unsigned size = 0;
+	for (unsigned i = 1; i <= (*frags)->total; i++) {
+		struct v2_incoming_fragment *frag = &(*frags)->frags[i];
+		pexpect(frag->plain.ptr != NULL);
 		size += frag->plain.len;
 	}
 
 	/*
-	 * All the fragments have been disassembled, re-assemble them
-	 * into the .raw_packet buffer.
+	 * Pass 2: Re-assemble the fragments into the .raw_packet
+	 * buffer.
 	 */
 	pexpect(md->raw_packet.ptr == NULL); /* empty */
 	md->raw_packet = alloc_chunk(size, "IKEv2 fragments buffer");
@@ -1033,9 +1180,8 @@ static bool ikev2_reassemble_fragments(struct ike_sa *ike,
 
 	/*
 	 * Fake up enough of an SK payload_digest to fool the caller
-	 * and then use that to scribble all over the SKF
-	 * payload_digest (remembering to also update the SK and SKF
-	 * chains).
+	 * and then scribble that all over the SKF (updating the SK
+	 * and SKF .chain[] pointers).
 	 */
 	struct payload_digest sk = {
 		.pbs = same_chunk_as_pbs_in(md->raw_packet, "decrypted SFK payloads"),
@@ -1047,9 +1193,12 @@ static bool ikev2_reassemble_fragments(struct ike_sa *ike,
 	md->chain[ISAKMP_NEXT_v2SK] = skf;
 	*skf = sk; /* scribble */
 
-	free_v2_incoming_fragments(frags);
+	/* save the fragment total; used later by duplicate code */
+	md->v2_frags_total = (*frags)->total;
 
-	return true;
+	/* clean up */
+	free_v2_incoming_fragments(frags);
+	return md;
 }
 
 /*
@@ -1060,34 +1209,29 @@ static bool ikev2_reassemble_fragments(struct ike_sa *ike,
  */
 bool ikev2_decrypt_msg(struct ike_sa *ike, struct msg_digest *md)
 {
-	bool ok;
-	if (md->chain[ISAKMP_NEXT_v2SKF] != NULL) {
-		ok = ikev2_reassemble_fragments(ike, md);
-	} else {
-		struct pbs_in *e_pbs = &md->chain[ISAKMP_NEXT_v2SK]->pbs;
-		/*
-		 * If so impaired, clone the encrypted message before
-		 * it gets decrypted in-place (but only once).
-		 */
-		if (impair.replay_encrypted && !md->fake_clone) {
-			log_state(RC_LOG, &ike->sa,
-				  "IMPAIR: cloning incoming encrypted message and scheduling its replay");
-			schedule_md_event("replay encrypted message",
-					  clone_raw_md(md, HERE));
-		}
-		if (impair.corrupt_encrypted && !md->fake_clone) {
-			log_state(RC_LOG, &ike->sa,
-				  "IMPAIR: corrupting incoming encrypted message's SK payload's first byte");
-			*e_pbs->cur = ~(*e_pbs->cur);
-		}
-
-		chunk_t c = chunk2(md->packet_pbs.start,
-				  e_pbs->roof - md->packet_pbs.start);
-		chunk_t plain;
-		ok = ikev2_verify_and_decrypt_sk_payload(ike, md, c, &plain,
-							 e_pbs->cur - md->packet_pbs.start);
-		md->chain[ISAKMP_NEXT_v2SK]->pbs = same_chunk_as_pbs_in(plain, "decrypted SK payload");
+	struct pbs_in *sk_pbs = &md->chain[ISAKMP_NEXT_v2SK]->pbs;
+	/*
+	 * If so impaired, clone the encrypted message before it gets
+	 * decrypted in-place (but only once).
+	 */
+	if (impair.replay_encrypted && !md->fake_clone) {
+		log_state(RC_LOG, &ike->sa,
+			  "IMPAIR: cloning incoming encrypted message and scheduling its replay");
+		schedule_md_event("replay encrypted message",
+				  clone_raw_md(md, HERE));
 	}
+	if (impair.corrupt_encrypted && !md->fake_clone) {
+		log_state(RC_LOG, &ike->sa,
+			  "IMPAIR: corrupting incoming encrypted message's SK payload's first byte");
+		*sk_pbs->cur = ~(*sk_pbs->cur);
+	}
+
+	chunk_t c = chunk2(md->packet_pbs.start,
+			   sk_pbs->roof - md->packet_pbs.start);
+	chunk_t plain;
+	bool ok = verify_and_decrypt_v2_payload(ike, c, &plain,
+						sk_pbs->cur - md->packet_pbs.start);
+	md->chain[ISAKMP_NEXT_v2SK]->pbs = same_chunk_as_pbs_in(plain, "decrypted SK payload");
 
 	dbg("#%lu ikev2 %s decrypt %s",
 	    ike->sa.st_serialno,
@@ -1351,7 +1495,7 @@ stf_status record_v2SK_message(struct pbs_out *msg,
 		len += NON_ESP_MARKER_SIZE;
 
 	/* IPv4 and IPv6 have different fragment sizes */
-	if (sk->ike->sa.st_interface->protocol == &ip_protocol_udp &&
+	if (sk->ike->sa.st_interface->io->protocol == &ip_protocol_udp &&
 	    LIN(POLICY_IKE_FRAG_ALLOW, sk->ike->sa.st_connection->policy) &&
 	    sk->ike->sa.st_seen_fragmentation_supported &&
 	    len >= endpoint_type(&sk->ike->sa.st_remote_endpoint)->ikev2_max_fragment_size) {

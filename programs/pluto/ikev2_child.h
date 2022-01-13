@@ -30,17 +30,18 @@ struct pbs_out;
  * fatal.  See RFC.
  */
 
-stf_status process_v2_childs_sa_payload(const char *what, struct ike_sa *ike,
-					struct child_sa *larval_child,
-					struct msg_digest *md,
-					bool expect_accepted_proposal);
+v2_notification_t process_v2_childs_sa_payload(const char *what, struct ike_sa *ike,
+					       struct child_sa *larval_child,
+					       struct msg_digest *md,
+					       const struct ikev2_proposals *child_proposals,
+					       bool expect_accepted_proposal);
 
 /*
  * Work the initiator and responder Child SAs through to being
  * established.
  *
  * XXX: some, but not all the code lies here - there's still random
- * snipets scattered across IKE_AUTH and CREATE_CHILD_SA, sigh.
+ * snippets scattered across IKE_AUTH and CREATE_CHILD_SA, sigh.
  */
 
 bool prep_v2_child_for_request(struct child_sa *larval_child);
@@ -81,6 +82,6 @@ v2_notification_t process_v2_IKE_AUTH_request_child_sa_payloads(struct ike_sa *i
 		 NULL);							\
 	})
 
-void jam_v2_child_details(struct jambuf *buf, struct state *child_sa);
+void llog_v2_child_sa_established(struct ike_sa *ike, struct child_sa *child);
 
 #endif

@@ -22,7 +22,7 @@
 
 /* Defines some primitive ASN1 types */
 
-typedef enum {
+enum asn1_type {
 	ASN1_EOC =                  0x00,
 	ASN1_BOOLEAN =              0x01,
 	ASN1_INTEGER =              0x02,
@@ -67,7 +67,7 @@ typedef enum {
 	ASN1_CONTEXT_C_3 =          0xA3,
 	ASN1_CONTEXT_C_4 =          0xA4,
 	ASN1_CONTEXT_C_5 =          0xA5
-} asn1_t;
+};
 
 #define ASN1_INVALID_LENGTH     (~(size_t) 0)   /* largest size_t */
 
@@ -78,7 +78,3 @@ extern size_t asn1_length(chunk_t *blob);
 extern void code_asn1_length(size_t length, chunk_t *code);
 extern bool is_printablestring(chunk_t str);
 extern bool is_asn1(chunk_t blob);
-
-/* ??? asn1_length_signature and is_asn1_der_encoded_signature are not yet used */
-extern size_t asn1_length_signature(chunk_t *blob , chunk_t *sig_val);
-extern bool is_asn1_der_encoded_signature(chunk_t blob, chunk_t *sig_val);

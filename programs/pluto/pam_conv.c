@@ -29,7 +29,7 @@
 
 #include <string.h>
 #include <stdlib.h>
-#include <security/pam_appl.h> /* needed for pam_handle_t */
+#include <security/pam_appl.h>		/* deb:libpam0g-dev */
 
 #include "defs.h"
 #include "log.h"
@@ -172,7 +172,7 @@ bool do_pam_authentication(struct pam_thread_arg *arg, struct logger *logger)
 		/* success! */
 		pam_end(pamh, PAM_SUCCESS);
 		return true;
-	} while (FALSE);
+	} while (false);
 
 	/* common failure code */
 	llog(RC_LOG, logger,

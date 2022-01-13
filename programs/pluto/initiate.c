@@ -34,7 +34,6 @@
 #include "ikev1_spdb.h"			/* for kernel_alg_makedb() !?! */
 #include "initiate.h"
 #include "host_pair.h"
-#include "state_db.h"
 #include "orient.h"
 #include "ikev1.h"			/* for aggr_outI1() and main_outI1() */
 #include "ikev1_quick.h"		/* for quick_outI1() */
@@ -51,8 +50,8 @@ static bool initiate_connection_3(struct connection *c, bool background, const t
 bool initiate_connection(struct connection *c, const char *remote_host, bool background)
 {
 	connection_buf cb;
-	dbg("initiating connection to "PRI_CONNECTION" in the %s with "PRI_LOGGER,
-	    pri_connection(c, &cb), background ? "background" : "forground",
+	dbg("%s() for "PRI_CONNECTION" in the %s with "PRI_LOGGER,
+	    __func__, pri_connection(c, &cb), background ? "background" : "foreground",
 	    pri_logger(c->logger));
 	threadtime_t inception = threadtime_start();
 	bool ok;
@@ -72,8 +71,8 @@ bool initiate_connection(struct connection *c, const char *remote_host, bool bac
 
 		struct connection *d = instantiate(c, &remote_ip, NULL, null_shunk);
 		/* XXX: something better? */
-		close_any(&d->logger->global_whackfd);
-		d->logger->global_whackfd = fd_dup(c->logger->global_whackfd, HERE);
+		fd_delref(&d->logger->global_whackfd);
+		d->logger->global_whackfd = fd_addref(c->logger->global_whackfd);
 
 		/* XXX: why not write to the log file? */
 		llog(WHACK_STREAM|RC_LOG, d->logger,
@@ -82,10 +81,10 @@ bool initiate_connection(struct connection *c, const char *remote_host, bool bac
 		/* flip cur_connection */
 		ok = initiate_connection_2(d, remote_host, background, inception);
 		if (!ok) {
-			delete_connection(&d, false);
+			delete_connection(&d);
 		} else {
 			/* XXX: something better? */
-			close_any(&d->logger->global_whackfd);
+			fd_delref(&d->logger->global_whackfd);
 		}
 	} else {
 		/* now proceed as normal */
@@ -99,6 +98,11 @@ bool initiate_connection_2(struct connection *c,
 			   bool background,
 			   const threadtime_t inception)
 {
+	connection_buf cb;
+	dbg("%s() for "PRI_CONNECTION" in the %s with "PRI_LOGGER,
+	    __func__, pri_connection(c, &cb), background ? "background" : "foreground",
+	    pri_logger(c->logger));
+
 	if (!oriented(c)) {
 		ipstr_buf a;
 		ipstr_buf b;
@@ -160,13 +164,13 @@ bool initiate_connection_2(struct connection *c,
 	}
 
 	bool ok;
-	if (c->ike_version == IKEv2 &&
+	if (c->config->ike_version == IKEv2 &&
 	    (c->policy & POLICY_IKEV2_ALLOW_NARROWING) &&
 	    c->kind == CK_TEMPLATE) {
 		struct connection *d = instantiate(c, NULL, NULL, null_shunk);
 		/* XXX: something better? */
-		close_any(&d->logger->global_whackfd);
-		d->logger->global_whackfd = fd_dup(c->logger->global_whackfd, HERE);
+		fd_delref(&d->logger->global_whackfd);
+		d->logger->global_whackfd = fd_addref(c->logger->global_whackfd);
 		/*
 		 * LOGGING: why not log this (other than it messes
 		 * with test output)?
@@ -175,10 +179,10 @@ bool initiate_connection_2(struct connection *c,
 		/* flip cur_connection */
 		ok = initiate_connection_3(d, background, inception);
 		if (!ok) {
-			delete_connection(&d, false);
+			delete_connection(&d);
 		} else {
 			/* XXX: something better? */
-			close_any(&d->logger->global_whackfd);
+			fd_delref(&d->logger->global_whackfd);
 		}
 	} else {
 		ok = initiate_connection_3(c, background, inception);
@@ -188,6 +192,11 @@ bool initiate_connection_2(struct connection *c,
 
 bool initiate_connection_3(struct connection *c, bool background, const threadtime_t inception)
 {
+	connection_buf cb;
+	dbg("%s() for "PRI_CONNECTION" in the %s with "PRI_LOGGER,
+	    __func__, pri_connection(c, &cb), background ? "background" : "foreground",
+	    pri_logger(c->logger));
+
 	/* We will only request an IPsec SA if policy isn't empty
 	 * (ignoring Main Mode items).
 	 * This is a fudge, but not yet important.
@@ -224,14 +233,14 @@ bool initiate_connection_3(struct connection *c, bool background, const threadti
 	 * all it does is give spdb.c some busy work (and log bogus
 	 * stats).
 	 *
-	 * XXX: mumble something about c->ike_version
+	 * XXX: mumble something about c->config->ike_version
 	 */
 #ifdef USE_IKEv1
-	if (c->ike_version == IKEv1 &&
+	if (c->config->ike_version == IKEv1 &&
 	    (c->policy & (POLICY_ENCRYPT | POLICY_AUTHENTICATE))) {
-		struct db_sa *phase2_sa = v1_kernel_alg_makedb(c->policy, c->child_proposals,
+		struct db_sa *phase2_sa = v1_kernel_alg_makedb(c->policy, c->config->child_proposals,
 							       true, c->logger);
-		if (c->child_proposals.p != NULL && phase2_sa == NULL) {
+		if (c->config->child_proposals.p != NULL && phase2_sa == NULL) {
 			llog(WHACK_STREAM|RC_LOG_SERIOUS, c->logger,
 			     "cannot initiate: no acceptable kernel algorithms loaded");
 			return false;
@@ -250,7 +259,7 @@ bool initiate_connection_3(struct connection *c, bool background, const threadti
 	 */
 
 	ipsecdoi_initiate(c, c->policy, 1, SOS_NOBODY, &inception,
-			  (c->ike_version == IKEv1 ? HUNK_AS_SHUNK(c->spd.this.sec_label) : null_shunk),
+			  (c->config->ike_version == IKEv1 ? HUNK_AS_SHUNK(c->spd.this.sec_label) : null_shunk),
 			  background, c->logger);
 	return true;
 }
@@ -266,7 +275,7 @@ void ipsecdoi_initiate(struct connection *c,
 	if (sec_label.len > 0)
 		dbg("ipsecdoi_initiate() called with sec_label "PRI_SHUNK, pri_shunk(sec_label));
 
-	switch (c->ike_version) {
+	switch (c->config->ike_version) {
 #ifdef USE_IKEv1
 	case IKEv1:
 	{
@@ -331,8 +340,8 @@ void ipsecdoi_initiate(struct connection *c,
 			    bool_str(ike->sa.st_viable_parent));
 		}
 		if (ike == NULL) {
-			ikev2_out_IKE_SA_INIT_I(c, NULL, policy, try, inception,
-						sec_label, background, logger);
+			initiate_v2_IKE_SA_INIT_request(c, NULL, policy, try, inception,
+							sec_label, background, logger);
 		} else if (!IS_IKE_SA_ESTABLISHED(&ike->sa)) {
 			/* leave CHILD SA negotiation pending */
 			add_v2_pending(background ? null_fd : logger->global_whackfd,
@@ -363,7 +372,7 @@ void ipsecdoi_initiate(struct connection *c,
 		break;
 	}
 	default:
-		bad_case(c->ike_version);
+		bad_case(c->config->ike_version);
 	}
 }
 
@@ -375,22 +384,25 @@ struct initiate_stuff {
 
 static int initiate_a_connection(struct connection *c, void *arg, struct logger *logger)
 {
+	connection_buf cb;
+	dbg("%s() for "PRI_CONNECTION, __func__, pri_connection(c, &cb))
 	const struct initiate_stuff *is = arg;
 	/* XXX: something better? */
-	close_any(&c->logger->global_whackfd);
-	c->logger->global_whackfd = fd_dup(logger->global_whackfd, HERE);
+	fd_delref(&c->logger->global_whackfd);
+	c->logger->global_whackfd = fd_addref(logger->global_whackfd);
 	int result = initiate_connection(c, is->remote_host, is->background) ? 1 : 0;
 	if (!result && is->log_failure) {
 		llog(RC_FATAL, c->logger, "failed to initiate connection");
 	}
 	/* XXX: something better? */
-	close_any(&c->logger->global_whackfd);
+	fd_delref(&c->logger->global_whackfd);
 	return result;
 }
 
 void initiate_connections_by_name(const char *name, const char *remote_host,
 				  bool background, struct logger *logger)
 {
+	dbg("%s() for %s", __func__, name);
 	passert(name != NULL);
 	struct connection *c = conn_by_name(name, /*strict-match?*/false);
 	if (c != NULL) {
@@ -510,19 +522,11 @@ void restart_connections_by_peer(struct connection *const c, struct logger *logg
  */
 
 struct find_oppo_bundle {
-	const char *want;
-	struct {
-		/* traffic that triggered the opportunistic exchange */
-		ip_endpoint client;
-		/* host addresses for traffic (redundant, but convenient) */
-		ip_address host_addr;
-	} local, remote;
-	/* redundant - prococol involved */
-	const struct ip_protocol *transport_proto;
-	bool held;
+	ip_packet packet; /* that triggered the opportunistic exchange */
+	bool by_acquire;	/* acquire? whack? */
 	policy_prio_t policy_prio;
-	ipsec_spi_t negotiation_shunt;	/* in host order! */
-	ipsec_spi_t failure_shunt;	/* in host order! */
+	enum shunt_policy negotiation_shunt;
+	enum shunt_policy failure_shunt;
 	struct logger *logger;	/* has whack attached */
 	bool background;
 	shunk_t sec_label;
@@ -530,20 +534,13 @@ struct find_oppo_bundle {
 
 static void jam_oppo_bundle(struct jambuf *buf, struct find_oppo_bundle *b)
 {
-	jam(buf, "initiate on demand by %s from ", b->want);
-
-	jam_address(buf, &b->local.host_addr);
-	jam(buf, ":%d", endpoint_hport(b->local.client));
-
-	jam(buf, " to ");
-
-	jam_address(buf, &b->remote.host_addr);
-	jam(buf, ":%d", endpoint_hport(b->remote.client));
-
-	jam(buf, " proto=%s", b->transport_proto->name);
-
+	jam(buf, "initiate on-demand for packet ");
+	jam_packet(buf, &b->packet);
+	if (!b->by_acquire) {
+		jam(buf, " by whack");
+	}
 	if (b->sec_label.len > 0) {
-		jam(buf, " label=");
+		jam(buf, " sec_label=");
 		jam_sanitized_hunk(buf, b->sec_label);
 	}
 }
@@ -556,32 +553,28 @@ static void cannot_ondemand(lset_t rc_flags, struct find_oppo_bundle *b, const c
 		jam(buf, ": %s", ughmsg);
 	}
 
-	if (b->held) {
+	if (b->by_acquire) {
 		/*
-		 * This was filled in for us based on packet trigger
-		 * and not whack --oppo trigger.  Hence, there really
-		 * is something in the kernel that needs updating.
+		 * A kernel policy was created for us based on the
+		 * packet trigger and not whack --oppo trigger.
+		 * Hence, there really is something in the kernel that
+		 * needs updating.
 		 *
 		 * Replace negotiationshunt (hold or pass) with
 		 * failureshunt (hold or pass).  If no failure_shunt
-		 * specified, use SPI_PASS -- THIS MAY CHANGE.
+		 * specified, use SHUNT_PASS -- THIS MAY CHANGE.
+		 *
+		 * Should SHUNT_PASS instead call with a delete?
 		 */
 		dbg("cannot_ondemand() replaced negotiationshunt with bare failureshunt=%s",
-		    enum_name_short(&policy_spi_names, b->failure_shunt));
-		pexpect(b->failure_shunt != 0); /* PAUL: I don't think this can/should happen? */
-		const struct ip_info *afi = address_type(&b->local.host_addr);
-		const ip_address null_host = afi->address.any;
-		/* ports? assumed wide? */
-		ip_selector src = selector_from_address_protocol(b->local.host_addr,
-								 b->transport_proto);
-		ip_selector dst = selector_from_address_protocol(b->remote.host_addr,
-								 b->transport_proto);
-		if (!raw_policy(KP_REPLACE_OUTBOUND,
-				&null_host, &src, &null_host, &dst,
-				/*from*/htonl(b->negotiation_shunt),
-				/*to*/htonl(b->failure_shunt),
-				b->transport_proto->ipproto,
-				ET_INT, esp_transport_proto_info,
+		    enum_name_short(&shunt_policy_names, b->failure_shunt));
+		pexpect(b->failure_shunt != SHUNT_UNSET); /* set to something */
+		ip_selector src = packet_src_selector(b->packet);
+		ip_selector dst = packet_dst_selector(b->packet);
+		if (!raw_policy(KP_REPLACE_OUTBOUND, THIS_IS_NOT_INBOUND,
+				&src, &dst,
+				b->failure_shunt,
+				/*encap*/NULL/*no-policy-template*/,
 				deltatime(SHUNT_PATIENCE),
 				BOTTOM_PRIO, /* we don't know connection for priority yet */
 				NULL, /* sa_marks */
@@ -595,33 +588,34 @@ static void cannot_ondemand(lset_t rc_flags, struct find_oppo_bundle *b, const c
 	}
 }
 
-static ip_selector shunt_from_traffic_end(const char *what,
-					  const ip_endpoint traffic_endpoint,
-					  const struct end *end)
+/*
+ * Widen (narrow) the shunt?
+ *
+ * If we have protoport= set, narrow to it.  Zero the
+ * ephemeral port.
+ *
+ * XXX: should local/remote shunts be computed independently?
+	*/
+static ip_selector shunt_from_address_and_selector(const char *what,
+						   const ip_address packet_address,
+						   ip_selector end_selector)
 {
-	ip_address shunt_address = endpoint_address(traffic_endpoint);
-	const ip_protocol *shunt_protocol;
-	ip_port shunt_port;
-	if (end->protocol == 0) {
+	const struct ip_protocol *end_protocol = selector_protocol(end_selector);
+	ip_port end_port = selector_port(end_selector);
+	/* log and cross check */
+	if (end_protocol == &ip_protocol_all) {
 		dbg("widening %s shunt to all protocols + all ports", what);
-		pexpect(end->port == 0);
-		shunt_protocol = &ip_protocol_unset;
-		shunt_port = unset_port;
-	} else if (end->port == 0) {
-		dbg("widening %s shunt to all ports", what);
-		shunt_protocol = protocol_by_ipproto(end->protocol);
-		shunt_port = unset_port;
-		pexpect(endpoint_protocol(traffic_endpoint) == shunt_protocol);
+		pexpect(end_port.hport == 0);
+	} else if (end_port.hport == 0) {
+		dbg("widening %s shunt %s protocol to all ports",
+		    what, end_protocol->name);
 	} else {
-		dbg("leaving %s shunt alone", what);
-		shunt_protocol = protocol_by_ipproto(end->protocol);
-		shunt_port = endpoint_port(traffic_endpoint);
-		pexpect(end->port == hport(shunt_port));
-		pexpect(endpoint_protocol(traffic_endpoint) == shunt_protocol);
+		dbg("leaving %s shunt %s protocol %d port alone",
+		    what, end_protocol->name, end_port.hport);
 	}
-	return selector_from_address_protocol_port(shunt_address,
-						   shunt_protocol,
-						   shunt_port);
+	return selector_from_address_protocol_port(packet_address,
+						   end_protocol,
+						   end_port);
 }
 
 static void initiate_ondemand_body(struct find_oppo_bundle *b)
@@ -638,13 +632,13 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 	 * explicitly handles the clients.
 	 */
 
-	if (!endpoint_is_specified(b->local.client) &&
-	    !endpoint_is_specified(b->remote.client)) {
+	if (!b->packet.is_set) {
 		cannot_ondemand(RC_OPPOFAILURE, b, "impossible IP address");
 		return;
 	}
 
-	if (address_eq_address(b->local.host_addr, b->remote.host_addr)) {
+	/* XXX: shouldn't this have happened earlier? */
+	if (thingeq(b->packet.src.bytes, b->packet.dst.bytes)) {
 		/*
 		 * NETKEY gives us acquires for our own IP. This code
 		 * does not handle talking to ourselves on another ip.
@@ -654,9 +648,9 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 	}
 
 	struct spd_route *sr = NULL;
-	struct connection *c = find_connection_for_clients(&sr,
-							   /*ip_traffic*/&b->local.client, &b->remote.client,
-							   b->sec_label, b->logger);
+	struct connection *c = find_connection_for_packet(&sr, b->packet,
+							  b->sec_label,
+							  b->logger);
 	if (c == NULL) {
 		/*
 		 * No connection explicitly handles the clients and
@@ -668,7 +662,7 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 		return;
 	}
 
-	if (c->ike_version == IKEv2 &&
+	if (c->config->ike_version == IKEv2 &&
 	    c->config->sec_label.len > 0 &&
 	    c->kind == CK_TEMPLATE) {
 		dbg("IKEv2 connection has security label");
@@ -679,7 +673,7 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 			return;
 		}
 
-		if (!sec_label_within_range(HUNK_AS_SHUNK(b->sec_label),
+		if (!sec_label_within_range("acquire", HUNK_AS_SHUNK(b->sec_label),
 					    c->config->sec_label, b->logger)) {
 			cannot_ondemand(RC_LOG_SERIOUS, b,
 					"received kernel security label does not fall within range of our connection");
@@ -699,11 +693,11 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 		 * We have a connection: fill in the negotiation_shunt
 		 * and failure_shunt.
 		 */
-		b->failure_shunt = shunt_policy_spi(c, false);
-		b->negotiation_shunt = (c->policy & POLICY_NEGO_PASS) ? SPI_PASS : SPI_HOLD;
+		b->failure_shunt = c->config->failure_shunt;
+		b->negotiation_shunt = c->config->negotiation_shunt;
 
 		/*
-		 * Annouce this to the world.  Use c->logger instead?
+		 * Announce this to the world.  Use c->logger instead?
 		 */
 		LLOG_JAMBUF(RC_LOG, b->logger, buf) {
 			jam_oppo_bundle(buf, b);
@@ -713,12 +707,10 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 		ipsecdoi_initiate(c, c->policy, 1, SOS_NOBODY, &inception, b->sec_label,
 				  b->background, b->logger);
 
-		endpoint_buf b1;
-		endpoint_buf b2;
-		dbg("initiated on demand using security label and %s from %s to %s",
+		packet_buf pb;
+		dbg("initiated on demand using security label and %s %s",
 		    (c->policy & POLICY_AUTH_NULL) ? "AUTH_NULL" : "RSASIG",
-		    str_endpoint(&b->local.client, &b1),
-		    str_endpoint(&b->remote.client, &b2));
+		    str_packet(&b->packet, &pb));
 
 		return;
 	}
@@ -783,16 +775,17 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 		 * We have a connection: fill in the negotiation_shunt
 		 * and failure_shunt.
 		 */
-		b->failure_shunt = shunt_policy_spi(c, false);
-		b->negotiation_shunt = (c->policy & POLICY_NEGO_PASS) ? SPI_PASS : SPI_HOLD;
+		b->failure_shunt = c->config->failure_shunt;
+		b->negotiation_shunt = c->config->negotiation_shunt;
 
 		/*
 		 * Otherwise, there is some kind of static conn that
 		 * can handle this connection, so we initiate it.
-		 * Only needed if we this was triggered by a packet,
-		 * not by whack
+		 *
+		 * Only needed if we this was triggered by a packet
+		 * and acquire not by whack.
 		 */
-		if (b->held) {
+		if (b->by_acquire) {
 			/*
 			 * Add the kernel shunt to the pluto bare
 			 * shunt list.
@@ -805,13 +798,16 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 			 * to figigure out what to do with the shunt
 			 * functions.
 			 */
-			ip_selector our_client[] = { selector_from_endpoint(b->local.client), };
-			ip_selector peer_client[] = { selector_from_endpoint(b->remote.client), };
-			add_bare_shunt(our_client, peer_client, b->transport_proto->ipproto,
-				       SPI_HOLD, b->want, b->logger);
+			ip_selector src_client = packet_src_selector(b->packet);
+			ip_selector dst_client = packet_dst_selector(b->packet);
+			add_bare_shunt(&src_client, &dst_client,
+				       SHUNT_HOLD, UNSET_CO_SERIAL,
+				       b->by_acquire ? "acquire" : "whack",
+				       b->logger);
 
-			if (assign_holdpass(c, sr, b->transport_proto->ipproto, b->negotiation_shunt,
-					    &b->local.host_addr, &b->remote.host_addr)) {
+			if (assign_holdpass(c, sr,
+					    b->negotiation_shunt,
+					    &b->packet)) {
 				dbg("initiate_ondemand_body() installed negotiation_shunt,");
 			} else {
 				llog(RC_LOG, b->logger,
@@ -827,12 +823,10 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 		ipsecdoi_initiate(c, c->policy, 1, SOS_NOBODY, &inception, b->sec_label,
 				  b->background, b->logger);
 
-		endpoint_buf b1;
-		endpoint_buf b2;
-		dbg("initiated on demand using %s from %s to %s",
+		packet_buf pb;
+		dbg("initiated on demand using %s %s",
 		    (c->policy & POLICY_AUTH_NULL) ? "AUTH_NULL" : "RSASIG",
-		    str_endpoint(&b->local.client, &b1),
-		    str_endpoint(&b->remote.client, &b2));
+		    str_packet(&b->packet, &pb));
 
 		return;
 	}
@@ -872,8 +866,8 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 	passert(c->policy & POLICY_OPPORTUNISTIC); /* can't initiate Road Warrior connections */
 
 	/* we have a connection: fill in the negotiation_shunt and failure_shunt */
-	b->failure_shunt = shunt_policy_spi(c, false);
-	b->negotiation_shunt = (c->policy & POLICY_NEGO_PASS) ? SPI_PASS : SPI_HOLD;
+	b->failure_shunt = c->config->failure_shunt;
+	b->negotiation_shunt = c->config->negotiation_shunt;
 
 	/*
 	 * Always have shunts with protoports, even when no
@@ -882,57 +876,99 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 	const char *const addwidemsg = "oe-negotiating";
 
 	/*
-	 * Widen the shunt?
+	 * Widen the packet shunt to something based on the
+	 * connection?
 	 *
 	 * If we have protoport= set, narrow to it.  Zero the
 	 * ephemeral port.
 	 *
 	 * XXX: should local/remote shunts be computed independently?
 	 */
-	pexpect(c->spd.this.protocol == c->spd.that.protocol);
-	ip_selector local_shunt = shunt_from_traffic_end("local", b->local.client, &c->spd.this);
-	ip_selector remote_shunt = shunt_from_traffic_end("remote", b->remote.client, &c->spd.that);
+	pexpect(selector_protocol(c->spd.this.client) == selector_protocol(c->spd.that.client));
+	ip_selector local_shunt = shunt_from_address_and_selector("local",
+								  packet_src_address(b->packet),
+								  c->spd.this.client);
+	ip_selector remote_shunt = shunt_from_address_and_selector("remote",
+								   packet_dst_address(b->packet),
+								   c->spd.that.client);
+	pexpect(selector_protocol(local_shunt) == selector_protocol(remote_shunt));
+	selector_buf ls, rs;
+	packet_buf pb;
+	selector_buf lc, rc;
+	dbg("packet %s + %s->%s = %s+%s",
+	    str_packet(&b->packet, &pb),
+	    str_selector(&c->spd.this.client, &lc),
+	    str_selector(&c->spd.that.client, &rc),
+	    str_selector(&local_shunt, &ls),
+	    str_selector(&remote_shunt, &rs));
 
-	const ip_protocol *shunt_protocol = selector_protocol(local_shunt);
-	pexpect(shunt_protocol == selector_protocol(remote_shunt));
 
 	/* XXX: re-use c */
-	/* XXX Shouldn't this pass b->sec_label too in theory?  But we don't support OE with labels. */
-	c = build_outgoing_opportunistic_connection(&b->local.client,
-						    &b->remote.client);
-	if (c == NULL) {
-		cannot_ondemand(RC_OPPOFAILURE, b, "no suitable connection between endpoints");
+	/*
+	 * XXX Shouldn't this pass b->sec_label too in theory?  But we
+	 * don't support OE with labels.
+	 *
+	 * XXX: why is this looking for a new connection.  Isn't C
+	 * good enough, at least as a template?
+	 */
+	struct connection *t = find_outgoing_opportunistic_template(b->packet);
+
+	if (t == NULL) {
+		cannot_ondemand(RC_OPPOFAILURE, b, "no suitable template between endpoints");
 		return;
 	}
+
+	if (t == c) {
+		dbg("opportunistic and matching templates match");
+	} else {
+		connection_buf cb, tb;
+		llog_pexpect(b->logger, HERE,
+			     "need to switch from matching template "PRI_CONNECTION" to opportunistic template "PRI_CONNECTION,
+			     pri_connection(c, &cb), pri_connection(t, &tb));
+	}
+
+	/*
+	 * XXX we might not yet know the ID!
+	 *
+	 * XXX: what about the shunts computed above, and then stored
+	 * later.
+	 */
+	ip_address src_address = packet_src_address(b->packet);
+	ip_address dst_address = packet_dst_address(b->packet);
+	c = oppo_instantiate(t, NULL, &src_address, &dst_address);
 
 	selectors_buf sb;
 	dbg("going to initiate opportunistic %s, first installing %s negotiationshunt",
 	    str_selectors(&local_shunt, &remote_shunt, &sb),
-	    enum_name_short(&policy_spi_names, b->negotiation_shunt));
+	    enum_name_short(&shunt_policy_names, b->negotiation_shunt));
+
+	pexpect(selector_eq_selector(c->spd.this.client, local_shunt));
+	pexpect(selector_eq_selector(c->spd.that.client, remote_shunt));
 
 	/*
 	 * PAUL: should this use shunt_eroute() instead of API
 	 * violation into raw_policy()?
 	 */
 
-	if (!raw_policy(KP_ADD_OUTBOUND,
-			&b->local.host_addr, &local_shunt,
-			&b->remote.host_addr, &remote_shunt,
-			htonl(SPI_HOLD), /* kernel induced */
-			htonl(b->negotiation_shunt),
-			shunt_protocol->ipproto,
-			ET_INT, esp_transport_proto_info,
-			deltatime(SHUNT_PATIENCE),
-			calculate_sa_prio(c, LIN(POLICY_OPPORTUNISTIC, c->policy) ? true : false),
-			NULL, 0 /* xfrm-if-id */,
-			b->sec_label, b->logger,
-			"%s() %s", __func__, addwidemsg)) {
-		llog(RC_LOG, b->logger, "adding bare wide passthrough negotiationshunt failed");
-	} else {
+	struct kernel_encap encap = proto_encap_transport_esp;
+	encap.host.src = packet_src_address(b->packet);
+	encap.host.dst = packet_dst_address(b->packet);
+
+	if (raw_policy(KP_ADD_OUTBOUND, THIS_IS_NOT_INBOUND,
+		       &local_shunt, &remote_shunt,
+		       b->negotiation_shunt,
+		       /*encap*/&encap,
+		       deltatime(SHUNT_PATIENCE),
+		       calculate_sa_prio(c, LIN(POLICY_OPPORTUNISTIC, c->policy) ? true : false),
+		       NULL, 0 /* xfrm-if-id */,
+		       b->sec_label, b->logger,
+		       "%s() %s", __func__, addwidemsg)) {
 		dbg("adding bare (possibly wided) passthrough negotiationshunt succeeded (violating API)");
 		add_bare_shunt(&local_shunt, &remote_shunt,
-			       shunt_protocol->ipproto, SPI_HOLD,
+			       b->negotiation_shunt, UNSET_CO_SERIAL,
 			       addwidemsg, b->logger);
+	} else {
+		llog(RC_LOG, b->logger, "adding bare wide passthrough negotiationshunt failed");
 	}
 
 	/* If we are to proceed asynchronously, b->background will be true. */
@@ -946,13 +982,15 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 	 */
 	c->spd.this.client = local_shunt;
 	c->spd.that.client = remote_shunt;
+	rehash_db_spd_route_remote_client(&c->spd);
 
-	if (b->held) {
+	if (b->by_acquire) {
+		/*
+		 * XXX: updating the policy inserted by the kernel.
+		 */
 		if (assign_holdpass(c, &c->spd,
-				    b->transport_proto->ipproto,
 				    b->negotiation_shunt,
-				    &b->local.host_addr,
-				    &b->remote.host_addr)) {
+				    &b->packet)) {
 			dbg("assign_holdpass succeeded");
 		} else {
 			llog(RC_LOG, b->logger, "assign_holdpass failed!");
@@ -964,27 +1002,17 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 			  b->background, b->logger);
 }
 
-void initiate_ondemand(const ip_endpoint *local_client,
-		       const ip_endpoint *remote_client,
+void initiate_ondemand(const ip_packet *packet,
 		       bool by_acquire, bool background,
 		       const shunk_t sec_label,
 		       struct logger *logger)
 {
-	const char *why = by_acquire ? "acquire" : "whack"; /*enum?*/
-	const struct ip_protocol *transport_proto = endpoint_protocol(*local_client);
-	pexpect(transport_proto != NULL);
-	pexpect(transport_proto == endpoint_protocol(*remote_client));
 	struct find_oppo_bundle b = {
-		.want = why,   /* fudge */
-		.local.client = *local_client,
-		.remote.client = *remote_client,
-		.local.host_addr = endpoint_address(*local_client),
-		.remote.host_addr = endpoint_address(*remote_client),
-		.transport_proto = transport_proto,
-		.held = by_acquire,
+		.packet = *packet,
+		.by_acquire = by_acquire,
 		.policy_prio = BOTTOM_PRIO,
-		.negotiation_shunt = SPI_HOLD, /* until we found connection policy */
-		.failure_shunt = SPI_HOLD, /* until we found connection policy */
+		.negotiation_shunt = SHUNT_HOLD, /* until we found connection policy */
+		.failure_shunt = SHUNT_HOLD, /* until we found connection policy */
 		.logger = logger, /*on-stack*/
 		.background = background,
 		.sec_label = sec_label
@@ -1000,9 +1028,9 @@ void initiate_ondemand(const ip_endpoint *local_client,
  */
 struct connection *shunt_owner(const ip_selector *ours, const ip_selector *peers)
 {
-	struct connection_query cq = { .where = HERE, .c = NULL, };
-	while (new2old_connection(&cq)) {
-		struct connection *c = cq.c;
+	struct connection_filter cf = { .where = HERE, };
+	while (next_connection_new2old(&cf)) {
+		struct connection *c = cf.c;
 		const struct spd_route *sr;
 		for (sr = &c->spd; sr; sr = sr->spd_next) {
 			if (shunt_erouted(sr->routing) &&
@@ -1050,9 +1078,8 @@ static void connection_check_ddns1(struct connection *c, struct logger *logger)
 		return;
 	}
 
-	if (c->spd.that.has_port_wildcard ||
-	    ((c->policy & POLICY_SHUNT_MASK) == POLICY_SHUNT_TRAP &&
-	     c->spd.that.has_id_wildcards)) {
+	if (c->spd.that.config->protoport.has_port_wildcard ||
+	    (c->config->prospective_shunt == SHUNT_TRAP && c->spd.that.has_id_wildcards)) {
 		connection_buf cib;
 		dbg("pending ddns: connection "PRI_CONNECTION" with wildcard not started",
 		    pri_connection(c, &cib));
@@ -1075,7 +1102,7 @@ static void connection_check_ddns1(struct connection *c, struct logger *logger)
 	}
 
 	/* do not touch what is not broken */
-	struct state *newest_ike_sa = state_with_serialno(c->newest_ike_sa);
+	struct state *newest_ike_sa = state_by_serialno(c->newest_ike_sa);
 	if (newest_ike_sa != NULL &&
 	    (IS_IKE_SA_ESTABLISHED(newest_ike_sa) ||
 	     IS_V1_ISAKMP_SA_ESTABLISHED(newest_ike_sa))) {
@@ -1154,9 +1181,9 @@ void connection_check_ddns(struct logger *logger)
 {
 	threadtime_t start = threadtime_start();
 
-	struct connection_query cq = { .where = HERE, .c = NULL, };
-	while (new2old_connection(&cq)) {
-		struct connection *c = cq.c;
+	struct connection_filter cf = { .where = HERE, };
+	while (next_connection_new2old(&cf)) {
+		struct connection *c = cf.c;
 		connection_check_ddns1(c, logger);
 	}
 	check_orientations(logger);
@@ -1173,9 +1200,9 @@ void connection_check_ddns(struct logger *logger)
  */
 void connection_check_phase2(struct logger *logger)
 {
-	struct connection_query cq = { .where = HERE, .c = NULL, };
-	while (new2old_connection(&cq)) {
-		struct connection *c = cq.c;
+	struct connection_filter cf = { .where = HERE, };
+	while (next_connection_new2old(&cf)) {
+		struct connection *c = cf.c;
 
 		if (NEVER_NEGOTIATE(c->policy)) {
 			connection_buf cib;
@@ -1191,54 +1218,55 @@ void connection_check_phase2(struct logger *logger)
 			continue;
 		}
 
-		connection_buf cib;
-		dbg("pending review: connection "PRI_CONNECTION" checked",
-		    pri_connection(c, &cib));
-
-		if (pending_check_timeout(c)) {
-			ipstr_buf b;
+		if (!pending_check_timeout(c)) {
 			connection_buf cib;
+			dbg("pending review: connection "PRI_CONNECTION" has no timed out pending connections, skipped",
+			    pri_connection(c, &cib));
+			continue;
+		}
 
-			llog(RC_LOG, logger,
-				    "pending IPsec SA negotiation with %s "PRI_CONNECTION" took too long -- replacing phase 1",
-				    ipstr(&c->spd.that.host_addr, &b),
-				    pri_connection(c, &cib));
+		/* XXX: push/pop LOGGER's WHACK? */
+		address_buf ab;
+		enum_buf eb;
+		llog(RC_LOG, c->logger,
+		     "%s SA negotiating with %s took too long -- replacing",
+		     str_enum(&ike_version_ike_names, c->config->ike_version, &eb),
+		     str_address_sensitive(&c->spd.that.host_addr, &ab));
 
-			struct state *p1st;
-			switch (c->ike_version) {
+		struct state *p1st;
+		switch (c->config->ike_version) {
 #ifdef USE_IKEv1
-			case IKEv1:
-				p1st = find_phase1_state(c,
-							 (V1_ISAKMP_SA_ESTABLISHED_STATES |
-							  V1_PHASE1_INITIATOR_STATES));
-				break;
+		case IKEv1:
+			p1st = find_phase1_state(c,
+						 (V1_ISAKMP_SA_ESTABLISHED_STATES |
+						  V1_PHASE1_INITIATOR_STATES));
+			break;
 #endif
-			case IKEv2:
-				p1st = find_phase1_state(c, IKEV2_ISAKMP_INITIATOR_STATES);
-				break;
-			default:
-				bad_case(c->ike_version);
-			}
+		case IKEv2:
+			p1st = find_phase1_state(c, IKEV2_ISAKMP_INITIATOR_STATES);
+			break;
+		default:
+			bad_case(c->config->ike_version);
+		}
 
-			if (p1st != NULL) {
-				/* arrange to rekey the phase 1, if there was one. */
-				if (c->dnshostname != NULL) {
-					restart_connections_by_peer(c, logger);
-				} else {
-					event_force(EVENT_SA_REPLACE, p1st);
-				}
+		if (p1st != NULL) {
+			/* arrange to rekey the phase 1, if there was one. */
+			if (c->dnshostname != NULL) {
+				restart_connections_by_peer(c, logger);
 			} else {
-				/* start a new connection. Something wanted it up */
-				struct initiate_stuff is = {
-					.remote_host = NULL,
-				};
-				initiate_a_connection(c, &is, logger);
+				event_force(EVENT_SA_REPLACE, p1st);
 			}
+		} else {
+			/* start a new connection. Something wanted it up */
+			struct initiate_stuff is = {
+				.remote_host = NULL,
+			};
+			initiate_a_connection(c, &is, logger);
 		}
 	}
 }
 
-void init_connections(void)
+void init_connections_timer(void)
 {
 	enable_periodic_timer(EVENT_PENDING_DDNS, connection_check_ddns,
 			      deltatime(PENDING_DDNS_INTERVAL));

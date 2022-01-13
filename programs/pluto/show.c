@@ -210,7 +210,7 @@ void show_status(struct show *s)
 	show_connections_status(s);
 	show_brief_status(s);
 	show_states(s);
-#if defined(XFRM_SUPPORT)
+#if defined(KERNEL_XFRM)
 	show_shunt_status(s);
 #endif
 }
@@ -260,10 +260,8 @@ struct log_conn_info {
 #define LOG_CONN_STATSVAL(lci) \
 	((lci)->tunnel | ((lci)->phase1 << 4) | ((lci)->phase2 << 8))
 
-static void connection_state(struct state *st, void *data)
+static void connection_state(struct state *st, struct log_conn_info *lc)
 {
-	struct log_conn_info *lc = data;
-
 	if (st == NULL || st == lc->ignore ||
 	    st->st_connection == NULL || lc->conn == NULL)
 		return;
@@ -358,23 +356,12 @@ void binlog_state(struct state *st, enum state_kind new_state)
 
 	{
 		const struct finite_state *save_state = st->st_state;
-
 		st->st_state = finite_states[new_state];
-		for_each_state(connection_state, &lc, __func__);
-		st->st_state = save_state;
-	}
-
-	{
-		uint32_t sv = IPsecSAref2NFmark(st->st_ref) | LOG_CONN_STATSVAL(&lc);
-
-		if (conn->statsval == sv) {
-			dbg("log_state for connection %s state change signature (%d) matches last one - skip logging",
-			    conn->name, sv);
-			return;
+		struct state_filter sf = { .where = HERE, };
+		while (next_state_new2old(&sf)) {
+			connection_state(sf.st, &lc);
 		}
-		conn->statsval = sv;
-		dbg("log_state set state change signature for connection %s to %d",
-		    conn->name, sv);
+		st->st_state = save_state;
 	}
 
 	const char *tun;
@@ -418,23 +405,14 @@ void binlog_state(struct state *st, enum state_kind new_state)
 		 "%s ipsec-tunnel-%s if_stats /proc/net/dev/%s \\; "
 		 "%s ipsec-tunnel-%s tunnel %s \\; "
 		 "%s ipsec-tunnel-%s phase1 %s \\; "
-		 "%s ipsec-tunnel-%s phase2 %s \\; "
-		 "%s ipsec-tunnel-%s nfmark-me/peer 0x%x/0x%x",
+		 "%s ipsec-tunnel-%s phase2 %s",
 
 		 pluto_stats_binary,
 		 conn->interface ? "push" : "drop", conn->name,
 		 (conn->xfrmi != NULL && conn->xfrmi->name != NULL) ? conn->xfrmi->name : "",
 		 tun ? "push" : "drop", conn->name, tun ? tun : "",
 		 p1  ? "push" : "drop", conn->name, p1  ? p1  : "",
-		 p2  ? "push" : "drop", conn->name, p2  ? p2  : "",
-		 (st->st_ref || st->st_ref_peer) ? "push" : "drop", conn->name,
-		 st->st_ref == IPSEC_SAREF_NA ? IPSEC_SAREF_NA :
-		 st->st_ref == IPSEC_SAREF_NULL ? 0u :
-		 IPsecSAref2NFmark(st->st_ref) | IPSEC_NFMARK_IS_SAREF_BIT
-		 ,
-		 st->st_ref_peer == IPSEC_SAREF_NA ? IPSEC_SAREF_NA :
-		 st->st_ref_peer == IPSEC_SAREF_NULL ? 0u :
-		 IPsecSAref2NFmark(st->st_ref_peer) | IPSEC_NFMARK_IS_SAREF_BIT);
+		 p2  ? "push" : "drop", conn->name, p2  ? p2  : "");
 	if (system(buf) == -1) {
 		log_state(RC_LOG_SERIOUS, st, "statsbin= failed to send status update notification");
 	}

@@ -55,6 +55,11 @@
 #include "pending.h"
 #include "ikev2_ipseckey.h"
 #include "pluto_stats.h"
+#include "ikev2_proposals.h"
+
+static ke_and_nonce_cb initiate_v2_IKE_SA_INIT_request_continue;	/* type assertion */
+static dh_shared_secret_cb process_v2_request_no_skeyseed_continue;	/* type assertion */
+static dh_shared_secret_cb process_v2_IKE_SA_INIT_response_continue;	/* type assertion */
 
 void process_v2_IKE_SA_INIT(struct msg_digest *md)
 {
@@ -328,7 +333,8 @@ void process_v2_IKE_SA_INIT(struct msg_digest *md)
 		 */
 		const struct finite_state *start_state = finite_states[STATE_V2_PARENT_R0];
 		const struct v2_state_transition *transition =
-			find_v2_state_transition(md->md_logger, start_state, md);
+			find_v2_state_transition(md->md_logger, start_state, md,
+						 /*secured_payload_failed?*/NULL);
 		if (transition == NULL) {
 			/* already logged */
 			send_v2N_response_from_md(md, v2N_INVALID_SYNTAX, NULL);
@@ -467,7 +473,8 @@ void process_v2_IKE_SA_INIT(struct msg_digest *md)
 
 		/* transition? */
 		const struct v2_state_transition *transition =
-			find_v2_state_transition(ike->sa.st_logger, ike->sa.st_state, md);
+			find_v2_state_transition(ike->sa.st_logger, ike->sa.st_state, md,
+						 /*secured_payload_failed?*/NULL);
 		if (transition == NULL) {
 			/* already logged */
 			return;
@@ -499,15 +506,14 @@ void process_v2_IKE_SA_INIT(struct msg_digest *md)
  * Note: this is not called from demux.c, but from ipsecdoi_initiate().
  *
  */
-static ke_and_nonce_cb ikev2_parent_outI1_continue;
 
-void ikev2_out_IKE_SA_INIT_I(struct connection *c,
-			     struct state *predecessor,
-			     lset_t policy,
-			     unsigned long try,
-			     const threadtime_t *inception,
-			     shunk_t sec_label,
-			     bool background, struct logger *logger)
+void initiate_v2_IKE_SA_INIT_request(struct connection *c,
+				     struct state *predecessor,
+				     lset_t policy,
+				     unsigned long try,
+				     const threadtime_t *inception,
+				     shunk_t sec_label,
+				     bool background, struct logger *logger)
 {
 	if (drop_new_exchanges()) {
 		/* Only drop outgoing opportunistic connections */
@@ -518,7 +524,7 @@ void ikev2_out_IKE_SA_INIT_I(struct connection *c,
 
 	const struct finite_state *fs = finite_states[STATE_V2_PARENT_I0];
 	pexpect(fs->nr_transitions == 1);
-	const struct v2_state_transition *transition = &fs->v2_transitions[0];
+	const struct v2_state_transition *transition = &fs->v2.transitions[0];
 	struct ike_sa *ike = new_v2_ike_state(c, transition, SA_INITIATOR,
 					      ike_initiator_spi(), zero_ike_spi,
 					      policy, try, logger->global_whackfd);
@@ -530,29 +536,22 @@ void ikev2_out_IKE_SA_INIT_I(struct connection *c,
 	passert(ike->sa.st_sa_role == SA_INITIATOR);
 	ike->sa.st_try = try;
 
-	if ((c->iketcp == IKE_TCP_ONLY) || (try > 1 && c->iketcp != IKE_TCP_NO)) {
+	if ((c->iketcp == IKE_TCP_ONLY) ||
+	    (try > 1 && c->iketcp != IKE_TCP_NO)) {
 		dbg("TCP: forcing #%lu remote endpoint port to %d",
 		    ike->sa.st_serialno, c->remote_tcpport);
 		update_endpoint_port(&ike->sa.st_remote_endpoint, ip_hport(c->remote_tcpport));
-		struct iface_endpoint *ret = create_tcp_interface(ike->sa.st_interface->ip_dev,
-								  ike->sa.st_remote_endpoint,
-								  ike->sa.st_logger);
-		if (ret == NULL) {
+		/* create new-from-old first; must addref */
+		struct iface_endpoint *p = open_tcp_endpoint(ike->sa.st_interface->ip_dev,
+							     ike->sa.st_remote_endpoint,
+							     ike->sa.st_logger);
+		if (p == NULL) {
 			/* TCP: already logged? */
 			delete_state(&ike->sa);
 			return;
 		}
-		/*
-		 * TCP: leaks old st_interface?
-		 *
-		 * XXX: perhaps; first time through .st_interface
-		 * points at the packet interface (ex UDP) which is
-		 * shared between states; but once that is replaced by
-		 * a per-state interface it could well leak?
-		 *
-		 * Fix by always refcnting struct iface_endpoint?
-		 */
-		ike->sa.st_interface = ret;
+		iface_endpoint_delref(&ike->sa.st_interface);
+		ike->sa.st_interface = iface_endpoint_addref(p);
 	}
 
 	if (c->config->sec_label.len > 0 && sec_label.len == 0) {
@@ -605,8 +604,8 @@ void ikev2_out_IKE_SA_INIT_I(struct connection *c,
 	 * been logged.  Better to do that in the caller?
 	 */
 	if (background) {
-		close_any(&ike->sa.st_logger->object_whackfd);
-		close_any(&ike->sa.st_logger->global_whackfd);
+		fd_delref(&ike->sa.st_logger->object_whackfd);
+		fd_delref(&ike->sa.st_logger->global_whackfd);
 	}
 
 	if (IS_LIBUNBOUND && id_ipseckey_allowed(ike, IKEv2_AUTH_RESERVED)) {
@@ -626,9 +625,8 @@ void ikev2_out_IKE_SA_INIT_I(struct connection *c,
 	 * Initialize ike->sa.st_oakley, including the group number.
 	 * Grab the DH group from the first configured proposal and build KE.
 	 */
-	struct ikev2_proposals *ike_proposals =
-		get_v2_ike_proposals(c, "IKE SA initiator selecting KE", ike->sa.st_logger);
-	ike->sa.st_oakley.ta_dh = ikev2_proposals_first_dh(ike_proposals, ike->sa.st_logger);
+	const struct ikev2_proposals *ike_proposals = c->config->v2_ike_proposals;
+	ike->sa.st_oakley.ta_dh = ikev2_proposals_first_dh(ike_proposals);
 	if (ike->sa.st_oakley.ta_dh == NULL) {
 		log_state(RC_LOG, &ike->sa, "proposals do not contain a valid DH");
 		delete_state(&ike->sa);
@@ -639,15 +637,15 @@ void ikev2_out_IKE_SA_INIT_I(struct connection *c,
 	 * Calculate KE and Nonce.
 	 */
 	submit_ke_and_nonce(&ike->sa, ike->sa.st_oakley.ta_dh,
-			    ikev2_parent_outI1_continue,
-			    "ikev2_outI1 KE");
+			    initiate_v2_IKE_SA_INIT_request_continue,
+			    "initiate_v2_IKE_SA_INIT_request_continue KE");
 	statetime_stop(&start, "%s()", __func__);
 }
 
-stf_status ikev2_parent_outI1_continue(struct state *ike_st,
-				       struct msg_digest *unused_md,
-				       struct dh_local_secret *local_secret,
-				       chunk_t *nonce)
+stf_status initiate_v2_IKE_SA_INIT_request_continue(struct state *ike_st,
+						    struct msg_digest *unused_md,
+						    struct dh_local_secret *local_secret,
+						    chunk_t *nonce)
 {
 	struct ike_sa *ike = pexpect_ike_sa(ike_st);
 	pexpect(ike->sa.st_sa_role == SA_INITIATOR);
@@ -700,8 +698,7 @@ bool record_v2_IKE_SA_INIT_request(struct ike_sa *ike)
 
 	/* SA out */
 
-	struct ikev2_proposals *ike_proposals =
-		get_v2_ike_proposals(c, "IKE SA initiator emitting local proposals", ike->sa.st_logger);
+	const struct ikev2_proposals *ike_proposals = c->config->v2_ike_proposals;
 	if (!ikev2_emit_sa_proposals(&rbody, ike_proposals,
 				     null_shunk /* IKE - no CHILD SPI */)) {
 		return false;
@@ -766,8 +763,8 @@ bool record_v2_IKE_SA_INIT_request(struct ike_sa *ike)
 	/* Send SIGNATURE_HASH_ALGORITHMS Notify payload */
 	if (!impair.omit_hash_notify_request) {
 		if (((c->policy & POLICY_RSASIG) || (c->policy & POLICY_ECDSA))
-			&& (c->sighash_policy != LEMPTY)) {
-			if (!emit_v2N_signature_hash_algorithms(c->sighash_policy, &rbody))
+			&& (c->config->sighash_policy != LEMPTY)) {
+			if (!emit_v2N_signature_hash_algorithms(c->config->sighash_policy, &rbody))
 				return false;
 		}
 	} else {
@@ -829,6 +826,7 @@ stf_status process_v2_IKE_SA_INIT_request(struct ike_sa *ike,
 					  struct child_sa *child,
 					  struct msg_digest *md)
 {
+	v2_notification_t n;
 	pexpect(child == NULL);
 	struct connection *c = ike->sa.st_connection;
 	/* set up new state */
@@ -836,9 +834,6 @@ stf_status process_v2_IKE_SA_INIT_request(struct ike_sa *ike,
 	passert(ike->sa.st_ike_version == IKEv2);
 	passert(ike->sa.st_state->kind == STATE_V2_PARENT_R0);
 	passert(ike->sa.st_sa_role == SA_RESPONDER);
-	/* set by caller */
-	pexpect(md->svm == finite_states[STATE_V2_PARENT_R0]->v2_transitions);
-	pexpect(md->svm->state == STATE_V2_PARENT_R0);
 
 	/* Vendor ID processing */
 	for (struct payload_digest *v = md->chain[ISAKMP_NEXT_v2V]; v != NULL; v = v->next) {
@@ -846,32 +841,29 @@ stf_status process_v2_IKE_SA_INIT_request(struct ike_sa *ike,
 	}
 
 	/* Get the proposals ready. */
-	struct ikev2_proposals *ike_proposals =
-		get_v2_ike_proposals(c, "IKE SA responder matching remote proposals", ike->sa.st_logger);
+	const struct ikev2_proposals *ike_proposals = c->config->v2_ike_proposals;
 
 	/*
 	 * Select the proposal.
 	 */
-	stf_status ret = ikev2_process_sa_payload("IKE responder",
-						  &md->chain[ISAKMP_NEXT_v2SA]->pbs,
-						  /*expect_ike*/ true,
-						  /*expect_spi*/ false,
-						  /*expect_accepted*/ false,
-						  LIN(POLICY_OPPORTUNISTIC, c->policy),
-						  &ike->sa.st_accepted_ike_proposal,
-						  ike_proposals, ike->sa.st_logger);
-	if (ret != STF_OK) {
+	n = ikev2_process_sa_payload("IKE responder",
+				     &md->chain[ISAKMP_NEXT_v2SA]->pbs,
+				     /*expect_ike*/ true,
+				     /*expect_spi*/ false,
+				     /*expect_accepted*/ false,
+				     LIN(POLICY_OPPORTUNISTIC, c->policy),
+				     &ike->sa.st_v2_accepted_proposal,
+				     ike_proposals, ike->sa.st_logger);
+	if (n != v2N_NOTHING_WRONG) {
 		pexpect(ike->sa.st_sa_role == SA_RESPONDER);
-		pexpect(ret > STF_FAIL);
 		record_v2N_response(ike->sa.st_logger, ike, md,
-				    ret - STF_FAIL, NULL,
-				    UNENCRYPTED_PAYLOAD);
-		return STF_FAIL;
+				    n, NULL, UNENCRYPTED_PAYLOAD);
+		return v2_notification_fatal(n) ? STF_FATAL : STF_FAIL;
 	}
 
 	if (DBGP(DBG_BASE)) {
 		DBG_log_ikev2_proposal("accepted IKE proposal",
-				       ike->sa.st_accepted_ike_proposal);
+				       ike->sa.st_v2_accepted_proposal);
 	}
 
 	/*
@@ -879,7 +871,7 @@ stf_status process_v2_IKE_SA_INIT_request(struct ike_sa *ike,
 	 * basic validation.  If this somehow fails (it shouldn't but
 	 * ...), drop everything.
 	 */
-	if (!ikev2_proposal_to_trans_attrs(ike->sa.st_accepted_ike_proposal,
+	if (!ikev2_proposal_to_trans_attrs(ike->sa.st_v2_accepted_proposal,
 					   &ike->sa.st_oakley, ike->sa.st_logger)) {
 		log_state(RC_LOG_SERIOUS, &ike->sa, "IKE responder accepted an unsupported algorithm");
 		/* STF_INTERNAL_ERROR doesn't delete ST */
@@ -1010,8 +1002,8 @@ static stf_status process_v2_IKE_SA_INIT_request_continue(struct state *ike_st,
 		 * emitted as part of the packet header and not as
 		 * part of the proposal.  Hence the NULL SPI.
 		 */
-		passert(ike->sa.st_accepted_ike_proposal != NULL);
-		if (!ikev2_emit_sa_proposal(&rbody, ike->sa.st_accepted_ike_proposal,
+		passert(ike->sa.st_v2_accepted_proposal != NULL);
+		if (!ikev2_emit_sa_proposal(&rbody, ike->sa.st_v2_accepted_proposal,
 					    null_shunk/*IKE has no SPI*/)) {
 			dbg("problem emitting accepted proposal");
 			return STF_INTERNAL_ERROR;
@@ -1092,8 +1084,8 @@ static stf_status process_v2_IKE_SA_INIT_request_continue(struct state *ike_st,
 	/* Send SIGNATURE_HASH_ALGORITHMS notification only if we received one */
 	if (!impair.ignore_hash_notify_request) {
 		if (ike->sa.st_seen_hashnotify && ((c->policy & POLICY_RSASIG) || (c->policy & POLICY_ECDSA))
-			&& (c->sighash_policy != LEMPTY)) {
-			if (!emit_v2N_signature_hash_algorithms(c->sighash_policy, &rbody))
+			&& (c->config->sighash_policy != LEMPTY)) {
+			if (!emit_v2N_signature_hash_algorithms(c->config->sighash_policy, &rbody))
 				return STF_INTERNAL_ERROR;
 		}
 	} else {
@@ -1159,7 +1151,7 @@ static stf_status process_v2_IKE_SA_INIT_request_continue(struct state *ike_st,
 static stf_status resubmit_ke_and_nonce(struct ike_sa *ike)
 {
 	submit_ke_and_nonce(&ike->sa, ike->sa.st_oakley.ta_dh,
-			    ikev2_parent_outI1_continue,
+			    initiate_v2_IKE_SA_INIT_request_continue,
 			    "rekey outI");
 	return STF_SUSPEND;
 }
@@ -1202,15 +1194,14 @@ stf_status process_v2_IKE_SA_INIT_response_v2N_INVALID_KE_PAYLOAD(struct ike_sa 
 	pstats(invalidke_recv_s, sg.sg_group);
 	pstats(invalidke_recv_u, ike->sa.st_oakley.ta_dh->group);
 
-	struct ikev2_proposals *ike_proposals =
-		get_v2_ike_proposals(c, "IKE SA initiator validating remote's suggested KE", ike->sa.st_logger);
+	const struct ikev2_proposals *ike_proposals = c->config->v2_ike_proposals;
 	if (!ikev2_proposals_include_modp(ike_proposals, sg.sg_group)) {
-		esb_buf esb;
-		log_state(RC_LOG, &ike->sa,
-			  "Discarding unauthenticated INVALID_KE_PAYLOAD response to DH %s; suggested DH %s is not acceptable",
-			  ike->sa.st_oakley.ta_dh->common.fqn,
-			  enum_show_short(&oakley_group_names,
-					  sg.sg_group, &esb));
+		enum_buf esb;
+		llog_sa(RC_LOG, ike,
+			"Discarding unauthenticated INVALID_KE_PAYLOAD response to DH %s; suggested DH %s is not acceptable",
+			ike->sa.st_oakley.ta_dh->common.fqn,
+			str_enum_short(&oakley_group_names,
+				       sg.sg_group, &esb));
 		return STF_IGNORE;
 	}
 
@@ -1252,6 +1243,7 @@ stf_status process_v2_IKE_SA_INIT_response(struct ike_sa *ike,
 					   struct child_sa *unused_child UNUSED,
 					   struct msg_digest *md)
 {
+	v2_notification_t n;
 	struct connection *c = ike->sa.st_connection;
 
 	/* for testing only */
@@ -1342,28 +1334,27 @@ stf_status process_v2_IKE_SA_INIT_response(struct ike_sa *ike,
 		/* SA body in and out */
 		struct payload_digest *const sa_pd =
 			md->chain[ISAKMP_NEXT_v2SA];
-		struct ikev2_proposals *ike_proposals =
-			get_v2_ike_proposals(c, "IKE SA initiator accepting remote proposal", ike->sa.st_logger);
+		const struct ikev2_proposals *ike_proposals = c->config->v2_ike_proposals;
 
-		stf_status ret = ikev2_process_sa_payload("IKE initiator (accepting)",
-							  &sa_pd->pbs,
-							  /*expect_ike*/ true,
-							  /*expect_spi*/ false,
-							  /*expect_accepted*/ true,
-							  LIN(POLICY_OPPORTUNISTIC, c->policy),
-							  &ike->sa.st_accepted_ike_proposal,
-							  ike_proposals, ike->sa.st_logger);
-		if (ret != STF_OK) {
+		n = ikev2_process_sa_payload("IKE initiator (accepting)",
+					     &sa_pd->pbs,
+					     /*expect_ike*/ true,
+					     /*expect_spi*/ false,
+					     /*expect_accepted*/ true,
+					     LIN(POLICY_OPPORTUNISTIC, c->policy),
+					     &ike->sa.st_v2_accepted_proposal,
+					     ike_proposals, ike->sa.st_logger);
+		if (n != v2N_NOTHING_WRONG) {
 			dbg("ikev2_parse_parent_sa_body() failed in ikev2_parent_inR1outI2()");
-			return ret; /* initiator; no response */
+			return v2_notification_fatal(n) ? STF_FATAL : STF_FAIL; /* initiator; no response */
 		}
 
-		if (!ikev2_proposal_to_trans_attrs(ike->sa.st_accepted_ike_proposal,
+		if (!ikev2_proposal_to_trans_attrs(ike->sa.st_v2_accepted_proposal,
 						   &ike->sa.st_oakley, ike->sa.st_logger)) {
 			log_state(RC_LOG_SERIOUS, &ike->sa,
 				  "IKE initiator proposed an unsupported algorithm");
-			free_ikev2_proposal(&ike->sa.st_accepted_ike_proposal);
-			passert(ike->sa.st_accepted_ike_proposal == NULL);
+			free_ikev2_proposal(&ike->sa.st_v2_accepted_proposal);
+			passert(ike->sa.st_v2_accepted_proposal == NULL);
 			/*
 			 * Assume caller et.al. will clean up the
 			 * reset of the mess?
@@ -1425,12 +1416,189 @@ stf_status process_v2_IKE_SA_INIT_response(struct ike_sa *ike,
 	ike->sa.st_v2_ike_intermediate_used = ((c->policy & POLICY_INTERMEDIATE) &&
 					       md->pd[PD_v2N_INTERMEDIATE_EXCHANGE_SUPPORTED] != NULL);
 
-	dh_shared_secret_cb (*pcrc_func) =
-		(ike->sa.st_v2_ike_intermediate_used /* SHH: GNU style ?: */
-		 ? ikev2_in_IKE_SA_INIT_R_or_IKE_INTERMEDIATE_R_out_IKE_INTERMEDIATE_I_continue
-		 : ikev2_in_IKE_SA_INIT_R_or_IKE_INTERMEDIATE_R_out_IKE_AUTH_I_continue);
-
-	submit_dh_shared_secret(&ike->sa, ike->sa.st_gr/*initiator needs responder KE*/,
-				pcrc_func, HERE);
+	submit_dh_shared_secret(&ike->sa, &ike->sa, ike->sa.st_gr/*initiator needs responder KE*/,
+				process_v2_IKE_SA_INIT_response_continue, HERE);
 	return STF_SUSPEND;
+}
+
+stf_status process_v2_IKE_SA_INIT_response_continue(struct state *ike_sa,
+						    struct msg_digest *md)
+{
+	struct ike_sa *ike = pexpect_ike_sa(ike_sa);
+
+	/*
+	 * The DH code should have filled this in.
+	 */
+	if (ike->sa.st_dh_shared_secret == NULL) {
+		/*
+		 * XXX: this is the initiator so returning a
+		 * notification is kind of useless.
+		 */
+		pstat_sa_failed(&ike->sa, REASON_CRYPTO_FAILED);
+		return STF_FAIL;
+	}
+
+	calc_v2_keymat(&ike->sa,
+		       NULL /* no old keymat; not a rekey */,
+		       NULL /* no old prf; not a rekey */,
+		       &ike->sa.st_ike_rekey_spis);
+
+	/*
+	 * All systems are go.
+	 *
+	 * Since DH succeeded, a secure (but unauthenticated) SA
+	 * (channel) is available.  From this point on, should things
+	 * go south, the state needs to be abandoned (but it shouldn't
+	 * happen).
+	 */
+
+	/*
+	 * Since systems are go, start updating the state, starting
+	 * with SPIr.
+	 */
+	rehash_state(&ike->sa, &md->hdr.isa_ike_responder_spi);
+
+	/*
+	 * The IKE_SA_INIT response has been processed, now dispatch
+	 * the next request.
+	 */
+	return (ike->sa.st_v2_ike_intermediate_used /* SHH: GNU style ?: */
+		? initiate_v2_IKE_INTERMEDIATE_request
+		: initiate_v2_IKE_AUTH_request)(ike, md);
+}
+
+void process_v2_request_no_skeyseed(struct ike_sa *ike, struct msg_digest *md)
+{
+	if (!pexpect(v2_msg_role(md) == MESSAGE_REQUEST)) {
+		/*
+		 * Responder only: on the initiator, SKEYSEED is
+		 * computed by the IKE_SA_INIT response processor.
+		 */
+		return;
+	}
+
+	const enum isakmp_xchg_type ix = md->hdr.isa_xchg;
+	if (!pexpect(ix == ISAKMP_v2_IKE_INTERMEDIATE || ix == ISAKMP_v2_IKE_AUTH)) {
+		/*
+		 * IKE_INTERMEDIATE and IKE_AUTH requests only.
+		 */
+		return;
+	}
+
+	/*
+	 * Accumulate (or ignore) the message.
+	 *
+	 * If the message seems reasonable and is consistent with
+	 * previous messages, save it.
+	 *
+	 * However, if there's something suspect such as flip-flopping
+	 * between SK and SKF, repeated fragment; wrong or bad total;
+	 * ... then let it drop.  End result could be that no messages
+	 * accumulate and .st_v2_incomming remains NULL.
+	 *
+	 * XXX: as a hack, store the SK message in the exchange buffer
+	 * (storing it in .st_suspended_md confuses pluto).
+	 */
+
+	struct v2_incoming_fragments **frags = &ike->sa.st_v2_incoming[v2_msg_role(md)];
+	if (md->chain[ISAKMP_NEXT_v2SK] != NULL) {
+		dbg("received IKE encrypted message");
+		if ((*frags) != NULL) {
+			if ((*frags)->total != 0) {
+				dbg("  ignoring message; collecting fragments");
+				return;
+			}
+			pexpect((*frags)->md != NULL);
+			dbg("  ignoring message; already collected");
+			return;
+		}
+		/* save message */
+		*frags = alloc_thing(struct v2_incoming_fragments, "incoming v2_ike_rfrags");
+		(*frags)->md = md_addref(md);
+	} else if (md->chain[ISAKMP_NEXT_v2SKF] != NULL) {
+		switch (collect_v2_incoming_fragment(ike, md)) {
+		case FRAGMENT_IGNORED:
+			dbg("no fragments accumulated; skipping SKEYSEED");
+			return;
+		case FRAGMENTS_MISSING:
+		case FRAGMENTS_COMPLETE:
+			break;
+		}
+	} else {
+		llog_pexpect(ike->sa.st_logger, HERE,
+			     "message has neither SK nor SKF payload");
+		return;
+	}
+
+	if ((*frags) == NULL) {
+		llog_pexpect(ike->sa.st_logger, HERE, "no fragments");
+		return;
+	}
+
+	/*
+	 * If fragments are accumulating, and not already started,
+	 * kick off SKEYSEED.
+	 */
+	if (!ike->sa.st_offloaded_task_in_background) {
+		submit_dh_shared_secret(&ike->sa, &ike->sa, ike->sa.st_gi/*responder needs initiator KE*/,
+					process_v2_request_no_skeyseed_continue, HERE);
+		ike->sa.st_offloaded_task_in_background = true;
+	}
+}
+
+static stf_status process_v2_request_no_skeyseed_continue(struct state *ike_st,
+							  struct msg_digest *unused_md)
+{
+	struct ike_sa *ike = pexpect_ike_sa(ike_st);
+	pexpect(ike->sa.st_sa_role == SA_RESPONDER);
+	pexpect(v2_msg_role(unused_md) == NO_MESSAGE);
+	pexpect(ike->sa.st_state->kind == STATE_V2_PARENT_R1);
+	dbg("%s() for #%lu %s: calculating g^{xy}, sending R2",
+	    __func__, ike->sa.st_serialno, ike->sa.st_state->name);
+
+	struct v2_incoming_fragments **frags = &ike->sa.st_v2_incoming[MESSAGE_REQUEST];
+	if (!pexpect((*frags) != NULL)) {
+		return STF_INTERNAL_ERROR;
+	}
+
+	if (ike->sa.st_dh_shared_secret == NULL) {
+		/*
+		 * Since dh failed, the channel isn't end-to-end
+		 * encrypted.  Try to send back a clear text notify
+		 * and then abandon the connection.
+		 */
+		dbg("aborting IKE SA: DH failed (EXPECTATION FAILED valid as no transition?)");
+		send_v2N_response_from_md((*frags)->md, v2N_INVALID_SYNTAX, NULL);
+		return STF_FATAL;
+	}
+
+	calc_v2_keymat(&ike->sa,
+		       NULL /* no old keymat; not a rekey */,
+		       NULL /* no old prf; not a rekey */,
+		       &ike->sa.st_ike_spis);
+
+	/*
+	 * Try to decrypt the fragments; the result could be no
+	 * fragments, and hence, no exchange.
+	 */
+
+	struct msg_digest *md;
+	if ((*frags)->total == 0) {
+		if (!ikev2_decrypt_msg(ike, (*frags)->md)) {
+			free_v2_incoming_fragments(frags);
+			return STF_SKIP_COMPLETE_STATE_TRANSITION;
+		}
+		md = md_addref((*frags)->md);
+		free_v2_incoming_fragments(frags);
+	} else {
+		if (!decrypt_v2_incoming_fragments(ike, frags)) {
+			/* could free FRAGS */
+			return STF_SKIP_COMPLETE_STATE_TRANSITION;
+		}
+		md = reassemble_v2_incoming_fragments(frags);
+	}
+
+	process_protected_v2_message(ike, &ike->sa, md);
+	md_delref(&md);
+	return STF_SKIP_COMPLETE_STATE_TRANSITION;
 }

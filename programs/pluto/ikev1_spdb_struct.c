@@ -106,7 +106,7 @@ static bool parse_secctx_attr(struct pbs_in *pbs, struct state *st)
 		return false;
 	}
 
-	if (!sec_label_within_range(sec_label, c->config->sec_label, st->st_logger)) {
+	if (!sec_label_within_range("remote", sec_label, c->config->sec_label, st->st_logger)) {
 		LLOG_JAMBUF(RC_LOG_SERIOUS, st->st_logger, buf) {
 			jam(buf, "received IPsec Security Label '");
 			jam_sanitized_bytes(buf, sec_label.ptr,
@@ -275,12 +275,12 @@ static bool ikev1_verify_esp(const struct connection *c,
 		return false;
 	}
 
-	if (c->child_proposals.p == NULL) {
+	if (c->config->child_proposals.p == NULL) {
 		dbg("ESP IPsec Transform verified unconditionally; no alg_info to check against");
 		return true;
 	}
 
-	FOR_EACH_PROPOSAL(c->child_proposals.p, proposal) {
+	FOR_EACH_PROPOSAL(c->config->child_proposals.p, proposal) {
 		struct v1_proposal algs = v1_proposal(proposal);
 		if (algs.encrypt == ta->ta_encrypt &&
 		    (algs.enckeylen == 0 ||
@@ -322,12 +322,12 @@ static bool ikev1_verify_ah(const struct connection *c,
 			     ta->ta_dh->common.fqn);
 		return false;
 	}
-	if (c->child_proposals.p == NULL) {
+	if (c->config->child_proposals.p == NULL) {
 		dbg("AH IPsec Transform verified unconditionally; no alg_info to check against");
 		return true;
 	}
 
-	FOR_EACH_PROPOSAL(c->child_proposals.p, proposal) {	/* really AH */
+	FOR_EACH_PROPOSAL(c->config->child_proposals.p, proposal) {	/* really AH */
 		struct v1_proposal algs = v1_proposal(proposal);
 		if (algs.integ == ta->ta_integ) {
 			dbg("ESP IPsec Transform verified; matches alg_info entry");
@@ -894,7 +894,7 @@ static struct db_sa *v1_ike_alg_make_sadb(const struct ike_proposals ike_proposa
 							  auth_method,
 							  single_dh,
 							  logger);
-		proposals_delref(&default_info.p);
+		free_proposals(&default_info.p);
 		return new_db;
 	} else {
 		return oakley_alg_mergedb(ike_proposals, auth_method, single_dh, logger);
@@ -927,13 +927,13 @@ bool ikev1_out_sa(pb_stream *outs,
 		 * Aggr-Mode - Max transforms == 2 - Multiple
 		 * transforms, 1 DH group
 		 */
-		revised_sadb = v1_ike_alg_make_sadb(c->ike_proposals,
+		revised_sadb = v1_ike_alg_make_sadb(c->config->ike_proposals,
 						    auth_method,
 						    aggressive_mode,
 						    st->st_logger);
 	} else {
 		revised_sadb = v1_kernel_alg_makedb(c->policy,
-						    c->child_proposals,
+						    c->config->child_proposals,
 						    true, st->st_logger);
 
 		/* add IPcomp proposal if policy asks for it */
@@ -1632,15 +1632,15 @@ notification_t parse_isakmp_sa_body(pb_stream *sa_pbs,		/* body of input SA Payl
 			 * this is the initiator, we have proposed, they have answered,
 			 * and we must decide if they proposed what we wanted.
 			 */
-			xauth_init |= spd->this.xauth_client;
-			xauth_resp |= spd->this.xauth_server;
+			xauth_init |= spd->this.host->config->xauth.client;
+			xauth_resp |= spd->this.host->config->xauth.server;
 		} else {
 			/*
 			 * this is the responder, they have proposed to us, what
 			 * are we willing to be?
 			 */
-			xauth_init |= spd->this.xauth_server;
-			xauth_resp |= spd->this.xauth_client;
+			xauth_init |= spd->this.host->config->xauth.server;
+			xauth_resp |= spd->this.host->config->xauth.client;
 		}
 	}
 
@@ -2141,7 +2141,7 @@ rsasig_common:
 			/*
 			 * ML: at last check for allowed transforms in ike_proposals
 			 */
-			if (!ikev1_verify_ike(&ta, c->ike_proposals, st->st_logger)) {
+			if (!ikev1_verify_ike(&ta, c->config->ike_proposals, st->st_logger)) {
 				/*
 				 * already logged; UGH acts as a skip
 				 * rest of checks flag
@@ -2274,7 +2274,7 @@ bool init_aggr_st_oakley(struct state *st, lset_t policy)
 		 * Max transforms == 2 - Multiple transforms, 1 DH
 		 * group
 		 */
-		revised_sadb = v1_ike_alg_make_sadb(c->ike_proposals,
+		revised_sadb = v1_ike_alg_make_sadb(c->config->ike_proposals,
 						    auth_method, true,
 						    st->st_logger);
 	}

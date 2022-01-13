@@ -31,12 +31,11 @@ typedef struct {
 	struct ip_bytes end;
 } ip_range;
 
-#define PRI_RANGE "%s is_set=%s version=%d start="PRI_BYTES" end="PRI_BYTES
-#define pri_range(R, B)				\
-	str_range(R, B),			\
-		bool_str((R)->is_set),		\
-		(R)->version,			\
-		pri_bytes((R)->start),		\
+#define PRI_RANGE "<range-%s:IPv%d["PRI_BYTES"]->["PRI_BYTES"]>"
+#define pri_range(R)					\
+		((R)->is_set ? "set" : "unset"),	\
+		(R)->version,				\
+		pri_bytes((R)->start),			\
 		pri_bytes((R)->end)
 
 void pexpect_range(const ip_range *r, where_t where);
@@ -102,7 +101,7 @@ bool range_overlaps_range(const ip_range l, const ip_range r);
  * floor(log2(|high-low| + 1)).
  *
  * If RANGE is CIDR then this returns the number of HOST IDENTIFIER
- * bits, otherwize it returns something slightly higher.
+ * bits, otherwise it returns something slightly higher.
  */
 int range_host_bits(const ip_range range);
 

@@ -73,16 +73,17 @@ TEST_TIMEOUT = 120
 
 class TestDomain:
 
-    def __init__(self, domain_prefix, host_name, test):
+    def __init__(self, domain_prefix, host_name, test, logger):
         self.test = test
         # Get the domain
-        self.domain = virsh.Domain(host_name=host_name, domain_prefix=domain_prefix)
-        self.logger = logutil.getLogger(domain_prefix, __name__, test.name, host_name)
+        domain_name = (domain_prefix + host_name)
+        self.logger = logger.nest(test.name + " " + domain_name)
+        self.domain = virsh.Domain(self.logger, host_name=host_name, domain_name=domain_name)
         # A valid console indicates that the domain is up.
         self.console = self.domain.console()
 
     def __str__(self):
-        return self.domain.name
+        return self.domain.domain_name
 
     def crash(self):
         # The objective here is to cause any further operations (on
@@ -151,113 +152,45 @@ def submit_job_for_domain(executor, jobs, logger, domain, work):
 def executor_qsize_hack(executor):
     return executor._work_queue.qsize()
 
-def _boot_test_domains(logger, test, domain_prefix, executor):
+def _boot_test_domains(logger, test, domain_prefix):
 
-    try:
+    # There's a tradeoff here between speed and reliability.
+    #
+    # In theory, the boot process is mostly I/O bound.
+    # Consequently, having lots of domains boot in parallel should
+    # be harmless.
+    #
+    # In reality, the [fedora] boot process is very much CPU bound
+    # (a rule of thumb is two cores per domain).  Consequently, it
+    # is best to serialize the boot/login process.
 
-        # There's a tradeoff here between speed and reliability.
-        #
-        # In theory, the boot process is mostly I/O bound.
-        # Consequently, having lots of domains boot in parallel should
-        # be harmless.
-        #
-        # In reality, the [fedora] boot process is very much CPU bound
-        # (a rule of thumb is two cores per domain).  Consequently, it
-        # is best to serialize the boot/login process.  This is done
-        # using a futures pool shared across test runners.
+    test_domains = {}
+    unused_domains = set()
+    for host_name in testsuite.HOST_NAMES:
+        # Test domains have the method "crash()" used below.
+        test_domain = TestDomain(domain_prefix, host_name, test, logger)
+        if host_name in test.host_names:
+            test_domains[host_name] = test_domain
+        else:
+            unused_domains.add(test_domain)
 
-        # Python doesn't have an easy way to obtain the jobs submitted
-        # for the current test so track them locally using the JOBS
-        # map.
-        #
-        # If there's a crash, any remaining members of JOBS are
-        # canceled or killed in the finally block below.
+    logger.info("shutdown domains: %s",
+                " ".join(str(e) for e in unused_domains))
+    for test_domain in unused_domains:
+        test_domain.shutdown()
 
-        jobs = {}
+    logger.info("boot-and-login domains: %s",
+                " ".join(str(e) for e in test_domains.values()))
+    for test_domain in test_domains.values():
+        test_domain.boot_and_login()
 
-        # Hack to get at the work queue.
-        logger.info("%d shutdown/reboot jobs ahead of us in the queue", executor_qsize_hack(executor))
-
-        test_domains = {}
-        unused_domains = set()
-        for host_name in testsuite.HOST_NAMES:
-            # Test domains have the method "crash()" used below.
-            test_domain = TestDomain(domain_prefix, host_name, test)
-            if host_name in test.host_names:
-                test_domains[host_name] = test_domain
-            else:
-                unused_domains.add(test_domain)
-
-        logger.info("submitting shutdown jobs for unused domains: %s",
-                    " ".join(str(e) for e in unused_domains))
-        for test_domain in unused_domains:
-            submit_job_for_domain(executor, jobs, logger, test_domain,
-                                  TestDomain.shutdown)
-
-        logger.info("submitting boot-and-login jobs for test domains: %s",
-                    " ".join(str(e) for e in test_domains.values()))
-        for test_domain in test_domains.values():
-            submit_job_for_domain(executor, jobs, logger, test_domain,
-                                  TestDomain.boot_and_login)
-
-        # Hack to get at the work queue.
-        logger.info("submitted %d jobs; currently %d jobs pending",
-                    len(jobs), executor_qsize_hack(executor))
-
-        # Wait for the jobs to finish.  If one crashes, propagate the
-        # exception - will force things into the finally block.
-
-        logger.debug("submitted jobs: %s", jobs)
-        for job in futures.as_completed(jobs):
-            logger.debug("job %s on %s completed", job, jobs[job])
-            # propagate any exception
-            job.result()
-
-        return test_domains
-
-    finally:
-
-        # Control-c, timeouts, along with any other crash, and even a
-        # normal exit, all end up here!
-
-        # Start with a list of jobs still in the queue; one or more of
-        # them may be running.
-
-        done, not_done = futures.wait(jobs, timeout=0)
-        logger.debug("jobs done %s not done %s", done, not_done)
-
-        # First: cancel all outstanding jobs (otherwise killing one
-        # job would just result in the next job starting).  Calling
-        # cancel() on running jobs has no effect so need to stop them
-        # some other way; ulgh!
-
-        not_canceled = set()
-        for job in not_done:
-            logger.info("trying to cancel job %s on %s", job, jobs[job])
-            if job.cancel():
-                logger.info("job %s on %s canceled", job, jobs[job])
-            else:
-                logger.info("job %s on %s did not cancel", job, jobs[job])
-                not_canceled.add(job)
-
-        # Second: cause any un-canceled jobs (presumably they are
-        # running) to crash.  The crash() call, effectively, pulls the
-        # rug out from under the code interacting with the domain.
-
-        for job in not_canceled:
-            logger.info("trying to crash job %s on %s", job, jobs[job])
-            jobs[job].crash()
-
-        # Finally wait again, but this time infinitely as all jobs
-        # should already be done.
-
-        futures.wait(jobs)
+    return test_domains
 
 
-def _process_test(domain_prefix, test, args, result_stats, test_count, tests_count, boot_executor):
 
-    logger = logutil.getLogger(domain_prefix, __name__, test.name)
+def _process_test(domain_prefix, args, result_stats, task, logger):
 
+    test = task.test
     prefix = "******"
     suffix = "******"
 
@@ -266,7 +199,7 @@ def _process_test(domain_prefix, test, args, result_stats, test_count, tests_cou
     backup_directory = os.path.join(args.backup_directory, test.name)
 
     # Would the number of tests to be [re]run be better?
-    test_prefix = "%s (test %d of %d)" % (test.name, test_count, tests_count)
+    test_prefix = "%s (test %d of %d)" % (test.name, task.test_nr, task.total_tests)
     publish.json_status(logger, args, "processing %s" % test_prefix)
     with logger.time("processing test %s", test_prefix):
 
@@ -285,7 +218,7 @@ def _process_test(domain_prefix, test, args, result_stats, test_count, tests_cou
                 os.makedirs(os.path.dirname(backup_directory), exist_ok=True)
                 os.rename(test.output_directory, backup_directory)
             result_stats.add_ignored(test, ignored)
-            publish.everything(logger, args, post.mortem(test, args, quick=True))
+            publish.everything(logger, args, post.mortem(test, args, logger, quick=True))
             logger.info("%s %s ignored (%s) %s",
                         prefix, test_prefix, details, suffix)
             return
@@ -306,7 +239,7 @@ def _process_test(domain_prefix, test, args, result_stats, test_count, tests_cou
         # - modifying the expected output so that it matches the last
         #   result is a pass
 
-        old_result = post.mortem(test, args, domain_prefix=domain_prefix, quick=False)
+        old_result = post.mortem(test, args, logger)
         if skip.result(logger, args, old_result):
             logger.info("%s %s skipped (previously %s) %s",
                         prefix, test_prefix, old_result, suffix)
@@ -372,14 +305,13 @@ def _process_test(domain_prefix, test, args, result_stats, test_count, tests_cou
             # test run.
 
             with logger.debug_time("testing %s", test_prefix,
-                                   logfile=os.path.join(test.output_directory,
-                                                        "debug.log"),
+                                   logfile=os.path.join(test.output_directory, "debug.log"),
                                    loglevel=logutil.INFO) as test_runtime:
 
                 # boot the domains
                 with logger.time("booting domains") as test_boot_time:
                     try:
-                        test_domains = _boot_test_domains(logger, test, domain_prefix, boot_executor)
+                        test_domains = _boot_test_domains(logger, test, domain_prefix)
                     except pexpect.TIMEOUT:
                         # Bail.  Being unable to boot the domains is a
                         # disaster.  The test is UNRESOLVED.
@@ -509,7 +441,7 @@ def _process_test(domain_prefix, test, args, result_stats, test_count, tests_cou
             with logger.time("post-mortem %s", test_prefix):
                 # The test finished; it is assumed that post.mortem
                 # can deal with a crashed test.
-                result = post.mortem(test, args, domain_prefix=domain_prefix)
+                result = post.mortem(test, args, logger)
                 logger.info("%s %s %s%s%s %s", prefix, test_prefix, result,
                             result.issues and " ", result.issues, suffix)
 
@@ -552,45 +484,29 @@ def _process_test(domain_prefix, test, args, result_stats, test_count, tests_cou
             result_stats.log_summary(logger.info, header="updated test results:", prefix="  ")
 
 
-def _serial_test_processor(domain_prefix, tests, args, result_stats, boot_executor, logger):
-
-    test_count = 0
-    tests_count = len(tests)
-    for test in tests:
-        test_count += 1
-        _process_test(domain_prefix, test, args, result_stats, test_count, tests_count, boot_executor)
-
-
 class Task:
-    def __init__(self, test, count, total):
-        self.count = count
-        self.total = total
+    def __init__(self, test, test_nr, total_tests):
+        self.test_nr = test_nr
+        self.total_tests = total_tests
         self.test = test
 
 
-def _process_test_queue(domain_prefix, test_queue, args, done, result_stats, boot_executor):
-    logger = logutil.getLogger(domain_prefix, __name__)
+def _process_test_queue(domain_prefix, test_queue, args, done, result_stats):
+    # New (per-thread/process) logger!
+    logger = logutil.getLogger(domain_prefix and domain_prefix or "kvmrunner")
+    logger.info("processing test queue") 
     try:
         while True:
             task = test_queue.get(block=False)
-            _process_test(domain_prefix, task.test, args, result_stats, task.count, task.total, boot_executor)
+            task_logger = logger.nest(task.test.name + " " + domain_prefix)
+            _process_test(domain_prefix, args, result_stats, task, task_logger)
     except queue.Empty:
         None
     finally:
         done.release()
 
 
-def _parallel_test_processor(domain_prefixes, tests, args, result_stats, boot_executor, logger):
-
-    # Convert the test list into a queue.
-    #
-    # Since the queue is "infinite", .put() should never block. Assert
-    # this.
-    count = 0
-    test_queue = queue.Queue()
-    for test in tests:
-        count += 1
-        test_queue.put(Task(test, count, len(tests)), block=False)
+def _parallel_test_processor(domain_prefixes, test_queue, args, result_stats, logger):
 
     done = threading.Semaphore(value=0) # block
     threads = []
@@ -600,8 +516,7 @@ def _parallel_test_processor(domain_prefixes, tests, args, result_stats, boot_ex
                                         daemon=True,
                                         args=(domain_prefix, test_queue,
                                               args, done,
-                                              result_stats,
-                                              boot_executor)))
+                                              result_stats)))
     for thread in threads:
         thread.start()
 
@@ -626,17 +541,24 @@ def _parallel_test_processor(domain_prefixes, tests, args, result_stats, boot_ex
 
 
 def run_tests(logger, args, tests, result_stats):
-    if args.workers == 1:
-        logger.info("using 1 worker thread to reboot domains")
+
+    # Convert the test list into a queue of test_task[s].
+    #
+    # Since the queue is "infinite", .put() should never block, assert
+    # this by passing block=false?
+    test_nr = 0
+    test_queue = queue.Queue()
+    for test in tests:
+        test_nr += 1
+        test_queue.put(Task(test, test_nr, len(tests)), block=False)
+
+    domain_prefixes = args.prefix or [""]
+    if args.parallel or len(domain_prefixes) > 1:
+        logger.info("using the parallel test processor and domain prefixes %s", domain_prefixes)
+        _parallel_test_processor(domain_prefixes, test_queue, args, result_stats, logger)
     else:
-        logger.info("using a pool of %s worker threads to reboot domains", args.workers)
-    with futures.ThreadPoolExecutor(max_workers=args.workers) as boot_executor:
-        domain_prefixes = args.prefix or [""]
-        if args.parallel or len(domain_prefixes) > 1:
-            logger.info("using the parallel test processor and domain prefixes %s", domain_prefixes)
-            _parallel_test_processor(domain_prefixes, tests, args, result_stats, boot_executor, logger)
-        else:
-            domain_prefix = domain_prefixes[0]
-            logger.info("using the serial test processor and domain prefix '%s'", domain_prefix)
-            _serial_test_processor(domain_prefix, tests, args, result_stats, boot_executor, logger)
+        domain_prefix = domain_prefixes[0]
+        done = threading.Semaphore(value=0) # block
+        logger.info("using the serial test processor and domain prefix '%s'", domain_prefix)
+        _process_test_queue(domain_prefix, test_queue, args, done, result_stats)
     publish.json_status(logger, args, "finished")

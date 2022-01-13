@@ -69,12 +69,7 @@
 
 void get_rnd_bytes(void *buffer, size_t length)
 {
-	SECStatus rv = PK11_GenerateRandom(buffer, length);
-	if (rv != SECSuccess) {
-		/* XXX: hack */
-		struct logger logger = GLOBAL_LOGGER(null_fd);
-		passert_nss_error(&logger, HERE, "RNG failed");
-	}
+	passert(PK11_GenerateRandom(buffer, length) == SECSuccess);
 }
 
 void fill_rnd_chunk(chunk_t chunk)
@@ -99,7 +94,7 @@ static void refresh_secrets(struct logger *unused_logger UNUSED)
 	refresh_v2_cookie_secret();
 }
 
-void init_secret(struct logger *logger)
+void init_secret_timer(struct logger *logger)
 {
 	enable_periodic_timer(EVENT_REINIT_SECRET, refresh_secrets,
 			      deltatime(EVENT_REINIT_SECRET_DELAY));

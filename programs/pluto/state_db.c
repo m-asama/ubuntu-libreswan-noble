@@ -16,21 +16,14 @@
 #include "defs.h"
 #include "log.h"
 #include "state_db.h"
+#include "connection_db.h"
 #include "state.h"
 #include "connections.h"
 #include "hash_table.h"
 
-static struct hash_table state_hash_tables[];
-
-static void jam_state_serialno(struct jambuf *buf, const void *data)
-{
-	if (data == NULL) {
-		jam(buf, "#0");
-	} else {
-		const struct state *st = data;
-		jam(buf, "#%lu", st->st_serialno);
-	}
-}
+/*
+ * Legacy search functions.
+ */
 
 static bool state_plausable(struct state *st,
 			    enum ike_version ike_version,
@@ -41,7 +34,7 @@ static bool state_plausable(struct state *st,
 #endif
 			    , const enum sa_role *role)
 {
-	if (ike_version != st->st_connection->ike_version) {
+	if (ike_version != st->st_ike_version) {
 		return false;
 	}
 #ifdef USE_IKEv1
@@ -59,37 +52,27 @@ static bool state_plausable(struct state *st,
 }
 
 /*
- * A table ordered by serialno.
- */
-
-static const struct list_info state_serialno_list_info = {
-	.name = "serialno list",
-	.jam = jam_state_serialno,
-};
-
-struct list_head state_serialno_list_head = INIT_LIST_HEAD(&state_serialno_list_head,
-							   &state_serialno_list_info);
-
-/*
  * A table hashed by serialno.
  */
 
-static hash_t serialno_hasher(const so_serial_t *serialno)
+static hash_t hash_state_serialno(const so_serial_t *serialno)
 {
-	return hash_table_hasher(shunk2(serialno, sizeof(*serialno)), zero_hash);
+	return hash_thing(*serialno, zero_hash);
 }
 
-static hash_t state_serialno_hasher(const void *data)
+static void jam_state_serialno(struct jambuf *buf, const struct state *st)
 {
-	const struct state *st = data;
-	return serialno_hasher(&st->st_serialno);
+	jam_state(buf, st);
 }
 
-static struct list_entry *state_serialno_entry(void *data)
-{
-	struct state *st = data;
-	return &st->st_hash_table_entries[STATE_SERIALNO_HASH_TABLE];
-}
+HASH_TABLE(state, serialno, .st_serialno, STATE_TABLE_SIZE);
+
+/*
+ * Find the state object with this serial number.  This allows state
+ * object references that don't turn into dangerous dangling pointers:
+ * reference a state by its serial number.  Returns NULL if there is
+ * no such state.
+ */
 
 struct state *state_by_serialno(so_serial_t serialno)
 {
@@ -98,8 +81,8 @@ struct state *state_by_serialno(so_serial_t serialno)
 	 * SOS_NOBODY always returns NULL.
 	 */
 	struct state *st;
-	hash_t hash = serialno_hasher(&serialno);
-	struct list_head *bucket = hash_table_bucket(&state_hash_tables[STATE_SERIALNO_HASH_TABLE], hash);
+	hash_t hash = hash_state_serialno(&serialno);
+	struct list_head *bucket = hash_table_bucket(&state_serialno_hash_table, hash);
 	FOR_EACH_LIST_ENTRY_NEW2OLD(bucket, st) {
 		if (st->st_serialno == serialno) {
 			return st;
@@ -119,79 +102,42 @@ struct child_sa *child_sa_by_serialno(so_serial_t serialno)
 }
 
 /*
- * A table hashed by the connection's address.
+ * A table hashed by the connection's serial no.
  */
 
-static hash_t connection_hasher(struct connection *const *connection)
+static hash_t hash_state_connection_serialno(const co_serial_t *connection_serial)
 {
-	return hash_table_hasher(shunk2(connection, sizeof(*connection)), zero_hash);
+	return hash_thing(*connection_serial, zero_hash);
 }
 
-static hash_t state_connection_hasher(const void *data)
+static void jam_state_connection_serialno(struct jambuf *buf, const struct state *st)
 {
-	const struct state *st = data;
-	return connection_hasher(&st->st_connection);
+	jam(buf, PRI_CO, st->st_connection->serialno);
 }
 
-static struct list_entry *state_connection_entry(void *data)
-{
-	struct state *st = data;
-	return &st->st_hash_table_entries[STATE_CONNECTION_HASH_TABLE];
-}
-
-struct state *state_by_connection(struct connection *connection,
-				  state_by_predicate *predicate /*optional*/,
-				  void *predicate_context,
-				  const char *reason)
-{
-	/*
-	 * Note that since SOS_NOBODY is never hashed, a lookup of
-	 * SOS_NOBODY always returns NULL.
-	 */
-	struct state *st;
-	hash_t hash = connection_hasher(&connection);
-	struct list_head *bucket = hash_table_bucket(&state_hash_tables[STATE_CONNECTION_HASH_TABLE], hash);
-	FOR_EACH_LIST_ENTRY_NEW2OLD(bucket, st) {
-		if (st->st_connection != connection) {
-			continue;
-		}
-		if (predicate != NULL &&
-		    !predicate(st, predicate_context)) {
-			continue;
-		}
-		dbg("State DB: found state #%lu in %s (%s)",
-		    st->st_serialno, st->st_state->short_name, reason);
-		return st;
-	}
-	dbg("State DB: state not found (%s)", reason);
-	return NULL;
-}
+HASH_TABLE(state, connection_serialno, .st_connection->serialno, STATE_TABLE_SIZE);
 
 void rehash_state_connection(struct state *st)
 {
-	rehash_table_entry(&state_hash_tables[STATE_CONNECTION_HASH_TABLE], st);
+	rehash_table_entry(&state_connection_serialno_hash_table, st);
 }
 
 /*
  * A table hashed by reqid.
  */
 
-static hash_t reqid_hasher(const reqid_t *reqid)
+static hash_t hash_state_reqid(const reqid_t *reqid)
 {
-	return hash_table_hasher(shunk2(reqid, sizeof(*reqid)), zero_hash);
+	return hash_thing(*reqid, zero_hash);
 }
 
-static hash_t state_reqid_hasher(const void *data)
+static void jam_state_reqid(struct jambuf *buf, const struct state *st)
 {
-	const struct state *st = data;
-	return reqid_hasher(&st->st_reqid);
+	jam_state(buf, st);
+	jam(buf, ": reqid=%u", st->st_reqid);
 }
 
-static struct list_entry *state_reqid_entry(void *data)
-{
-	struct state *st = data;
-	return &st->st_hash_table_entries[STATE_REQID_HASH_TABLE];
-}
+HASH_TABLE(state, reqid, .st_reqid, STATE_TABLE_SIZE);
 
 struct state *state_by_reqid(reqid_t reqid,
 			     state_by_predicate *predicate /*optional*/,
@@ -203,8 +149,8 @@ struct state *state_by_reqid(reqid_t reqid,
 	 * SOS_NOBODY always returns NULL.
 	 */
 	struct state *st;
-	hash_t hash = reqid_hasher(&reqid);
-	struct list_head *bucket = hash_table_bucket(&state_hash_tables[STATE_REQID_HASH_TABLE], hash);
+	hash_t hash = hash_state_reqid(&reqid);
+	struct list_head *bucket = hash_table_bucket(&state_reqid_hash_table, hash);
 	FOR_EACH_LIST_ENTRY_NEW2OLD(bucket, st) {
 		if (st->st_reqid != reqid) {
 			continue;
@@ -223,7 +169,7 @@ struct state *state_by_reqid(reqid_t reqid,
 
 void rehash_state_reqid(struct state *st)
 {
-	rehash_table_entry(&state_hash_tables[STATE_REQID_HASH_TABLE], st);
+	rehash_table_entry(&state_reqid_hash_table, st);
 }
 
 /*
@@ -237,31 +183,20 @@ void rehash_state_reqid(struct state *st)
  * are replaced, hence a rehash is required.
  */
 
-static hash_t ike_initiator_spi_hasher(const ike_spi_t *ike_initiator_spi)
+static hash_t hash_state_ike_initiator_spi(const ike_spi_t *ike_initiator_spi)
 {
-	return hash_table_hasher(shunk2(ike_initiator_spi, sizeof(*ike_initiator_spi)), zero_hash);
+	return hash_thing(*ike_initiator_spi, zero_hash);
 }
 
-static hash_t state_ike_initiator_spi_hasher(const void *data)
+static void jam_state_ike_initiator_spi(struct jambuf *buf, const struct state *st)
 {
-	const struct state *st = data;
-	return ike_initiator_spi_hasher(&st->st_ike_spis.initiator);
-}
-
-static struct list_entry *state_ike_initiator_spi_entry(void *data)
-{
-	struct state *st = data;
-	return &st->st_hash_table_entries[STATE_IKE_INITIATOR_SPI_HASH_TABLE];
-}
-
-static void jam_state_ike_initiator_spi(struct jambuf *buf, const void *data)
-{
-	const struct state *st = data;
 	jam_state(buf, st);
 	jam(buf, ": ");
 	jam_dump_bytes(buf, st->st_ike_spis.initiator.bytes,
 		       sizeof(st->st_ike_spis.initiator.bytes));
 }
+
+HASH_TABLE(state, ike_initiator_spi, .st_ike_spis.initiator, STATE_TABLE_SIZE);
 
 struct state *state_by_ike_initiator_spi(enum ike_version ike_version,
 					 const so_serial_t *clonedfrom, /*optional*/
@@ -270,8 +205,8 @@ struct state *state_by_ike_initiator_spi(enum ike_version ike_version,
 					 const ike_spi_t *ike_initiator_spi,
 					 const char *name)
 {
-	hash_t hash = ike_initiator_spi_hasher(ike_initiator_spi);
-	struct list_head *bucket = hash_table_bucket(&state_hash_tables[STATE_IKE_INITIATOR_SPI_HASH_TABLE], hash);
+	hash_t hash = hash_state_ike_initiator_spi(ike_initiator_spi);
+	struct list_head *bucket = hash_table_bucket(&state_ike_initiator_spi_hash_table, hash);
 	struct state *st = NULL;
 	FOR_EACH_LIST_ENTRY_NEW2OLD(bucket, st) {
 		if (!state_plausable(st, ike_version, clonedfrom, v1_msgid, role)) {
@@ -304,34 +239,28 @@ struct state *state_by_ike_initiator_spi(enum ike_version ike_version,
  *   exchange
  */
 
-static hash_t ike_spis_hasher(const ike_spis_t *ike_spis)
+static hash_t hash_state_ike_spis(const ike_spis_t *ike_spis)
 {
-	return hash_table_hasher(shunk2(ike_spis, sizeof(*ike_spis)), zero_hash);
+	return hash_thing(*ike_spis, zero_hash);
 }
 
-static hash_t state_ike_spis_hasher(const void *data)
+static void jam_ike_spis(struct jambuf *buf, const ike_spis_t *ike_spis)
 {
-	const struct state *st = data;
-	return ike_spis_hasher(&st->st_ike_spis);
+	jam_dump_bytes(buf, ike_spis->initiator.bytes,
+		       sizeof(ike_spis->initiator.bytes));
+	jam(buf, "  ");
+	jam_dump_bytes(buf, ike_spis->responder.bytes,
+		       sizeof(ike_spis->responder.bytes));
 }
 
-static struct list_entry *state_ike_spis_entry(void *data)
+static void jam_state_ike_spis(struct jambuf *buf, const struct state *st)
 {
-	struct state *st = data;
-	return &st->st_hash_table_entries[STATE_IKE_SPIS_HASH_TABLE];
-}
-
-static void jam_state_ike_spis(struct jambuf *buf, const void *data)
-{
-	const struct state *st = data;
 	jam_state(buf, st);
 	jam(buf, ": ");
-	jam_dump_bytes(buf, st->st_ike_spis.initiator.bytes,
-		       sizeof(st->st_ike_spis.initiator.bytes));
-	jam(buf, "  ");
-	jam_dump_bytes(buf, st->st_ike_spis.responder.bytes,
-		       sizeof(st->st_ike_spis.responder.bytes));
+	jam_ike_spis(buf, &st->st_ike_spis);
 }
+
+HASH_TABLE(state, ike_spis, .st_ike_spis, STATE_TABLE_SIZE);
 
 struct state *state_by_ike_spis(enum ike_version ike_version,
 				const so_serial_t *clonedfrom,
@@ -342,8 +271,8 @@ struct state *state_by_ike_spis(enum ike_version ike_version,
 				void *predicate_context,
 				const char *name)
 {
-	hash_t hash = ike_spis_hasher(ike_spis);
-	struct list_head *bucket = hash_table_bucket(&state_hash_tables[STATE_IKE_SPIS_HASH_TABLE], hash);
+	hash_t hash = hash_state_ike_spis(ike_spis);
+	struct list_head *bucket = hash_table_bucket(&state_ike_spis_hash_table, hash);
 	struct state *st = NULL;
 	FOR_EACH_LIST_ENTRY_NEW2OLD(bucket, st) {
 		if (!state_plausable(st, ike_version, clonedfrom, v1_msgid, sa_role)) {
@@ -368,176 +297,120 @@ struct state *state_by_ike_spis(enum ike_version ike_version,
 }
 
 /*
- * See also {next,prev}_connection()
- */
-
-static struct list_head *query_head(struct state_query *query)
-{
-	/* select list head */
-	struct list_head *bucket;
-	if (query->ike_spis != NULL) {
-		hash_t hash = ike_spis_hasher(query->ike_spis);
-		bucket = hash_table_bucket(&state_hash_tables[STATE_IKE_SPIS_HASH_TABLE], hash);
-	} else if (query->ike != NULL) {
-		hash_t hash = ike_spis_hasher(&query->ike->sa.st_ike_spis);
-		bucket = hash_table_bucket(&state_hash_tables[STATE_IKE_SPIS_HASH_TABLE], hash);
-	} else {
-		/* else other queries? */
-		dbg("FOR_EACH_STATE_... in "PRI_WHERE, pri_where(query->where));
-		bucket = &state_serialno_list_head;
-	}
-	return bucket;
-}
-
-static bool query_matches(struct state *st, struct state_query *query)
-{
-	if (query->ike_version != 0 &&
-	    st->st_ike_version != query->ike_version) {
-		return false;
-	}
-	if (query->ike_spis != NULL &&
-	    !ike_spis_eq(&st->st_ike_spis, query->ike_spis)) {
-		return false;
-	}
-	if (query->ike != NULL &&
-	    query->ike->sa.st_serialno != st->st_clonedfrom) {
-		return false;
-	}
-	return true;
-}
-
-bool old2new_state(struct state_query *query)
-{
-#define ADV newer /* old-to-new */
-	if (query->internal == NULL) {
-		/*
-		 * Advance to first entry of the circular list (if the
-		 * list is entry it ends up back on HEAD which has no
-		 * data).
-		 */
-		query->internal = query_head(query)->head.ADV;
-	}
-	query->st = NULL;
-	/* Walk list until an entry matches */
-	for (struct list_entry *entry = query->internal;
-	     entry->data != NULL /* head has DATA == NULL */;
-	     entry = entry->ADV) {
-		struct state *st = (struct state *) entry->data;
-		if (query_matches(st, query)) {
-			/* save state; but step off current entry */
-			query->internal = entry->ADV;
-			dbg("found "PRI_SO" for "PRI_WHERE,
-			    pri_so(st->st_serialno), pri_where(query->where));
-			query->st = st;
-			return true;
-		}
-	}
-	dbg("no match for "PRI_WHERE, pri_where(query->where));
-	return false;
-#undef ADV
-}
-
-/*
  * Maintain the contents of the hash tables.
  *
  * Unlike serialno, the IKE SPI[ir] keys can change over time.
  */
 
-static struct list_head hash_slots[STATE_HASH_TABLES_ROOF][STATE_TABLE_SIZE];
-
-static struct hash_table state_hash_tables[] = {
-	[STATE_SERIALNO_HASH_TABLE] = {
-		.info = {
-			.name = "st_serialno table",
-			.jam = jam_state_serialno,
-		},
-		.hasher = state_serialno_hasher,
-		.entry = state_serialno_entry,
-		.nr_slots = elemsof(hash_slots[STATE_SERIALNO_HASH_TABLE]),
-		.slots = hash_slots[STATE_SERIALNO_HASH_TABLE],
-	},
-	[STATE_CONNECTION_HASH_TABLE] = {
-		.info = {
-			.name = "st_connection table",
-			.jam = jam_state_serialno,
-		},
-		.hasher = state_connection_hasher,
-		.entry = state_connection_entry,
-		.nr_slots = elemsof(hash_slots[STATE_CONNECTION_HASH_TABLE]),
-		.slots = hash_slots[STATE_CONNECTION_HASH_TABLE],
-	},
-	[STATE_REQID_HASH_TABLE] = {
-		.info = {
-			.name = "st_reqid table",
-			.jam = jam_state_serialno,
-		},
-		.hasher = state_reqid_hasher,
-		.entry = state_reqid_entry,
-		.nr_slots = elemsof(hash_slots[STATE_REQID_HASH_TABLE]),
-		.slots = hash_slots[STATE_REQID_HASH_TABLE],
-	},
-	[STATE_IKE_INITIATOR_SPI_HASH_TABLE] = {
-		.info = {
-			.name = "IKE SPIi table",
-			.jam = jam_state_ike_initiator_spi,
-		},
-		.hasher = state_ike_initiator_spi_hasher,
-		.entry = state_ike_initiator_spi_entry,
-		.nr_slots = elemsof(hash_slots[STATE_IKE_INITIATOR_SPI_HASH_TABLE]),
-		.slots = hash_slots[STATE_IKE_INITIATOR_SPI_HASH_TABLE],
-	},
-	[STATE_IKE_SPIS_HASH_TABLE] = {
-		.info = {
-			.name = "IKE SPI[ir] table",
-			.jam = jam_state_ike_spis,
-		},
-		.hasher = state_ike_spis_hasher,
-		.entry = state_ike_spis_entry,
-		.nr_slots = elemsof(hash_slots[STATE_IKE_SPIS_HASH_TABLE]),
-		.slots = hash_slots[STATE_IKE_SPIS_HASH_TABLE],
-	},
-};
-
-void add_state_to_db(struct state *st)
-{
-	dbg("State DB: adding %s state #%lu in %s",
-	    enum_name(&ike_version_names, st->st_connection->ike_version),
-	    st->st_serialno, st->st_state->short_name);
-	passert(st->st_serialno != SOS_NOBODY);
-
-	/* serial NR list, entries are only added */
-	st->st_serialno_list_entry = list_entry(&state_serialno_list_info, st);
-	insert_list_entry(&state_serialno_list_head,
-			  &st->st_serialno_list_entry);
-
-	for (unsigned h = 0; h < elemsof(state_hash_tables); h++) {
-		add_hash_table_entry(&state_hash_tables[h], st);
-	}
-}
+HASH_DB(state,
+	&state_serialno_hash_table,
+	&state_connection_serialno_hash_table,
+	&state_reqid_hash_table,
+	&state_ike_initiator_spi_hash_table,
+	&state_ike_spis_hash_table);
 
 void rehash_state_cookies_in_db(struct state *st)
 {
 	dbg("State DB: re-hashing %s state #%lu IKE SPIi and SPI[ir]",
-	    enum_name(&ike_version_names, st->st_connection->ike_version),
+	    enum_name(&ike_version_names, st->st_ike_version),
 	    st->st_serialno);
-	rehash_table_entry(&state_hash_tables[STATE_IKE_SPIS_HASH_TABLE], st);
-	rehash_table_entry(&state_hash_tables[STATE_IKE_INITIATOR_SPI_HASH_TABLE], st);
+	rehash_table_entry(&state_ike_spis_hash_table, st);
+	rehash_table_entry(&state_ike_initiator_spi_hash_table, st);
 }
 
-void del_state_from_db(struct state *st)
+/*
+ * See also {next,prev}_connection()
+ */
+
+static struct list_head *filter_head(struct state_filter *filter)
 {
-	dbg("State DB: deleting %s state #%lu in %s",
-	    enum_name(&ike_version_names, st->st_connection->ike_version),
-	    st->st_serialno, st->st_state->short_name);
-	remove_list_entry(&st->st_serialno_list_entry);
-	for (unsigned h = 0; h < elemsof(state_hash_tables); h++) {
-		del_hash_table_entry(&state_hash_tables[h], st);
+	/* select list head */
+	struct list_head *bucket;
+	if (filter->ike_spis != NULL) {
+		LSWDBGP(DBG_BASE, buf) {
+			jam(buf, "FOR_EACH_STATE[ike_spis=");
+			jam_ike_spis(buf, filter->ike_spis);
+			jam(buf, "]... in "PRI_WHERE, pri_where(filter->where));
+		}
+		hash_t hash = hash_state_ike_spis(filter->ike_spis);
+		bucket = hash_table_bucket(&state_ike_spis_hash_table, hash);
+	} else if (filter->ike != NULL) {
+		dbg("FOR_EACH_STATE[ike="PRI_SO"]... in "PRI_WHERE,
+		    pri_so(filter->ike->sa.st_serialno), pri_where(filter->where));
+		hash_t hash = hash_state_ike_spis(&filter->ike->sa.st_ike_spis);
+		bucket = hash_table_bucket(&state_ike_spis_hash_table, hash);
+	} else if (filter->connection_serialno != 0) {
+		dbg("FOR_EACH_STATE[connection_serialno="PRI_CO"]... in "PRI_WHERE,
+		    pri_co(filter->connection_serialno), pri_where(filter->where));
+		hash_t hash = hash_state_connection_serialno(&filter->connection_serialno);
+		bucket = hash_table_bucket(&state_connection_serialno_hash_table, hash);
+	} else {
+		/* else other queries? */
+		dbg("FOR_EACH_STATE_... in "PRI_WHERE, pri_where(filter->where));
+		bucket = &state_db_list_head;
 	}
+	return bucket;
 }
 
-void init_state_db(void)
+static bool matches_filter(struct state *st, struct state_filter *filter)
 {
-	for (unsigned h = 0; h < elemsof(state_hash_tables); h++) {
-		init_hash_table(&state_hash_tables[h]);
+	if (filter->ike_version != 0 &&
+	    st->st_ike_version != filter->ike_version) {
+		return false;
 	}
+	if (filter->ike_spis != NULL &&
+	    !ike_spis_eq(&st->st_ike_spis, filter->ike_spis)) {
+		return false;
+	}
+	if (filter->ike != NULL &&
+	    filter->ike->sa.st_serialno != st->st_clonedfrom) {
+		return false;
+	}
+	if (filter->connection_serialno != 0 &&
+	    filter->connection_serialno != st->st_connection->serialno) {
+		return false;
+	}
+	return true;
+}
+
+static bool next_state(enum chrono adv, struct state_filter *filter)
+{
+	if (filter->internal == NULL) {
+		/*
+		 * Advance to first entry of the circular list (if the
+		 * list is entry it ends up back on HEAD which has no
+		 * data).
+		 */
+		filter->internal = filter_head(filter)->head.next[adv];
+	}
+	filter->st = NULL;
+	/* Walk list until an entry matches */
+	for (struct list_entry *entry = filter->internal;
+	     entry->data != NULL /* head has DATA == NULL */;
+	     entry = entry->next[adv]) {
+		struct state *st = (struct state *) entry->data;
+		if (matches_filter(st, filter)) {
+			/* save state; but step off current entry */
+			filter->internal = entry->next[adv];
+			filter->count++;
+			LSWDBGP(DBG_BASE, buf) {
+				jam_string(buf, "  found ");
+				jam_state(buf, st);
+			}
+			filter->st = st;
+			return true;
+		}
+	}
+	dbg("  matches: %d", filter->count);
+	return false;
+}
+
+bool next_state_old2new(struct state_filter *filter)
+{
+	return next_state(OLD2NEW, filter);
+}
+
+bool next_state_new2old(struct state_filter *filter)
+{
+	return next_state(NEW2OLD, filter);
 }

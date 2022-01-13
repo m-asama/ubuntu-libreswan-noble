@@ -28,6 +28,7 @@
 #include "err.h"
 #include "ip_address.h"
 #include "ip_endpoint.h"
+#include "ip_sockaddr.h"
 #include "diag.h"
 
 struct state;
@@ -36,6 +37,9 @@ struct bufferevent;
 struct iface_endpoint;
 struct iface_dev;
 struct show;
+struct fd_read_listener;
+struct fd_accept_listener;
+struct timeout;
 
 extern char *pluto_vendorid;
 
@@ -48,8 +52,8 @@ extern struct sockaddr_un info_addr;    /* address of control (info) socket */
 diag_t init_ctl_socket(struct logger *logger);
 extern void delete_ctl_socket(void);
 
-struct iface_endpoint *create_tcp_interface(struct iface_dev *local_dev, ip_endpoint remote_endpoint,
-					    struct logger *logger); /* TCP: terrible name? */
+struct iface_endpoint *open_tcp_endpoint(struct iface_dev *local_dev, ip_endpoint remote_endpoint,
+					 struct logger *logger); /* TCP: terrible name? */
 
 extern bool listening;  /* should we pay attention to IKE messages? */
 extern bool pluto_listen_udp;
@@ -74,21 +78,30 @@ extern void run_server(char *conffile, struct logger *logger) NEVER_RETURNS;
 typedef void (*server_stopped_cb)(int r) NEVER_RETURNS;
 extern void stop_server(server_stopped_cb cb);
 
-typedef void event_callback_routine(evutil_socket_t, const short, void *);
+typedef void timeout_cb(void *arg, struct logger *logger);
 
-void fire_timer_photon_torpedo(struct event **evp,
-			       event_callback_fn cb, void *arg,
-			       const deltatime_t delay);
-void attach_fd_read_sensor(struct event **ev, evutil_socket_t fd,
-			   event_callback_fn cb, void *arg);
+void schedule_timeout(const char *name,
+		      struct timeout **to, const deltatime_t delay,
+		      timeout_cb *cb, void *arg);
+void destroy_timeout(struct timeout **to);
 
-extern struct state_event *add_fd_read_event_handler(evutil_socket_t fd,
-						     event_callback_fn cb, void *arg,
-						     const char *name);
-extern void delete_pluto_event(struct state_event **evp);
+typedef void (fd_accept_listener_cb)(int fd, ip_sockaddr *sa,
+				     void *arg, struct logger *logger);
+void attach_fd_accept_listener(const char *name,
+			       struct fd_accept_listener **fdl, int fd,
+			       fd_accept_listener_cb *cb, void *arg);
+void detach_fd_accept_listener(struct fd_accept_listener **fdl);
 
-extern void link_pluto_event_list(struct state_event *e);
-bool ev_before(struct state_event *pev, deltatime_t delay);
+typedef void (fd_read_listener_cb)(int fd, void *arg, struct logger *logger);
+
+void attach_fd_read_listener(struct fd_read_listener **fdl,
+			     int fd, const char *name,
+			     fd_read_listener_cb *cb, void *arg);
+void detach_fd_read_listener(struct fd_read_listener **fdl);
+
+void add_fd_read_listener(int fd, const char *name,
+			  fd_read_listener_cb *cb, void *arg);
+
 extern void set_pluto_busy(bool busy);
 extern void set_whack_pluto_ddos(enum ddos_mode mode, struct logger *logger);
 
@@ -136,8 +149,8 @@ void schedule_resume(const char *name, so_serial_t serialno,
  * doesn't try to unsuspend MD.
  */
 
-typedef void callback_cb(struct state *st, void *context);
-void schedule_callback(const char *name, so_serial_t serialno,
+typedef void callback_cb(const char *story, struct state *st, void *context);
+void schedule_callback(const char *story, so_serial_t serialno,
 		       callback_cb *callback, void *context);
 
 void call_global_event_inline(enum global_timer type,

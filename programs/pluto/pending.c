@@ -68,8 +68,8 @@ static void add_pending(struct fd *whack_sock,
 			bool part_of_initiate)
 {
 	/* look for duplicate pending IPsec SA's, skip add operation */
-	struct pending **pp = host_pair_first_pending(c);
-	for (struct pending *p = pp ? *pp : NULL; p != NULL; p = p->next) {
+	for (struct pending *p, **pp = host_pair_first_pending(c);
+	     pp != NULL && (p = *pp) != NULL; pp = &p->next) {
 		if (p->connection == c) {
 			address_buf b;
 			connection_buf cib;
@@ -86,7 +86,7 @@ static void add_pending(struct fd *whack_sock,
 	}
 
 	struct pending *p = alloc_thing(struct pending, "struct pending");
-	p->whack_sock = fd_dup(whack_sock, HERE); /*on heap*/
+	p->whack_sock = fd_addref(whack_sock); /*on heap*/
 	p->ike = ike;
 	p->connection = c;
 	p->policy = policy;
@@ -107,9 +107,9 @@ static void add_pending(struct fd *whack_sock,
 		log_pending(only | RC_COMMENT, p,
 			    "queue %s; waiting on %s "PRI_STATE" negotiating with %s",
 			    /* "Child SA" or "IPsec SA" */
-			    enum_enum_name(&sa_type_names, p->connection->ike_version, IPSEC_SA),
+			    enum_name(&ike_version_child_sa_names, p->connection->config->ike_version),
 			    /* "IKE SA" or "ISAKMP SA" */
-			    enum_enum_name(&sa_type_names, p->connection->ike_version, IKE_SA),
+			    enum_name(&ike_version_parent_sa_names, p->connection->config->ike_version),
 			    pri_state(&ike->sa, &sab),
 			    ipstr(&c->spd.that.host_addr, &b));
 	}
@@ -218,10 +218,8 @@ void release_pending_whacks(struct state *st, err_t story)
 	 * printed.
 	 */
 
-	struct pending **pp = host_pair_first_pending(st->st_connection);
-	if (pp == NULL)
-		return;
-	for (struct pending *p = *pp; p != NULL; p = p->next) {
+	for (struct pending *p, **pp = host_pair_first_pending(st->st_connection);
+	     pp != NULL && (p = *pp) != NULL; pp = &p->next) {
 		dbg("%s: IKE SA #%lu "PRI_FD" has pending CHILD SA with socket "PRI_FD,
 		    __func__, p->ike->sa.st_serialno,
 		    pri_fd(p->ike->sa.st_logger->object_whackfd),
@@ -233,9 +231,10 @@ void release_pending_whacks(struct state *st, err_t story)
 					    "%s for IKE SA, but releasing whack for pending %s",
 					    story,
 					    /* "IPsec SA" or "CHILD SA" */
-					    enum_enum_name(&sa_type_names, p->connection->ike_version, IPSEC_SA));
+					    enum_name(&ike_version_child_sa_names,
+						      p->connection->config->ike_version));
 			}
-			close_any(&p->whack_sock);/*on-heap*/
+			fd_delref(&p->whack_sock);/*on-heap*/
 		}
 	}
 	release_any_whack(st, HERE, "releasing child");
@@ -263,9 +262,9 @@ static void delete_pending(struct pending **pp)
 			 *
 			 * Look for p->connection=NULL below.  When
 			 * unpend()ing, the pending connection's
-			 * ownership is transfered to the state.
+			 * ownership is transferred to the state.
 			 */
-			DBG_log("removing pending policy {%p}; connection ownership transfered", p);
+			DBG_log("removing pending policy {%p}; connection ownership transferred", p);
 		} else {
 			connection_buf cib;
 			DBG_log("removing pending policy {%p} with connection "PRI_CONNECTION"",
@@ -280,7 +279,7 @@ static void delete_pending(struct pending **pp)
 						  /*old-state*/NULL,
 						  null_fd/*XXX: p->whack_sock?*/);
 	}
-	close_any(&p->whack_sock); /*on-heap*/
+	fd_delref(&p->whack_sock); /*on-heap*/
 
 	pfree(p);
 }
@@ -308,7 +307,7 @@ void unpend(struct ike_sa *ike, struct connection *cc)
 	}
 
 	for (struct pending *p, **pp = host_pair_first_pending(ike->sa.st_connection);
-	     (p = *pp) != NULL; ) {
+	     pp != NULL && (p = *pp) != NULL; /*see-below*/) {
 		if (p->ike == ike) {
 			p->pend_time = mononow();
 			char *what ="unqueuing";
@@ -359,16 +358,13 @@ struct connection *first_pending(const struct ike_sa *ike,
 				 lset_t *policy,
 				 struct fd **p_whack_sock)
 {
-	struct pending **pp, *p;
-
 	dbg("getting first pending from state #%lu", ike->sa.st_serialno);
 
-	for (pp = host_pair_first_pending(ike->sa.st_connection);
-	     (p = *pp) != NULL; pp = &p->next)
-	{
+	for (struct pending *p, **pp = host_pair_first_pending(ike->sa.st_connection);
+	     pp != NULL && (p = *pp) != NULL; pp = &p->next) {
 		if (p->ike == ike) {
-			close_any(p_whack_sock); /*on-heap*/
-			*p_whack_sock = fd_dup(p->whack_sock, HERE); /*on-heap*/
+			fd_delref(p_whack_sock); /*on-heap*/
+			*p_whack_sock = fd_addref(p->whack_sock); /*on-heap*/
 			*policy = p->policy;
 			return p->connection;
 		}
@@ -377,15 +373,16 @@ struct connection *first_pending(const struct ike_sa *ike,
 }
 
 /*
- * Look for phase2s that were waiting for a phase 1.  If the time that we
- * have been pending exceeds a DPD timeout that was set, then we call the
- * dpd_timeout() on this state.  We hope this kills the pending state.
+ * Look for phase2s that were waiting for a phase 1.  If the time that
+ * we have been pending exceeds a DPD timeout that was set, then we
+ * call the dpd_timeout() on this state.  We hope this kills the
+ * pending state.
  */
+
 bool pending_check_timeout(const struct connection *c)
 {
-	struct pending **pp, *p;
-
-	for (pp = host_pair_first_pending(c); (p = *pp) != NULL; ) {
+	for (struct pending *p, **pp = host_pair_first_pending(c);
+	     pp != NULL && (p = *pp) != NULL; /*see-below*/) {
 		deltatime_t waited = monotimediff(mononow(), p->pend_time);
 		connection_buf cib;
 		dbg("checking connection "PRI_CONNECTION" for stuck phase 2s (waited %jd, patience 3*%jd)",
@@ -409,31 +406,22 @@ bool pending_check_timeout(const struct connection *c)
 /* a IKE SA negotiation has been replaced; update any pending */
 void update_pending(struct ike_sa *old_ike, struct ike_sa *new_ike)
 {
-	struct pending *p, **pp;
-
 	pexpect(old_ike != NULL);
 	if (old_ike == NULL)
 		return;
 
-	pp = host_pair_first_pending(old_ike->sa.st_connection);
-	if (pp == NULL)
-		return;
-
-	for (p = *pp; p != NULL; p = p->next)
+	for (struct pending *p, **pp = host_pair_first_pending(old_ike->sa.st_connection);
+	     pp != NULL && (p = *pp) != NULL; pp = &p->next) {
 		if (p->ike == old_ike)
 			p->ike = new_ike;
+	}
 }
 
 /* a IKE SA negotiation has failed; discard any pending */
 void flush_pending_by_state(struct ike_sa *ike)
 {
-	struct pending **pp, *p;
-
-	pp = host_pair_first_pending(ike->sa.st_connection);
-	if (pp == NULL)
-		return;
-
-	while ((p = *pp) != NULL) {
+	for (struct pending *p, **pp = host_pair_first_pending(ike->sa.st_connection);
+	     pp != NULL && (p = *pp) != NULL; /*see-below*/ ) {
 		if (p->ike == ike) {
 			/* we don't have to worry about deref to free'ed
 			 * *pp, because delete_pending updates pp to
@@ -449,13 +437,8 @@ void flush_pending_by_state(struct ike_sa *ike)
 /* a connection has been deleted; discard any related pending */
 void flush_pending_by_connection(const struct connection *c)
 {
-	struct pending **pp, *p;
-
-	pp = host_pair_first_pending(c);
-	if (pp == NULL)
-		return;
-
-	while ((p = *pp) != NULL) {
+	for (struct pending *p, **pp = host_pair_first_pending(c);
+	     pp != NULL && (p = *pp) != NULL; /*see-below*/) {
 		if (p->connection == c) {
 			p->connection = NULL; /* prevent delete_pending from releasing */
 			delete_pending(pp);	/* in effect, advances pp */
@@ -469,13 +452,8 @@ void show_pending_child_details(struct show *s,
 				const struct connection *c,
 				const struct ike_sa *ike)
 {
-	struct pending **pp, *p;
-
-	pp = host_pair_first_pending(c);
-	if (pp == NULL)
-		return;
-
-	for (p = *pp; p != NULL; p = p->next) {
+	for (struct pending *p, **pp = host_pair_first_pending(c);
+	     pp != NULL && (p = *pp) != NULL; pp = &p->next) {
 		if (p->ike == ike) {
 			/* connection-name state-number [replacing state-number] */
 			SHOW_JAMBUF(RC_COMMENT, s, buf) {
@@ -494,15 +472,11 @@ void show_pending_child_details(struct show *s,
 bool connection_is_pending(const struct connection *c)
 {
 	/* see if it is being used by a pending */
-	struct pending **pp, *p;
-
-	pp = host_pair_first_pending(c);
-	if (pp == NULL)
-		return false;
-
-	for (p = *pp; p != NULL; p = p->next)
+	for (struct pending *p, **pp = host_pair_first_pending(c);
+	     pp != NULL && (p = *pp) != NULL; pp = &p->next) {
 		if (p->connection == c)
 			return true; /* in use, so we're done */
+	}
 
 	return false;
 }

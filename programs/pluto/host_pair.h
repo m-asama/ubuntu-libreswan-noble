@@ -41,7 +41,9 @@ struct host_pair {
 	ip_address remote;
 	struct connection *connections;         /* connections with this pair */
 	struct pending *pending;                /* awaiting Keying Channel */
-	struct list_entry host_pair_entry;
+	struct {
+		struct list_entry addresses;
+	} hash_table_entries;
 };
 
 /* export to pending.c */
@@ -51,8 +53,6 @@ struct pending **host_pair_first_pending(const struct connection *c);
 
 extern void connect_to_host_pair(struct connection *c);
 
-extern struct host_pair *find_host_pair(const ip_address local, const ip_address remote);
-
 void delete_oriented_hp(struct connection *c);
 void host_pair_remove_connection(struct connection *c, bool connection_valid);
 
@@ -61,7 +61,7 @@ extern void update_host_pairs(struct connection *c);
 extern void release_dead_interfaces(struct logger *logger);
 extern void check_orientations(struct logger *logger);
 
-void init_host_pair(void);
+void init_host_pair_db(struct logger *logger);
 
 struct connection *next_host_pair_connection(const ip_address local,
 					     const ip_address remote,

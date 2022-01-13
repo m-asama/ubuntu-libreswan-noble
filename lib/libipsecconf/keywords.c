@@ -55,12 +55,12 @@ static const struct keyword_enum_value kw_failureshunt_values[] = {
 static const struct keyword_enum_values kw_failureshunt_list = VALUES_INITIALIZER(kw_failureshunt_values);
 
 /*
- * Values for negotiationshunt={passthrough, drop}
+ * Values for negotiationshunt={passthrough, hold}
  */
 static const struct keyword_enum_value kw_negotiationshunt_values[] = {
-	{ "passthrough", KNS_FAIL_PASS },
-	{ "drop",        KNS_FAIL_DROP },
-	{ "hold",        KNS_FAIL_DROP }, /* alias */
+	{ "passthrough", KNS_NEGO_PASS },
+	{ "drop",        KNS_NEGO_HOLD }, /* alias */
+	{ "hold",        KNS_NEGO_HOLD },
 };
 
 
@@ -162,7 +162,12 @@ static const struct keyword_enum_value kw_authby_lr_values[] = {
 	{ "never",     AUTHBY_NEVER },
 	{ "secret",    AUTHBY_PSK },
 	{ "rsasig",    AUTHBY_RSASIG },
+	{ "rsa",       AUTHBY_RSASIG }, /* alias */
+	{ "ecdsa",     AUTHBY_ECDSA },
 	{ "null",      AUTHBY_NULL },
+#ifdef EAPTLS
+	{ "eaponly",   AUTHBY_EAPONLY },
+#endif
  };
 
 static const struct keyword_enum_values kw_authby_lr_list = VALUES_INITIALIZER(kw_authby_lr_values);
@@ -250,19 +255,6 @@ static const struct keyword_enum_value kw_rsasigkey_values[] = {
 };
 
 static const struct keyword_enum_values kw_rsasigkey_list = VALUES_INITIALIZER(kw_rsasigkey_values);
-
-/*
- * Values for protostack=
- */
-static const struct keyword_enum_value kw_proto_stack_list[] = {
-	{ "netkey",       USE_XFRM }, /* alias */
-	{ "xfrm",         USE_XFRM },
-	{ "bsd",          USE_BSDKAME },
-	{ "kame",         USE_BSDKAME },
-	{ "bsdkame",      USE_BSDKAME },
-};
-
-static const struct keyword_enum_values kw_proto_stack = VALUES_INITIALIZER(kw_proto_stack_list);
 
 /*
  *  Cisco interop: remote peer type
@@ -366,6 +358,14 @@ static const struct keyword_enum_value kw_global_ikev1_values[] = {
 };
 static const struct keyword_enum_values kw_global_ikev1_list = VALUES_INITIALIZER(kw_global_ikev1_values);
 
+#ifdef EAPTLS
+static const struct keyword_enum_value kw_eap_values[] = {
+	{ "none", IKE_EAP_NONE }, /* default */
+	{ "tls", IKE_EAP_TLS },
+};
+static const struct keyword_enum_values kw_eap_list = VALUES_INITIALIZER(kw_eap_values);
+#endif
+
 /* MASTER KEYWORD LIST
  * Note: this table is terminated by an entry with keyname == NULL.
  */
@@ -432,7 +432,7 @@ const struct keyword_def ipsec_conf_keywords[] = {
   { "listen-udp", kv_config, kt_bool, KBF_LISTEN_UDP, NULL, NULL },
 
   { "listen",  kv_config,  kt_string,  KSF_LISTEN, NULL, NULL, },
-  { "protostack",  kv_config,  kt_string,  KSF_PROTOSTACK,  &kw_proto_stack, NULL, },
+  { "protostack",  kv_config,  kt_string,  KSF_PROTOSTACK,  NULL, NULL, },
   { "nhelpers",  kv_config,  kt_number,  KBF_NHELPERS, NULL, NULL, },
   { "drop-oppo-null",  kv_config,  kt_bool,  KBF_DROP_OPPO_NULL, NULL, NULL, },
 #ifdef HAVE_LABELED_IPSEC
@@ -475,6 +475,9 @@ const struct keyword_def ipsec_conf_keywords[] = {
   { "auth",  kv_conn | kv_leftright, kt_enum,  KNCF_AUTH,  &kw_authby_lr_list, NULL, },
   { "cat",  kv_conn | kv_leftright,  kt_bool,  KNCF_CAT, NULL, NULL, },
   { "protoport",  kv_conn | kv_leftright | kv_processed,  kt_string,  KSCF_PROTOPORT, NULL, NULL, },
+#ifdef EAPTLS
+  { "autheap",  kv_conn | kv_leftright,  kt_enum,  KNCF_EAP,  &kw_eap_list, NULL, },
+#endif
 
   /* these are conn statements which are not left/right */
 
@@ -626,7 +629,7 @@ int parser_find_keyword(const char *s, YYSTYPE *lval)
 	bool keyleft;
 	int keywordtype;
 
-	keyleft = FALSE;
+	keyleft = false;
 	k = ipsec_conf_keywords;
 
 	while (k->keyname != NULL) {
@@ -636,11 +639,11 @@ int parser_find_keyword(const char *s, YYSTYPE *lval)
 		if (k->validity & kv_leftright) {
 			if (strncaseeq(s, "left", 4) &&
 			    strcaseeq(s + 4, k->keyname)) {
-				keyleft = TRUE;
+				keyleft = true;
 				break;
 			} else if (strncaseeq(s, "right", 5) &&
 				   strcaseeq(s + 5, k->keyname)) {
-				keyleft = FALSE;
+				keyleft = false;
 				break;
 			}
 		}

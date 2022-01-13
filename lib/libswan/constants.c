@@ -951,9 +951,12 @@ static const char *const ipsec_attr_name[] = {
 	"KEY_ROUNDS",
 	"COMPRESS_DICT_SIZE",
 	"COMPRESS_PRIVATE_ALG",
-#ifdef HAVE_LABELED_IPSEC
 	"ECN_TUNNEL or old SECCTX",
-#endif
+	"ESN_64BIT_SEQNUM",
+	"IKEv1_IPSEC_ATTR_UNSPEC_12", /* Maybe Tero knows why it was skipped? */
+	"SIG_ENC_ALGO_VAL",
+	"ADDRESS_PRESERVATION",
+	"SA_DIRECTION",
 };
 
 /*
@@ -970,12 +973,14 @@ static const char *const ipsec_var_attr_name[] = {
 	NULL,	/* KEY_ROUNDS */
 	NULL,	/* COMPRESS_DICT_SIZE */
 	"COMPRESS_PRIVATE_ALG (variable length)",
-#ifdef HAVE_LABELED_IPSEC
 	"NULL", /* ECN_TUNNEL_or_old_SECCTX */
-#endif
+	NULL, /* ESN_64BIT_SEQNUM */
+	NULL, /* IKEv1_IPSEC_ATTR_UNSPEC_12 */
+	NULL, /* SIG_ENC_ALGO_VAL */
+	NULL, /* ADDRESS_PRESERVATION */
+	NULL, /* SA_DIRECTION */
 };
 
-#ifdef HAVE_LABELED_IPSEC
 static const char *const ipsec_private_attr_name[] = {
 	"SECCTX" /* 32001 */
 };
@@ -995,31 +1000,18 @@ static enum_names ipsec_private_attr_names = {
 	NULL, /* prefix */
 	&ipsec_private_attr_names_tv
 };
-#endif
 
 static enum_names ipsec_attr_desc_tv = {
 	SA_LIFE_TYPE + ISAKMP_ATTR_AF_TV,
-#ifdef HAVE_LABELED_IPSEC
-	ECN_TUNNEL_or_old_SECCTX + ISAKMP_ATTR_AF_TV,
-#else
-	COMPRESS_PRIVATE_ALG + ISAKMP_ATTR_AF_TV,
-#endif
+	SA_DIRECTION + ISAKMP_ATTR_AF_TV,
 	ARRAY_REF(ipsec_attr_name),
 	NULL, /* prefix */
-#ifdef HAVE_LABELED_IPSEC
 	&ipsec_private_attr_names
-#else
-	NULL
-#endif
 };
 
 enum_names ipsec_attr_names = {
 	SA_LIFE_TYPE,
-#ifdef HAVE_LABELED_IPSEC
-	ECN_TUNNEL_or_old_SECCTX,
-#else
-	COMPRESS_PRIVATE_ALG,
-#endif
+	SA_DIRECTION,
 	ARRAY_REF(ipsec_var_attr_name),
 	NULL, /* prefix */
 	&ipsec_attr_desc_tv
@@ -1040,6 +1032,11 @@ enum_names *const ipsec_attr_val_descs[] = {
 #ifdef HAVE_LABELED_IPSEC
 	NULL,	/* ECN_TUNNEL_or_old_SECCTX */
 #endif
+	NULL, /* ESN_64BIT_SEQNUM */
+	NULL, /* IKEv1_IPSEC_ATTR_UNSPEC_12 */
+	NULL, /* SIG_ENC_ALGO_VAL */
+	NULL, /* ADDRESS_PRESERVATION */
+	NULL, /* SA_DIRECTION */
 };
 
 const unsigned int ipsec_attr_val_descs_roof = elemsof(ipsec_attr_val_descs);
@@ -1733,7 +1730,7 @@ static const char *const ikev2_notify_name_private[] = {
 	"v2N_NULL_AUTH",	/* 40960, used for mixed OE */
 };
 
-static enum_names ikev2_notify_names_private = {
+static enum_names v2_notification_names_private = {
 	v2N_NULL_AUTH,
 	v2N_NULL_AUTH,
 	ARRAY_REF(ikev2_notify_name_private),
@@ -1800,12 +1797,12 @@ static const char *const ikev2_notify_name_16384[] = {
 	"v2N_INTERMEDIATE_EXCHANGE_SUPPORTED" /* 16438*/,
 };
 
-static enum_names ikev2_notify_names_16384 = {
+static enum_names v2_notification_names_16384 = {
 	v2N_INITIAL_CONTACT,
 	v2N_INTERMEDIATE_EXCHANGE_SUPPORTED,
 	ARRAY_REF(ikev2_notify_name_16384),
 	"v2N_", /* prefix */
-	&ikev2_notify_names_private
+	&v2_notification_names_private
 };
 
 static const char *const ikev2_notify_name[] = {
@@ -1858,12 +1855,12 @@ static const char *const ikev2_notify_name[] = {
 	"v2N_AUTHORIZATION_FAILED",
 };
 
-enum_names ikev2_notify_names = {
+enum_names v2_notification_names = {
 	v2N_NOTHING_WRONG,
 	v2N_AUTHORIZATION_FAILED,
 	ARRAY_REF(ikev2_notify_name),
 	"v2N_", /* prefix */
-	&ikev2_notify_names_16384
+	&v2_notification_names_16384
 };
 
 /* https://www.iana.org/assignments/ikev2-parameters/ikev2-parameters.xml#ikev2-parameters-19 */
@@ -2216,6 +2213,17 @@ enum_names ikev2_redirect_gw_names = {
 
 /* magic SPI values (specific to Libreswan */
 
+static const char *const policy_spi_none_name[] = {
+	"0",
+};
+
+static enum_names policy_spi_none_names = {
+	SPI_NONE, SPI_NONE,
+	ARRAY_REF(policy_spi_none_name),
+	NULL,	/* prefix */
+	NULL
+};
+
 static const char *const policy_spi_name[] = {
 	"%pass",
 	"%drop",
@@ -2230,7 +2238,7 @@ enum_names policy_spi_names = {
 	SPI_PASS, SPI_TRAPSUBNET,
 	ARRAY_REF(policy_spi_name),
 	"%",	/* prefix */
-	NULL
+	&policy_spi_none_names
 };
 
 /*
@@ -2267,15 +2275,12 @@ static const char *const event_name[] = {
 #define E(EVENT) [EVENT - EVENT_NULL] = #EVENT
 	E(EVENT_NULL),
 	E(EVENT_RETRANSMIT),
-	E(EVENT_DPD),
-	E(EVENT_DPD_TIMEOUT),
 	E(EVENT_CRYPTO_TIMEOUT),
-	E(EVENT_PAM_TIMEOUT),
 #undef E
 };
 
 static const enum_names event_names = {
-	EVENT_NULL, EVENT_PAM_TIMEOUT,
+	EVENT_NULL, EVENT_CRYPTO_TIMEOUT,
 	ARRAY_REF(event_name),
 	"EVENT_", /* prefix */
 	NULL
@@ -2299,6 +2304,9 @@ static const enum_names event_sa_names = {
 static const char *const event_v1_name[] = {
 #define E(EVENT) [EVENT - EVENT_v1_SEND_XAUTH] = #EVENT
 	E(EVENT_v1_SEND_XAUTH),
+	E(EVENT_v1_DPD),
+	E(EVENT_v1_DPD_TIMEOUT),
+	E(EVENT_v1_PAM_TIMEOUT),
 	E(EVENT_v1_REPLACE_IF_USED),
 #undef E
 };
@@ -2316,12 +2324,11 @@ static const char *const event_v2_name[] = {
 	E(EVENT_v2_REAUTH),
 	E(EVENT_v2_LIVENESS),
 	E(EVENT_v2_ADDR_CHANGE),
-	E(EVENT_v2_REDIRECT),
 #undef E
 };
 
 static const enum_names event_v2_names = {
-	EVENT_v2_REKEY, EVENT_v2_REDIRECT,
+	EVENT_v2_REKEY, EVENT_v2_ADDR_CHANGE,
 	ARRAY_REF(event_v2_name),
 	"EVENT_v2_", /* prefix */
 	&event_v1_names,
@@ -2476,7 +2483,7 @@ size_t jam_enum_short(struct jambuf *buf, enum_names *en, unsigned long val)
  *
  * Note: result may or may not be in b.
  */
-const char *enum_show(enum_names *ed, unsigned long val, esb_buf *b)
+const char *str_enum(enum_names *ed, unsigned long val, enum_buf *b)
 {
 	const char *p = enum_name(ed, val);
 
@@ -2487,7 +2494,7 @@ const char *enum_show(enum_names *ed, unsigned long val, esb_buf *b)
 	return p;
 }
 
-const char *enum_show_short(enum_names *ed, unsigned long val, esb_buf *b)
+const char *str_enum_short(enum_names *ed, unsigned long val, enum_buf *b)
 {
 	const char *prefix;
 	const struct enum_names *range = enum_range(ed, val, &prefix);
@@ -2592,8 +2599,8 @@ const char *enum_enum_name(enum_enum_names *een, unsigned long table,
 	return en == NULL ? NULL : enum_name(en, val);
 }
 
-const char *enum_enum_show(enum_enum_names *een, unsigned long table,
-			   unsigned long val, esb_buf *b)
+const char *str_enum_enum(enum_enum_names *een, unsigned long table,
+			  unsigned long val, enum_buf *b)
 {
 	enum_names *en = enum_enum_table(een, table);
 	if (en == NULL) {
@@ -2602,11 +2609,11 @@ const char *enum_enum_show(enum_enum_names *een, unsigned long table,
 		return b->buf;
 	}
 
-	return enum_show(en, val, b);
+	return str_enum(en, val, b);
 }
 
-const char *enum_enum_show_short(enum_enum_names *een, unsigned long table,
-				 unsigned long val, esb_buf *b)
+const char *str_enum_enum_short(enum_enum_names *een, unsigned long table,
+				unsigned long val, enum_buf *b)
 {
 	enum_names *en = enum_enum_table(een, table);
 	if (en == NULL) {
@@ -2615,7 +2622,7 @@ const char *enum_enum_show_short(enum_enum_names *een, unsigned long table,
 		return b->buf;
 	}
 
-	return enum_show_short(en, val, b);
+	return str_enum_short(en, val, b);
 }
 
 size_t jam_enum_enum(struct jambuf *buf, enum_enum_names *een,
@@ -2711,7 +2718,7 @@ static const enum_names *en_checklist[] = {
 	&oakley_group_names,
 	&oakley_group_type_names,
 	&ikev1_notify_names,
-	&ikev2_notify_names,
+	&v2_notification_names,
 	&ikev2_ts_type_names,
 	&attr_msg_type_names,
 	&ikev2_proposal_protocol_id_names,

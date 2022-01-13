@@ -39,7 +39,7 @@
 #include "ip_info.h"
 #include "send.h"
 #include "iface.h"
-#include "state_db.h"
+#include "state_db.h"		/* for state_by_ike_spis() */
 
 /* As per https://tools.ietf.org/html/rfc3948#section-4 */
 #define DEFAULT_KEEP_ALIVE_SECS  20
@@ -49,12 +49,12 @@ bool nat_traversal_enabled = true; /* can get disabled if kernel lacks support *
 static deltatime_t nat_kap = DELTATIME_INIT(DEFAULT_KEEP_ALIVE_SECS);	/* keep-alive period */
 static bool nat_kap_event = false;
 
-void init_nat_traversal(deltatime_t keep_alive_period, struct logger *logger)
+void init_nat_traversal_timer(deltatime_t keep_alive_period, struct logger *logger)
 {
 	if (deltamillisecs(keep_alive_period) != 0)
 		nat_kap = keep_alive_period;
 
-	dbg("init_nat_traversal() initialized with keep_alive=%jds",
+	dbg("init_nat_traversal_timer() initialized with keep_alive=%jds",
 	    deltasecs(keep_alive_period));
 	llog(RC_LOG, logger, "NAT-Traversal support %s",
 		    nat_traversal_enabled ? " [enabled]" : " [disabled]");
@@ -182,7 +182,8 @@ static void nat_traversal_send_ka(struct state *st)
 /*
  * Find ISAKMP States with NAT-T and send keep-alive
  */
-static void nat_traversal_ka_event_state(struct state *st, void *data)
+
+static void nat_traversal_ka_event_state(struct state *st, unsigned *data)
 {
 	unsigned int *nat_kap_st = (unsigned int *)data;
 	const struct connection *c = st->st_connection;
@@ -201,7 +202,7 @@ static void nat_traversal_ka_event_state(struct state *st, void *data)
 	/* XXX: .st_interface, not c.interface - can be different */
 	if (!st->st_interface->io->send_keepalive) {
 		dbg("skipping NAT-T KEEP-ALIVE: #%lu does not need it for %s protocol",
-		    st->st_serialno, st->st_interface->protocol->name);
+		    st->st_serialno, st->st_interface->io->protocol->name);
 		return;
 	}
 	if (c->newest_ike_sa != st->st_serialno) {
@@ -293,11 +294,14 @@ static void nat_traversal_ka_event_state(struct state *st, void *data)
 
 void nat_traversal_ka_event(struct logger *unused_logger UNUSED)
 {
-	unsigned int nat_kap_st = 0;
+	unsigned nat_kap_st = 0;
 
 	nat_kap_event = false;  /* ready to be reschedule */
 
-	for_each_state(nat_traversal_ka_event_state, &nat_kap_st, __func__);
+	struct state_filter sf = { .where = HERE, };
+	while (next_state_new2old(&sf)) {
+		nat_traversal_ka_event_state(sf.st, &nat_kap_st);
+	}
 
 	if (nat_kap_st != 0) {
 		/*
@@ -353,13 +357,12 @@ static bool nat_traversal_update_family_mapp_state(struct state *st, void *data)
 
 void nat_traversal_change_port_lookup(struct msg_digest *md, struct state *st)
 {
-	pexpect_st_local_endpoint(st);
 
 	if (st == NULL)
 		return;
 
-	if (st->st_interface->protocol == &ip_protocol_tcp ||
-	    (md != NULL && md->iface->protocol == &ip_protocol_tcp)) {
+	if (st->st_interface->io->protocol == &ip_protocol_tcp ||
+	    (md != NULL && md->iface->io->protocol == &ip_protocol_tcp)) {
 		/* XXX: when is MD NULL? */
 		return;
 	}
@@ -396,10 +399,10 @@ void nat_traversal_change_port_lookup(struct msg_digest *md, struct state *st)
 			    st->st_serialno,
 			    str_endpoint(&st->st_interface->local_endpoint, &b1),
 			    str_endpoint(&md->iface->local_endpoint, &b2), __func__);
-			st->st_interface = md->iface;
+			iface_endpoint_delref(&st->st_interface);
+			st->st_interface = iface_endpoint_addref(md->iface);
 		}
 	}
-	pexpect_st_local_endpoint(st);
 }
 
 void show_setup_natt(struct show *s)

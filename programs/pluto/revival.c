@@ -38,7 +38,6 @@
 #include "iface.h"
 #include "initiate.h"			/* for initiate_connection() */
 #include "revival.h"
-#include "state_db.h"
 #include "pluto_shutdown.h"		/* for exiting_pluto */
 #include "ipsec_doi.h"
 
@@ -142,7 +141,7 @@ void add_revival_if_needed(struct state *st)
 		return;
 	}
 
-	if (c->ike_version == IKEv2 && c->config->sec_label.len > 0) {
+	if (c->config->ike_version == IKEv2 && c->config->sec_label.len > 0) {
 		dbg("skipped revival: childless IKE SA");
 		return;
 	}
@@ -202,7 +201,7 @@ void add_revival_if_needed(struct state *st)
 		c->spd.that.host_port = st->st_remote_endpoint.hport;
 		/* need to force the encap port */
 		c->spd.that.host_encap = (st->hidden_variables.st_nat_traversal & NAT_T_DETECTED ||
-					  st->st_interface->protocol == &ip_protocol_tcp);
+					  st->st_interface->io->protocol == &ip_protocol_tcp);
 	}
 
 	if (c->kind == CK_INSTANCE && c->sa_keying_tries == 0) {
@@ -252,7 +251,7 @@ static void revive_conns(struct logger *logger)
 	dbg("revive_conns() done");
 }
 
-void init_revival(void)
+void init_revival_timer(void)
 {
 	init_oneshot_timer(EVENT_REVIVE_CONNS, revive_conns);
 }

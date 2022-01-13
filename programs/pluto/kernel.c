@@ -91,10 +91,8 @@ static bool route_and_eroute(struct connection *c,
 
 static bool eroute_connection(enum kernel_policy_op op, const char *opname,
 			      const struct spd_route *sr,
-			      ipsec_spi_t cur_spi,
-			      ipsec_spi_t new_spi,
+			      enum shunt_policy shunt_policy,
 			      const struct kernel_route *route,
-			      enum eroute_type esatype,
 			      const struct kernel_encap *encap,
 			      uint32_t sa_priority,
 			      const struct sa_marks *sa_marks,
@@ -108,6 +106,216 @@ static global_timer_cb kernel_scan_shunts;
 static bool invoke_command(const char *verb, const char *verb_suffix,
 			   const char *cmd, struct logger *logger);
 
+/*
+ * Add/replace/delete a shunt eroute.
+ *
+ * Such an eroute determines the fate of packets without the use
+ * of any SAs.  These are defaults, in effect.
+ * If a negotiation has not been attempted, use %trap.
+ * If negotiation has failed, the choice between %trap/%pass/%drop/%reject
+ * is specified in the policy of connection c.
+ *
+ * The kernel policy is bare (naked, global) it is not paired with a
+ * kernel state.
+ */
+
+static bool bare_policy_op(enum kernel_policy_op op,
+			   enum what_about_inbound what_about_inbound,
+			   const struct connection *c,
+			   const struct spd_route *sr,
+			   enum routing_t rt_kind,
+			   const char *opname,
+			   struct logger *logger)
+{
+	shunk_t sec_label = HUNK_AS_SHUNK(c->config->sec_label);
+
+	/*
+	 * We are constructing a special SAID for the policy.
+	 *
+	 * The destination doesn't seem to matter, but the family
+	 * does.  The protocol is &ip_protocol_internal -- mark this
+	 * as shunt.  The satype has no meaning, but is required for
+	 * PF_KEY header!  The SPI signifies the kind of shunt.
+	 */
+	enum shunt_policy shunt_policy =
+		(rt_kind == RT_ROUTED_PROSPECTIVE ? c->config->prospective_shunt :
+		 c->config->failure_shunt);
+
+	LSWDBGP(DBG_BASE, buf) {
+		jam(buf, "kernel: %s() ", __func__);
+		jam_enum_short(buf, &kernel_policy_op_names, op);
+
+		jam_string(buf, " ");
+		jam_string(buf, what_about_inbound_name(what_about_inbound));
+
+		jam(buf, " %s", opname);
+		jam(buf, " ");
+		jam_connection(buf, c);
+
+		enum_buf rtb;
+		jam(buf, " rt_kind '%s'",
+		    str_enum_short(&routing_story, rt_kind, &rtb));
+
+		enum_buf spb;
+		jam(buf, " shunt_policy=%s",
+		    str_enum_short(&shunt_policy_names, shunt_policy, &spb));
+
+		jam(buf, " ");
+		jam_selector_subnet_port(buf, &sr->this.client);
+		jam(buf, "-%s->", selector_protocol(sr->this.client)->name);
+		jam_selector_subnet_port(buf, &sr->that.client);
+
+		jam(buf, " (config)sec_label=");
+		if (c->config->sec_label.len > 0) {
+			jam_sanitized_hunk(buf, sec_label);
+		}
+	}
+
+	if (shunt_policy == SHUNT_NONE) {
+		/*
+		 * We're supposed to end up with no policy: rejig op
+		 * and opname.
+		 */
+		switch (op) {
+		case KP_REPLACE_OUTBOUND:
+			/* replace with nothing == delete */
+			op = KP_DELETE_OUTBOUND;
+			opname = "delete";
+			break;
+		case KP_ADD_OUTBOUND:
+			/* add nothing == do nothing */
+			return true;
+
+		case KP_DELETE_OUTBOUND:
+			/* delete remains delete */
+			break;
+
+		case KP_ADD_INBOUND:
+		case KP_REPLACE_INBOUND:
+		case KP_DELETE_INBOUND:
+			/* never inbound */
+			bad_case(op);
+		}
+	}
+
+	if (sr->routing == RT_ROUTED_ECLIPSED && c->kind == CK_TEMPLATE) {
+		/*
+		 * We think that we have an eroute, but we don't.
+		 * Adjust the request and account for eclipses.
+		 */
+		passert(eclipsable(sr));
+		switch (op) {
+		case KP_REPLACE_OUTBOUND:
+			/* really an add */
+			op = KP_ADD_OUTBOUND;
+			opname = "replace eclipsed";
+			eclipse_count--;
+			break;
+		case KP_DELETE_OUTBOUND:
+			/*
+			 * delete unnecessary:
+			 * we don't actually have an eroute
+			 */
+			eclipse_count--;
+			return true;
+
+		case KP_ADD_OUTBOUND: /*never eclipsed add*/
+		case KP_ADD_INBOUND:
+		case KP_REPLACE_INBOUND:
+		case KP_DELETE_INBOUND:
+			/* never inbound */
+			bad_case(op);
+		}
+	} else if (eclipse_count > 0 && op == KP_DELETE_OUTBOUND && eclipsable(sr)) {
+		/* maybe we are uneclipsing something */
+		struct spd_route *esr;
+		struct connection *ue = eclipsed(c, &esr);
+
+		if (ue != NULL) {
+			esr->routing = RT_ROUTED_PROSPECTIVE;
+			return bare_policy_op(KP_REPLACE_OUTBOUND,
+					      THIS_IS_NOT_INBOUND,
+					      ue, esr,
+					      RT_ROUTED_PROSPECTIVE,
+					      "restoring eclipsed",
+					      logger);
+		}
+	}
+
+	/*
+	 * XXX: the two calls below to raw_policy() seems to be the
+	 * only place where SA_PROTO and ESATYPE disagree - when
+	 * ENCAPSULATION_MODE_TRANSPORT SA_PROTO==&ip_protocol_esp and
+	 * ESATYPE==ET_INT!?!  Looking in the function there's a weird
+	 * test involving both SA_PROTO and ESATYPE.
+	 *
+	 * XXX: suspect sa_proto should be dropped (when is SPI not
+	 * internal) and instead esatype (encapsulated sa type) should
+	 * receive &ip_protocol ...
+	 *
+	 * Use raw_policy() as it gives a better log result.
+	 */
+
+
+	bool delete = (op & KERNEL_POLICY_DELETE);
+
+	pexpect(op & KERNEL_POLICY_OUTBOUND);
+	struct kernel_encap outbound_encap = proto_encap_transport_esp;
+	outbound_encap.host.src = sr->this.host_addr;
+	outbound_encap.host.dst = sr->that.host_addr;
+
+	if (!raw_policy(op, THIS_IS_NOT_INBOUND,
+			&sr->this.client, &sr->that.client,
+			shunt_policy,
+			/*encap*/delete ? NULL : &outbound_encap,
+			deltatime(0),
+			calculate_sa_prio(c, false),
+			&c->sa_marks,
+			(c->xfrmi != NULL) ? c->xfrmi->if_id : 0,
+			sec_label, logger,
+			"%s() outbound shunt for %s", __func__, opname))
+		return false;
+
+	switch (op) {
+	case KP_ADD_OUTBOUND:
+		op = KP_ADD_INBOUND;
+		break;
+	case KP_DELETE_OUTBOUND:
+		op = KP_DELETE_INBOUND;
+		break;
+	case KP_REPLACE_OUTBOUND:
+	case KP_ADD_INBOUND:
+	case KP_REPLACE_INBOUND:
+	case KP_DELETE_INBOUND:
+		return true;
+	}
+
+	pexpect(what_about_inbound != THIS_IS_NOT_INBOUND);
+
+	/*
+	 * Note the crossed streams since inbound.
+	 *
+	 * Note the NO_INBOUND_ENTRY.  It's a hack to get around a
+	 * connection being unrouted, deleting both inbound and
+	 * outbound policies when there's only the basic outbound
+	 * policy installed.
+	 */
+	struct kernel_encap inbound_encap = proto_encap_transport_esp;
+	inbound_encap.host.src = sr->that.host_addr; /* inbound src<>dst */
+	inbound_encap.host.dst = sr->this.host_addr; /* inbound src<>dst */
+
+	return raw_policy(op, what_about_inbound,
+			  &sr->that.client, &sr->this.client,
+			  shunt_policy,
+			  /*encap*/delete ? NULL : &inbound_encap,
+			  deltatime(0),
+			  calculate_sa_prio(c, false),
+			  &c->sa_marks,
+			  0, /* xfrm_if_id needed for shunt? */
+			  sec_label, logger,
+			  "%s() inbound shunt for %s", __func__, opname);
+}
+
 /* test if the routes required for two different connections agree
  * It is assumed that the destination subnets agree; we are only
  * testing that the interfaces and nexthops match.
@@ -116,7 +324,7 @@ static bool invoke_command(const char *verb, const char *verb_suffix,
 	((c)->interface->ip_dev == (d)->interface->ip_dev && \
 	 sameaddr(&(c)->spd.this.host_nexthop, &(d)->spd.this.host_nexthop))
 
-const struct kernel_encap esp_transport_kernel_encap = {
+const struct kernel_encap proto_encap_transport_esp = {
 	.outer = 0,
 	.inner_proto = &ip_protocol_esp,
 	.mode = ENCAP_MODE_TRANSPORT,
@@ -130,8 +338,8 @@ struct bare_shunt {
 	policy_prio_t policy_prio;
 	ip_selector our_client;
 	ip_selector peer_client;
-	ip_said said;
-	int transport_proto; /* XXX: same value in local/remote */
+	enum shunt_policy shunt_policy;
+	const struct ip_protocol *transport_proto; /* XXX: same value in local/remote */
 	unsigned long count;
 	monotime_t last_activity;
 
@@ -157,11 +365,9 @@ static int num_ipsec_eroute = 0;
 static void jam_bare_shunt(struct jambuf *buf, const struct bare_shunt *bs)
 {
 	jam(buf, "bare shunt %p ", bs);
-	jam_selector(buf, &bs->our_client);
-	jam(buf, " --%d--> ", bs->transport_proto);
-	jam_selector(buf, &bs->peer_client);
+	jam_selectors(buf, &bs->our_client, &bs->peer_client);
 	jam(buf, " => ");
-	jam_said(buf, &bs->said);
+	jam_enum_short(buf, &shunt_policy_names, bs->shunt_policy);
 	jam(buf, " ");
 	jam_policy_prio(buf, bs->policy_prio);
 	jam(buf, "    %s", bs->why);
@@ -191,11 +397,12 @@ static void dbg_bare_shunt(const char *op, const struct bare_shunt *bs)
  */
 void add_bare_shunt(const ip_selector *our_client,
 		    const ip_selector *peer_client,
-		    int transport_proto, ipsec_spi_t shunt_spi,
+		    enum shunt_policy shunt_policy,
+		    co_serial_t from_serialno,
 		    const char *why, struct logger *logger)
 {
 	/* report any duplication; this should NOT happen */
-	struct bare_shunt **bspp = bare_shunt_ptr(our_client, peer_client, transport_proto, why);
+	struct bare_shunt **bspp = bare_shunt_ptr(our_client, peer_client, why);
 
 	if (bspp != NULL) {
 		/* maybe: passert(bsp == NULL); */
@@ -208,12 +415,13 @@ void add_bare_shunt(const ip_selector *our_client,
 	bs->why = why;
 	bs->our_client = *our_client;
 	bs->peer_client = *peer_client;
+	const struct ip_protocol *transport_proto = selector_protocol(*our_client);
+	pexpect(transport_proto == selector_protocol(*peer_client));
 	bs->transport_proto = transport_proto;
 	bs->policy_prio = BOTTOM_PRIO;
+	bs->from_serialno = from_serialno;
 
-	bs->said = said_from_address_protocol_spi(selector_type(our_client)->address.any,
-						  &ip_protocol_internal,
-						  htonl(shunt_spi));
+	bs->shunt_policy = shunt_policy;
 	bs->count = 0;
 	bs->last_activity = mononow();
 
@@ -404,97 +612,102 @@ static void jam_common_shell_out(struct jambuf *buf, const struct connection *c,
 	jam(buf, "PLUTO_XFRMI_ROUTE='%s' ",  (c->xfrmi != NULL && c->xfrmi->if_id > 0) ? "yes" : "");
 
 	if (address_is_specified(sr->this.host_nexthop)) {
-		jam(buf, "PLUTO_NEXT_HOP='");
+		jam_string(buf, "PLUTO_NEXT_HOP='");
 		jam_address(buf, &sr->this.host_nexthop);
-		jam(buf, "' ");
+		jam_string(buf, "' ");
 	}
 
-	ipstr_buf bme;
-	jam(buf, "PLUTO_ME='%s' ", ipstr(&sr->this.host_addr, &bme));
+	jam_string(buf, "PLUTO_ME='");
+	jam_address(buf, &sr->this.host_addr);
+	jam_string(buf, "' ");
 
-	jam(buf, "PLUTO_MY_ID='");
+	jam_string(buf, "PLUTO_MY_ID='");
 	jam_id_bytes(buf, &sr->this.id, jam_shell_quoted_bytes);
-	jam(buf, "' ");
+	jam_string(buf, "' ");
 
-	jam(buf, "PLUTO_MY_CLIENT='");
+	jam_string(buf, "PLUTO_MY_CLIENT='");
 	jam_selector_subnet(buf, &sr->this.client);
-	jam(buf, "' ");
+	jam_string(buf, "' ");
 
-	jam(buf, "PLUTO_MY_CLIENT_NET='");
+	jam_string(buf, "PLUTO_MY_CLIENT_NET='");
 	ta = selector_prefix(sr->this.client);
 	jam_address(buf, &ta);
-	jam(buf, "' ");
+	jam_string(buf, "' ");
 
-	jam(buf, "PLUTO_MY_CLIENT_MASK='");
+	jam_string(buf, "PLUTO_MY_CLIENT_MASK='");
 	ta = selector_prefix_mask(sr->this.client);
 	jam_address(buf, &ta);
-	jam(buf, "' ");
+	jam_string(buf, "' ");
 
 	if (cidr_is_specified(sr->this.host_vtiip)) {
-		jam(buf, "VTI_IP='");
+		jam_string(buf, "VTI_IP='");
 		jam_cidr(buf, &sr->this.host_vtiip);
-		jam(buf, "' ");
+		jam_string(buf, "' ");
 	}
 
 	if (cidr_is_specified(sr->this.ifaceip)) {
-		jam(buf, "INTERFACE_IP='");
+		jam_string(buf, "INTERFACE_IP='");
 		jam_cidr(buf, &sr->this.ifaceip);
-		jam(buf, "' ");
+		jam_string(buf, "' ");
 	}
 
-	jam(buf, "PLUTO_MY_PORT='%u' ", sr->this.port);
-	jam(buf, "PLUTO_MY_PROTOCOL='%u' ", sr->this.protocol);
+	jam(buf, "PLUTO_MY_PORT='%u' ", sr->this.client.hport);
+	jam(buf, "PLUTO_MY_PROTOCOL='%u' ", sr->this.client.ipproto);
 	jam(buf, "PLUTO_SA_REQID='%u' ", sr->reqid);
 	jam(buf, "PLUTO_SA_TYPE='%s' ", (st == NULL ? "none" :
-					st->st_esp.present ? "ESP" :
-					st->st_ah.present ? "AH" :
-					st->st_ipcomp.present ? "IPCOMP" :
-					"unknown?"));
-	ipstr_buf bpeer;
-	jam(buf, "PLUTO_PEER='%s' ", ipstr(&sr->that.host_addr, &bpeer));
+					 st->st_esp.present ? "ESP" :
+					 st->st_ah.present ? "AH" :
+					 st->st_ipcomp.present ? "IPCOMP" :
+					 "unknown?"));
 
-	jam(buf, "PLUTO_PEER_ID='");
+	jam_string(buf, "PLUTO_PEER='");
+	jam_address(buf, &sr->that.host_addr);
+	jam_string(buf, "' ");
+
+	jam_string(buf, "PLUTO_PEER_ID='");
 	jam_id_bytes(buf, &sr->that.id, jam_shell_quoted_bytes);
-	jam(buf, "' ");
+	jam_string(buf, "' ");
 
 	/* for transport mode, things are complicated */
-	jam(buf, "PLUTO_PEER_CLIENT='");
+	jam_string(buf, "PLUTO_PEER_CLIENT='");
 	if (!LIN(POLICY_TUNNEL, c->policy) && (st != NULL && LHAS(st->hidden_variables.st_nat_traversal, NATED_PEER))) {
-		jam(buf, "%s' ", ipstr(&sr->that.host_addr, &bpeer));
+		/* pexpect(selector_eq_address(sr->that.client, sr->that.host_addr)); */
+		jam_address(buf, &sr->that.host_addr);
+		jam(buf, "/%d", address_type(&sr->this.host_addr)->mask_cnt/*32 or 128*/);
 	} else {
 		jam_selector_subnet(buf, &sr->that.client);
-		jam(buf, "' ");
 	}
+	jam_string(buf, "' ");
 
-	jam(buf, "PLUTO_PEER_CLIENT_NET='");
+	jam_string(buf, "PLUTO_PEER_CLIENT_NET='");
 	if (!LIN(POLICY_TUNNEL, c->policy) && (st != NULL && LHAS(st->hidden_variables.st_nat_traversal, NATED_PEER))) {
-		jam(buf, "%s' ", ipstr(&sr->that.host_addr, &bpeer));
+		jam_address(buf, &sr->that.host_addr);
 	} else {
 		ta = selector_prefix(sr->that.client);
 		jam_address(buf, &ta);
-		jam(buf, "' ");
 	}
+	jam_string(buf, "' ");
 
-	jam(buf, "PLUTO_PEER_CLIENT_MASK='");
+	jam_string(buf, "PLUTO_PEER_CLIENT_MASK='");
 	ta = selector_prefix_mask(sr->that.client);
 	jam_address(buf, &ta);
-	jam(buf, "' ");
+	jam_string(buf, "' ");
 
-	jam(buf, "PLUTO_PEER_PORT='%u' ", sr->that.port);
-	jam(buf, "PLUTO_PEER_PROTOCOL='%u' ", sr->that.protocol);
+	jam(buf, "PLUTO_PEER_PORT='%u' ", sr->that.client.hport);
+	jam(buf, "PLUTO_PEER_PROTOCOL='%u' ", sr->that.client.ipproto);
 
-	jam(buf, "PLUTO_PEER_CA='");
+	jam_string(buf, "PLUTO_PEER_CA='");
 	for (struct pubkey_list *p = pluto_pubkeys; p != NULL; p = p->next) {
 		struct pubkey *key = p->key;
 		int pathlen;	/* value ignored */
 		if (key->type == &pubkey_type_rsa &&
 		    same_id(&sr->that.id, &key->id) &&
-		    trusted_ca_nss(key->issuer, sr->that.ca, &pathlen)) {
+		    trusted_ca_nss(key->issuer, sr->that.host->config->ca, &pathlen)) {
 			jam_dn_or_null(buf, key->issuer, "", jam_shell_quoted_bytes);
 			break;
 		}
 	}
-	jam(buf, "' ");
+	jam_string(buf, "' ");
 
 	jam(buf, "PLUTO_STACK='%s' ", kernel_ops->kern_name);
 
@@ -508,33 +721,30 @@ static void jam_common_shell_out(struct jambuf *buf, const struct connection *c,
 
 	jam(buf, "PLUTO_ADDTIME='%" PRIu64 "' ", st == NULL ? (uint64_t)0 : st->st_esp.add_time);
 
-	jam(buf, "PLUTO_CONN_POLICY='");
-	jam_policy(buf, c->policy);
-	if (NEVER_NEGOTIATE(c->policy)) {
-		jam(buf, "+NEVER_NEGOTIATE");
-	}
-	jam(buf, "' ");
+	jam_string(buf, "PLUTO_CONN_POLICY='");
+	jam_connection_policies(buf, c);
+	jam_string(buf, "' ");
 
-	jam(buf, "PLUTO_CONN_KIND='");
+	jam_string(buf, "PLUTO_CONN_KIND='");
 	jam_enum(buf, &connection_kind_names, c->kind);
-	jam(buf,"' ");
+	jam_string(buf,"' ");
 
 	jam(buf, "PLUTO_CONN_ADDRFAMILY='ipv%d' ", address_type(&sr->this.host_addr)->ip_version);
 	jam(buf, "XAUTH_FAILED=%d ", (st != NULL && st->st_xauth_soft) ? 1 : 0);
 
 	if (st != NULL && st->st_xauth_username[0] != '\0') {
-		jam(buf, "PLUTO_USERNAME='");
+		jam_string(buf, "PLUTO_USERNAME='");
 		jam_clean_xauth_username(buf, st->st_xauth_username, st->st_logger);
-		jam(buf, "' ");
+		jam_string(buf, "' ");
 	}
 
 	if (address_is_specified(sr->this.host_srcip)) {
-		jam(buf, "PLUTO_MY_SOURCEIP='");
+		jam_string(buf, "PLUTO_MY_SOURCEIP='");
 		jam_address(buf, &sr->this.host_srcip);
-		jam(buf, "' ");
+		jam_string(buf, "' ");
 		if (st != NULL)
 			jam(buf, "PLUTO_MOBIKE_EVENT='%s' ",
-					st->st_mobike_del_src_ip ? "yes" : "");
+			    st->st_mobike_del_src_ip ? "yes" : "");
 	}
 
 	jam(buf, "PLUTO_IS_PEER_CISCO='%u' ", c->remotepeertype /* ??? kind of odd printing an enum with %u */);
@@ -578,16 +788,16 @@ static void jam_common_shell_out(struct jambuf *buf, const struct connection *c,
 		if (c->sa_marks.out.val != 0) {
 			/* user configured XFRMI_SET_MARK (a.k.a. output mark) add it */
 			jam(buf, "PLUTO_XFRMI_FWMARK='%" PRIu32 "/%#08" PRIx32 "' ",
-				c->sa_marks.out.val, c->sa_marks.out.mask);
+			    c->sa_marks.out.val, c->sa_marks.out.mask);
 		} else if (address_in_selector_range(sr->that.host_addr, sr->that.client)) {
 			jam(buf, "PLUTO_XFRMI_FWMARK='%" PRIu32 "/0xffffffff' ",
-				c->xfrmi->if_id);
+			    c->xfrmi->if_id);
 		} else {
 			address_buf bpeer;
 			selector_buf peerclient_str;
 			dbg("not adding PLUTO_XFRMI_FWMARK. PLUTO_PEER=%s is not inside PLUTO_PEER_CLIENT=%s",
 			    str_address(&sr->that.host_addr, &bpeer),
-			    str_selector(&sr->that.client, &peerclient_str));
+			    str_selector_subnet_port(&sr->that.client, &peerclient_str));
 			jam(buf, "PLUTO_XFRMI_FWMARK='' ");
 		}
 	}
@@ -596,7 +806,7 @@ static void jam_common_shell_out(struct jambuf *buf, const struct connection *c,
 	jam(buf, "VTI_SHARED='%s' ", bool_str(c->vti_shared));
 
 	if (sr->this.has_cat) {
-		jam(buf, "CAT='YES' ");
+		jam_string(buf, "CAT='YES' ");
 	}
 
 	jam(buf, "SPI_IN=0x%x SPI_OUT=0x%x " /* SPI_IN SPI_OUT */,
@@ -645,11 +855,12 @@ bool do_command(const struct connection *c,
 	 * Support for skipping updown, eg leftupdown=""
 	 * Useful on busy servers that do not need to use updown for anything
 	 */
-	if (sr->this.updown == NULL || streq(sr->this.updown, "%disabled")) {
+	const char *updown = sr->this.config->updown;
+	if (updown == NULL || streq(updown, "%disabled")) {
 		dbg("kernel: skipped updown %s command - disabled per policy", verb);
 		return true;
 	}
-	dbg("kernel: running updown command \"%s\" for verb %s ", sr->this.updown, verb);
+	dbg("kernel: running updown command \"%s\" for verb %s ", updown, verb);
 
 	/*
 	 * Figure out which verb suffix applies.
@@ -693,7 +904,7 @@ bool do_command(const struct connection *c,
 				 "%s",        /* actual script */
 				 verb, verb_suffix,
 				 common_shell_out_str,
-				 sr->this.updown);
+				 updown);
 	if (cmd == NULL) {
 		llog(RC_LOG_SERIOUS, logger,
 			    "%s%s command too long!", verb,
@@ -923,7 +1134,7 @@ static struct kernel_route kernel_route_from_spd(const struct spd_route *spd,
 		break;
 	case ENCAP_MODE_TRANSPORT:
 		remote_client = selector_from_address_protocol_port(spd->that.host_addr,
-								    protocol_by_ipproto(spd->that.protocol),
+								    selector_protocol(spd->that.client),
 								    selector_port(spd->that.client));
 		break;
 	default:
@@ -932,8 +1143,8 @@ static struct kernel_route kernel_route_from_spd(const struct spd_route *spd,
 	selector_buf os, ns;
 	dbg("%s() changing remote selector %s to %s",
 	    __func__,
-	    str_selector(&spd->that.client, &os),
-	    str_selector(&remote_client, &ns));
+	    str_selector_subnet_port(&spd->that.client, &os),
+	    str_selector_subnet_port(&remote_client, &ns));
 
 	struct kernel_route route = {0};
 	struct route_end *local;
@@ -1051,7 +1262,7 @@ static enum routability could_route(struct connection *c, struct logger *logger)
 		policy_buf pb;
 		llog(RC_ROUTE, logger,
 		     "cannot route template policy of %s",
-		     str_policy(c->policy, &pb));
+		     str_connection_policies(c, &pb));
 		return route_impossible;
 	}
 
@@ -1150,7 +1361,7 @@ bool trap_connection(struct connection *c)
 
 	case route_easy:
 	case route_nearconflict:
-		if (c->ike_version == IKEv2 && c->config->sec_label.len > 0) {
+		if (c->config->ike_version == IKEv2 && c->config->sec_label.len > 0) {
 			/*
 			 * IKEv2 security labels are treated
 			 * specially: this allocates and installs a
@@ -1158,7 +1369,7 @@ bool trap_connection(struct connection *c)
 			 * does not (and who knows what else it does).
 			 */
 			dbg("kernel: installing SE trap policy");
-			return install_se_connection_policies(c, c->logger);
+			return install_sec_label_connection_policies(c, c->logger);
 		} else if (c->spd.routing >= RT_ROUTED_TUNNEL) {
 			/*
 			 * RT_ROUTED_TUNNEL is treated specially: we
@@ -1187,55 +1398,6 @@ bool trap_connection(struct connection *c)
 	}
 }
 
-/*
- * Add/replace/delete a shunt eroute.
- *
- * Such an eroute determines the fate of packets without the use
- * of any SAs.  These are defaults, in effect.
- * If a negotiation has not been attempted, use %trap.
- * If negotiation has failed, the choice between %trap/%pass/%drop/%reject
- * is specified in the policy of connection c.
- */
-
-bool shunt_policy(enum kernel_policy_op op,
-		  const struct connection *c,
-		  const struct spd_route *sr,
-		  enum routing_t rt_kind,
-		  const char *what,
-		  struct logger *logger)
-{
-	LSWDBGP(DBG_BASE, buf) {
-		jam(buf, "kernel: %s() %s %s",
-		    __func__, enum_name_short(&kernel_policy_op_names, op), what);
-
-		jam(buf, " ");
-		jam_connection(buf, c);
-
-		jam(buf, " for rt_kind '%s' using",
-		    enum_name(&routing_story, rt_kind));
-
-		jam(buf, " ");
-		jam_selector(buf, &sr->this.client);
-		jam(buf, "-%s->", protocol_by_ipproto(sr->this.protocol)->name);
-		jam_selector(buf, &sr->that.client);
-
-		jam(buf, " sec_label=");
-		if (sr->this.sec_label.len > 0) {
-			jam_sanitized_hunk(buf, sr->this.sec_label);
-			jam(buf, " (this)");
-#if 0
-		} else if (c->config->sec_label.len > 0) {
-			jam_sanitized_hunk(buf, c->config->sec_label);
-			jam(buf, " (config)");
-#endif
-		}
-	}
-
-	bool ok = kernel_ops->shunt_policy(op, c, sr, rt_kind, what, logger);
-	dbg("kernel: %s() returned %s", __func__, bool_str(ok));
-	return ok;
-}
-
 static bool sag_eroute(const struct state *st,
 		       const struct spd_route *sr,
 		       enum kernel_policy_op op,
@@ -1248,13 +1410,13 @@ static bool sag_eroute(const struct state *st,
 	 * outer transformation.
 	 */
 
-	const struct kernel_encap encap = kernel_encap_from_state(st, sr);
+	struct kernel_encap encap = kernel_encap_from_state(st, sr);
 	/* check for no transform at all */
 	passert(encap.outer >= 0);
 
 	uint32_t xfrm_if_id = c->xfrmi != NULL ?  c->xfrmi->if_id : 0;
 
-	pexpect((op & KERNEL_POLICY_DIR_MASK) == KERNEL_POLICY_DIR_OUT);
+	pexpect(op & KERNEL_POLICY_OUTBOUND);
 	struct kernel_route route = kernel_route_from_spd(sr, encap.mode,
 							  ENCAP_DIRECTION_OUTBOUND);
 
@@ -1262,8 +1424,12 @@ static bool sag_eroute(const struct state *st,
 	char why[256];
 	snprintf(why, sizeof(why), "%s() %s", __func__, opname);
 
-	return eroute_connection(op, why, sr, ntohl(SPI_IGNORE), ntohl(SPI_IGNORE),
-				 &route, encap.inner_proto->ipproto, &encap,
+	/* XXX: merge with kernel_encap_from_state()? */
+	encap.host.src = route.src.host_addr;
+	encap.host.dst = route.dst.host_addr;
+
+	return eroute_connection(op, why, sr, SHUNT_UNSET,
+				 &route, &encap,
 				 calculate_sa_prio(c, false), &c->sa_marks,
 				 xfrm_if_id,
 				 HUNK_AS_SHUNK(c->config->sec_label),
@@ -1317,9 +1483,18 @@ void unroute_connection(struct connection *c)
 		if (erouted(cr)) {
 			/* cannot handle a live one */
 			passert(cr != RT_ROUTED_TUNNEL);
-			shunt_policy(KP_DELETE_OUTBOUND, c, sr, RT_UNROUTED,
-				     "unrouting connection",
-				     c->logger);
+			/*
+			 * XXX: note the hack where missing inbound
+			 * policies are ignored.  The connection
+			 * should know if there's an inbound policy,
+			 * in fact the connection shouldn't even have
+			 * inbound policies, just the state.
+			 */
+			bare_policy_op(KP_DELETE_OUTBOUND,
+				       EXPECT_NO_INBOUND,
+				       c, sr, RT_UNROUTED,
+				       "unrouting connection",
+				       c->logger);
 #ifdef IPSEC_CONNECTION_LIMIT
 			num_ipsec_eroute--;
 #endif
@@ -1342,19 +1517,15 @@ void unroute_connection(struct connection *c)
  */
 struct bare_shunt **bare_shunt_ptr(const ip_selector *our_client,
 				   const ip_selector *peer_client,
-				   int transport_proto,
 				   const char *why)
 
 {
+	const struct ip_protocol *transport_proto = protocol_by_ipproto(our_client->ipproto);
+	pexpect(peer_client->ipproto == transport_proto->ipproto);
+
 	selectors_buf sb;
-	dbg("kernel: %s looking for %s (%d)",
-	    why, str_selectors(our_client, peer_client, &sb),
-	    transport_proto);
-#if 0
-	/* XXX: transport_proto is redundant */
-	pexpect(selector_protocol(our_client)->ipproto == (unsigned)transport_proto);
-	pexpect(selector_protocol(peer_client)->ipproto == (unsigned)transport_proto);
-#endif
+	dbg("kernel: %s looking for %s",
+	    why, str_selectors(our_client, peer_client, &sb));
 	for (struct bare_shunt **pp = &bare_shunts; *pp != NULL; pp = &(*pp)->next) {
 		struct bare_shunt *p = *pp;
 		dbg_bare_shunt("comparing", p);
@@ -1406,11 +1577,16 @@ void show_shunt_status(struct show *s)
 		said_buf sat;
 		policy_prio_buf prio;
 
+		/* XXX: hack to preserve output */
+		ip_said said = said_from_address_protocol_spi(selector_type(&bs->our_client)->address.any,
+							      &ip_protocol_internal,
+							      htonl(shunt_policy_spi(bs->shunt_policy)));
+
 		show_comment(s, "%s -%d-> %s => %s %s    %s",
-			     str_selector(&(bs)->our_client, &ourb),
-			     bs->transport_proto,
-			     str_selector(&(bs)->peer_client, &peerb),
-			     str_said(&(bs)->said, &sat),
+			     str_selector_subnet_port(&(bs)->our_client, &ourb),
+			     bs->transport_proto->ipproto,
+			     str_selector_subnet_port(&(bs)->peer_client, &peerb),
+			     str_said(&said, &sat),
 			     str_policy_prio(bs->policy_prio, &prio),
 			     bs->why);
 	}
@@ -1423,24 +1599,24 @@ void show_shunt_status(struct show *s)
  */
 static void clear_narrow_holds(const ip_selector *our_client,
 			       const ip_selector *peer_client,
-			       int transport_proto,
 			       struct logger *logger)
 {
+	const ip_protocol *transport_proto = protocol_by_ipproto(our_client->ipproto);
 	struct bare_shunt *p, **pp;
 
 	for (pp = &bare_shunts; (p = *pp) != NULL; ) {
 		/*
 		 * is p->{local,remote} within {local,remote}.
 		 */
-		if (p->said.spi == htonl(SPI_HOLD) &&
+		if (p->shunt_policy == SHUNT_HOLD &&
 		    transport_proto == p->transport_proto &&
 		    selector_in_selector(p->our_client, *our_client) &&
 		    selector_in_selector(p->peer_client, *peer_client)) {
 			ip_address our_addr = selector_prefix(p->our_client);
 			ip_address peer_addr = selector_prefix(p->peer_client);
 			if (!delete_bare_shunt(&our_addr, &peer_addr,
-					       transport_proto, SPI_HOLD,
-					       /*skip_xfrm_policy_delete?*/false,
+					       transport_proto,
+					       /*skip_policy_delete?*/false,
 					       "clear_narrow_holds() removing clashing narrow hold",
 					       logger)) {
 				/* ??? we could not delete a bare shunt */
@@ -1471,19 +1647,18 @@ static void clear_narrow_holds(const ip_selector *our_client,
 
 bool delete_bare_shunt(const ip_address *src_address,
 		       const ip_address *dst_address,
-		       int transport_proto, ipsec_spi_t cur_shunt_spi,
-		       bool skip_xfrm_policy_delete,
+		       const struct ip_protocol *transport_proto,
+		       bool skip_policy_delete,
 		       const char *why, struct logger *logger)
 {
 	const struct ip_info *afi = address_type(src_address);
 	pexpect(afi == address_type(dst_address));
-	const ip_protocol *protocol = protocol_by_ipproto(transport_proto);
 	/* port? assumed wide? */
-	ip_selector src = selector_from_address_protocol(*src_address, protocol);
-	ip_selector dst = selector_from_address_protocol(*dst_address, protocol);
+	ip_selector src = selector_from_address_protocol(*src_address, transport_proto);
+	ip_selector dst = selector_from_address_protocol(*dst_address, transport_proto);
 
 	bool ok;
-	if (kernel_ops->type == USE_XFRM && skip_xfrm_policy_delete) {
+	if (skip_policy_delete) {
 		selectors_buf sb;
 		llog(RC_LOG, logger, "deleting bare shunt %s from pluto shunt table",
 		     str_selectors_sensitive(&src, &dst, &sb));
@@ -1492,13 +1667,11 @@ bool delete_bare_shunt(const ip_address *src_address,
 		selectors_buf sb;
 		dbg("kernel: deleting bare shunt %s from kernel for %s",
 		    str_selectors(&src, &dst, &sb), why);
-		const ip_address null_host = afi->address.any;
 		/* assume low code logged action */
-		ok = raw_policy(KP_DELETE_OUTBOUND,
-				&null_host, &src, &null_host, &dst,
-				htonl(cur_shunt_spi), htonl(SPI_PASS),
-				transport_proto,
-				ET_INT, esp_transport_proto_info,
+		ok = raw_policy(KP_DELETE_OUTBOUND, THIS_IS_NOT_INBOUND,
+				&src, &dst,
+				SHUNT_PASS,
+				/*encap*/NULL/*no-policy-template*/,
 				deltatime(SHUNT_PATIENCE),
 				0, /* we don't know connection for priority yet */
 				NULL, /* sa_marks */
@@ -1524,7 +1697,7 @@ bool delete_bare_shunt(const ip_address *src_address,
 	 * There is no kernel-acquire shunt to remove.
 	 */
 
-	struct bare_shunt **bs_pp = bare_shunt_ptr(&src, &dst, transport_proto, why);
+	struct bare_shunt **bs_pp = bare_shunt_ptr(&src, &dst, why);
 	if (bs_pp == NULL) {
 		selectors_buf sb;
 		llog(RC_LOG, logger,
@@ -1537,7 +1710,7 @@ bool delete_bare_shunt(const ip_address *src_address,
 	return ok;
 }
 
-bool install_se_connection_policies(struct connection *c, struct logger *logger)
+bool install_sec_label_connection_policies(struct connection *c, struct logger *logger)
 {
 	connection_buf cb;
 	dbg("kernel: %s() "PRI_CO" "PRI_CO" "PRI_CONNECTION" routed %s sec_label="PRI_SHUNK,
@@ -1546,7 +1719,7 @@ bool install_se_connection_policies(struct connection *c, struct logger *logger)
 	    enum_name(&routing_story, c->spd.routing),
 	    pri_shunk(c->config->sec_label));
 
-	if (!pexpect(c->ike_version == IKEv2) ||
+	if (!pexpect(c->config->ike_version == IKEv2) ||
 	    !pexpect(c->config->sec_label.len > 0) ||
 	    !pexpect(c->kind == CK_TEMPLATE)) {
 		return false;
@@ -1558,8 +1731,8 @@ bool install_se_connection_policies(struct connection *c, struct logger *logger)
 	}
 
 	enum encap_mode mode = (c->policy & POLICY_TUNNEL) ? ENCAP_MODE_TUNNEL : ENCAP_MODE_TRANSPORT;
-	const struct kernel_encap encap = kernel_encap_from_spd(c->policy, &c->spd, mode);
-	if (encap.outer < 0) {
+	const struct kernel_encap proto_encap = kernel_encap_from_spd(c->policy, &c->spd, mode);
+	if (proto_encap.outer < 0) {
 		/* XXX: log? */
 		return false;
 	}
@@ -1574,12 +1747,14 @@ bool install_se_connection_policies(struct connection *c, struct logger *logger)
 		bool inbound = (i == 1);
 		struct end *src = inbound ? &c->spd.that : &c->spd.this;
 		struct end *dst = inbound ? &c->spd.this : &c->spd.that;
+		/* XXX: merge into kernel_encap_from_spd() ? */
+		struct kernel_encap encap = proto_encap;
+		encap.host.src = src->host_addr;
+		encap.host.dst = dst->host_addr;
 		if (!raw_policy(inbound ? KP_ADD_INBOUND : KP_ADD_OUTBOUND,
-				/*src*/&src->host_addr, &src->client,
-				/*dst*/&dst->host_addr, &dst->client,
-				/*ignored?old/new*/htonl(SPI_PASS), ntohl(SPI_PASS),
-				/*transport_proto*/c->spd.this.protocol,
-				/*esatype*/encap.inner_proto->ipproto,
+				inbound ? REPORT_NO_INBOUND : THIS_IS_NOT_INBOUND,
+				&src->client, &dst->client,
+				SHUNT_UNSET,
 				/*encap*/&encap,
 				/*use_lifetime*/deltatime(0),
 				/*sa_priority*/priority,
@@ -1600,13 +1775,10 @@ bool install_se_connection_policies(struct connection *c, struct logger *logger)
 				 */
 				dbg("pulling previously installed outbound policy");
 				pexpect(i > 0);
-				raw_policy(KP_DELETE_OUTBOUND,
-					   /*src*/&c->spd.this.host_addr, &c->spd.this.client,
-					   /*dst*/&c->spd.that.host_addr, &c->spd.that.client,
-					   /*ignored?old/new*/htonl(SPI_PASS), ntohl(SPI_PASS),
-					   /*transport_proto*/c->spd.this.protocol,
-					   /*esatype*/encap.inner_proto->ipproto,
-					   /*encap*/&encap,
+				raw_policy(KP_DELETE_OUTBOUND, THIS_IS_NOT_INBOUND,
+					   &c->spd.this.client, &c->spd.that.client,
+					   SHUNT_UNSET,
+					   /*encap*/NULL/*no-policy-template*/,
 					   /*use_lifetime*/deltatime(0),
 					   /*sa_priority*/priority,
 					   /*sa_marks*/NULL,
@@ -1637,12 +1809,10 @@ bool install_se_connection_policies(struct connection *c, struct logger *logger)
 			struct end *dst = inbound ? &c->spd.this : &c->spd.that;
 			/* ignore result */
 			raw_policy(inbound ? KP_DELETE_INBOUND : KP_DELETE_OUTBOUND,
-				   /*src*/&src->host_addr, &src->client,
-				   /*dst*/&dst->host_addr, &dst->client,
-				   /*ignored?old/new*/htonl(SPI_PASS), ntohl(SPI_PASS),
-				   /*transport_proto*/c->spd.this.protocol,
-				   /*esatype*/encap.inner_proto->ipproto,
-				   /*encap*/&encap,
+				   inbound ? REPORT_NO_INBOUND : THIS_IS_NOT_INBOUND,
+				   &src->client, &dst->client,
+				   SHUNT_PASS,
+				   /*encap*/NULL/*no-policy-template*/,
 				   /*use_lifetime*/deltatime(0),
 				   /*sa_priority*/priority,
 				   /*sa_marks*/NULL,
@@ -1661,10 +1831,8 @@ bool install_se_connection_policies(struct connection *c, struct logger *logger)
 
 bool eroute_connection(enum kernel_policy_op op, const char *opname,
 		       const struct spd_route *sr,
-		       ipsec_spi_t cur_spi,
-		       ipsec_spi_t new_spi,
+		       enum shunt_policy shunt_policy,
 		       const struct kernel_route *route,
-		       enum eroute_type esatype,
 		       const struct kernel_encap *encap,
 		       uint32_t sa_priority,
 		       const struct sa_marks *sa_marks,
@@ -1674,13 +1842,9 @@ bool eroute_connection(enum kernel_policy_op op, const char *opname,
 {
 	if (sr->this.has_cat) {
 		ip_selector client = selector_from_address(sr->this.host_addr);
-		bool t = raw_policy(op,
-				    &route->src.host_addr, &client,
-				    &route->dst.host_addr, &route->dst.client,
-				    cur_spi,
-				    new_spi,
-				    sr->this.protocol,
-				    esatype,
+		bool t = raw_policy(op, THIS_IS_NOT_INBOUND,
+				    &client, &route->dst.client,
+				    shunt_policy,
 				    encap,
 				    deltatime(0),
 				    sa_priority, sa_marks,
@@ -1696,13 +1860,9 @@ bool eroute_connection(enum kernel_policy_op op, const char *opname,
 		dbg("kernel: %s CAT extra route added return=%d", __func__, t);
 	}
 
-	return raw_policy(op,
-			  &route->src.host_addr, &route->src.client,
-			  &route->dst.host_addr, &route->dst.client,
-			  cur_spi,
-			  new_spi,
-			  sr->this.protocol,
-			  esatype,
+	return raw_policy(op, THIS_IS_NOT_INBOUND,
+			  &route->src.client, &route->dst.client,
+			  shunt_policy,
 			  encap,
 			  deltatime(0),
 			  sa_priority, sa_marks,
@@ -1712,11 +1872,11 @@ bool eroute_connection(enum kernel_policy_op op, const char *opname,
 			  "%s() %s", __func__, opname);
 }
 
-/* assign a bare hold or pass to a connection */
+/* install a bare hold or pass policy to a connection */
 bool assign_holdpass(const struct connection *c,
 		     struct spd_route *sr,
-		     int transport_proto, ipsec_spi_t negotiation_shunt,
-		     const ip_address *src, const ip_address *dst)
+		     enum shunt_policy negotiation_shunt,
+		     const ip_packet *packet)
 {
 	/*
 	 * either the automatically installed %hold eroute is broad enough
@@ -1751,7 +1911,7 @@ bool assign_holdpass(const struct connection *c,
 		 * no longer be bare so we must ditch it from the bare table
 		 */
 		struct bare_shunt **old = bare_shunt_ptr(&sr->this.client, &sr->that.client,
-							 sr->this.protocol, "assign_holdpass");
+							 "assign_holdpass");
 
 		if (old == NULL) {
 			/* ??? should this happen?  It does. */
@@ -1785,7 +1945,7 @@ bool assign_holdpass(const struct connection *c,
 				reason = "assign_holdpass() add broad %pass or %hold";
 			}
 
-			pexpect((op & KERNEL_POLICY_DIR_MASK) == KERNEL_POLICY_DIR_OUT);
+			pexpect(op & KERNEL_POLICY_OUTBOUND);
 			struct kernel_route route = kernel_route_from_spd(sr,
 									  ENCAP_MODE_TRANSPORT,
 									  ENCAP_DIRECTION_OUTBOUND);
@@ -1798,12 +1958,13 @@ bool assign_holdpass(const struct connection *c,
 			 */
 			route.dst.host_addr = address_type(&route.dst.host_addr)->address.any;
 
-			if (eroute_connection(op, reason,
-					      sr,
-					      htonl(SPI_HOLD), /* kernel induced */
-					      htonl(negotiation_shunt),
-					      &route, ET_INT,
-					      esp_transport_proto_info,
+			struct kernel_encap encap = proto_encap_transport_esp;
+			/* XXX: merge with kernel_encap_from_state()? */
+			encap.host.src = route.src.host_addr;
+			encap.host.dst = route.dst.host_addr;
+
+			if (eroute_connection(op, reason, sr, negotiation_shunt,
+					      &route, /*encap*/&encap,
 					      calculate_sa_prio(c, false),
 					      NULL, 0 /* xfrm_if_id */,
 					      HUNK_AS_SHUNK(c->config->sec_label),
@@ -1817,12 +1978,14 @@ bool assign_holdpass(const struct connection *c,
 			}
 		}
 
-		if (!delete_bare_shunt(src, dst,
-				       transport_proto,
-				       (c->policy & POLICY_NEGO_PASS) ? SPI_PASS : SPI_HOLD,
-				       /*skip_xfrm_policy_delete?*/false,
-				       ((c->policy & POLICY_NEGO_PASS) ? "delete narrow %pass" :
-					"assign_holdpass() delete narrow %hold"),
+		ip_address src_host_addr = packet_src_address(*packet);
+		ip_address dst_host_addr = packet_dst_address(*packet);
+
+		if (!delete_bare_shunt(&src_host_addr, &dst_host_addr,
+				       packet->protocol,
+				       /*skip_policy_delete?*/false,
+				       (c->config->negotiation_shunt == SHUNT_PASS ? "delete narrow %pass" :
+				       "assign_holdpass() delete narrow %hold"),
 				       c->logger)) {
 			dbg("kernel: assign_holdpass() delete_bare_shunt() succeeded");
 		} else {
@@ -1837,31 +2000,23 @@ bool assign_holdpass(const struct connection *c,
 }
 
 /* compute a (host-order!) SPI to implement the policy in connection c */
-enum policy_spi shunt_policy_spi(const struct connection *c, bool prospective)
+enum policy_spi shunt_policy_spi(enum shunt_policy sp)
 {
-	if (prospective) {
-		/* note: these are in host order :-( */
-		static const ipsec_spi_t shunt_spi[SHUNT_POLICY_ROOF] = {
-			[SHUNT_DEFAULT] = SPI_TRAP,      /* --initiateontraffic */
-			[SHUNT_PASS] = SPI_PASS,         /* --pass */
-			[SHUNT_DROP] = SPI_DROP,         /* --drop */
-			[SHUNT_REJECT] = SPI_REJECT,     /* --reject */
-		};
-		enum shunt_policy sp = (c->policy & POLICY_SHUNT_MASK) >> POLICY_SHUNT_SHIFT;
-		passert(sp < elemsof(shunt_spi));
-		return shunt_spi[sp];
-	} else {
-		/* note: these are in host order :-( */
-		static const ipsec_spi_t fail_spi[SHUNT_POLICY_ROOF] = {
-			[SHUNT_DEFAULT] = 0,             /* --none*/
-			[SHUNT_PASS] = SPI_PASS,         /* --failpass */
-			[SHUNT_DROP] = SPI_DROP,         /* --faildrop */
-			[SHUNT_REJECT] = SPI_REJECT,     /* --failreject */
-		};
-		enum shunt_policy sp = (c->policy & POLICY_FAIL_MASK) >> POLICY_FAIL_SHIFT;
-		passert(sp < elemsof(fail_spi));
-		return fail_spi[sp];
+	/* note: these are in host order :-( */
+	if (!pexpect(sp != SHUNT_UNSET)) {
+		return SPI_NONE;
 	}
+
+	static const enum policy_spi shunt_spi[SHUNT_POLICY_ROOF] = {
+		[SHUNT_NONE] = SPI_NONE,	/* --none */
+		[SHUNT_HOLD] = SPI_HOLD,	/* --negotiationshunt=hold */
+		[SHUNT_TRAP] = SPI_TRAP,	/* --initiateontraffic */
+		[SHUNT_PASS] = SPI_PASS,	/* --pass */
+		[SHUNT_DROP] = SPI_DROP,	/* --drop */
+		[SHUNT_REJECT] = SPI_REJECT,	/* --reject */
+	};
+	passert(sp < elemsof(shunt_spi));
+	return shunt_spi[sp];
 }
 
 bool del_spi(ipsec_spi_t spi, const struct ip_protocol *proto,
@@ -1890,14 +2045,14 @@ bool del_spi(ipsec_spi_t spi, const struct ip_protocol *proto,
 static void setup_esp_nic_offload(struct kernel_sa *sa, struct connection *c,
 		bool *nic_offload_fallback)
 {
-	if (c->nic_offload == yna_no ||
+	if (c->config->nic_offload == yna_no ||
 	    c->interface == NULL || c->interface->ip_dev == NULL ||
 	    c->interface->ip_dev->id_rname == NULL) {
 		dbg("kernel: NIC esp-hw-offload disabled for connection '%s'", c->name);
 		return;
 	}
 
-	if (c->nic_offload == yna_auto) {
+	if (c->config->nic_offload == yna_auto) {
 		if (!c->interface->ip_dev->id_nic_offload) {
 			dbg("kernel: NIC esp-hw-offload not for connection '%s' not available on interface %s",
 				c->name, c->interface->ip_dev->id_rname);
@@ -1919,10 +2074,6 @@ static bool setup_half_ipsec_sa(struct state *st, bool inbound)
 
 	struct connection *c = st->st_connection;
 	bool replace = inbound && (kernel_ops->get_spi != NULL);
-	bool outgoing_ref_set = false;
-	bool incoming_ref_set = false;
-	IPsecSAref_t ref_peer = st->st_ref_peer;
-	IPsecSAref_t new_ref_peer = IPSEC_SAREF_NULL;
 	bool nic_offload_fallback = false;
 
 	/* SPIs, saved for spigrouping or undoing, if necessary */
@@ -1938,12 +2089,12 @@ static bool setup_half_ipsec_sa(struct state *st, bool inbound)
 	 * Construct the policy encapsulation rules; it determines
 	 * tunnel mode as a side effect.
 	 */
-	struct kernel_encap encap = kernel_encap_from_state(st, &c->spd);
-	if (!pexpect(encap.outer >= 0)) {
+	struct kernel_encap proto_encap = kernel_encap_from_state(st, &c->spd);
+	if (!pexpect(proto_encap.outer >= 0)) {
 		return false;
 	}
 
-	struct kernel_route route = kernel_route_from_spd(&c->spd, encap.mode,
+	struct kernel_route route = kernel_route_from_spd(&c->spd, proto_encap.mode,
 							  inbound ? ENCAP_DIRECTION_INBOUND : ENCAP_DIRECTION_OUTBOUND);
 
 	const struct kernel_sa said_boilerplate = {
@@ -1952,10 +2103,9 @@ static bool setup_half_ipsec_sa(struct state *st, bool inbound)
 		.src.client = &route.src.client,
 		.dst.client = &route.dst.client,
 		.inbound = inbound,
-		.tunnel = (encap.mode == ENCAP_MODE_TUNNEL),
-		.transport_proto = c->spd.this.protocol,
+		.tunnel = (proto_encap.mode == ENCAP_MODE_TUNNEL),
+		.transport_proto = c->spd.this.client.ipproto,
 		.sa_lifetime = c->sa_ipsec_life_seconds,
-		.outif = -1,
 		.sec_label = (st->st_v1_seen_sec_label.len > 0 ? st->st_v1_seen_sec_label :
 			      st->st_v1_acquired_sec_label.len > 0 ? st->st_v1_acquired_sec_label :
 			      c->spd.this.sec_label /* assume connection outlive their kernel_sa's */),
@@ -1966,13 +2116,13 @@ static bool setup_half_ipsec_sa(struct state *st, bool inbound)
 	dbg("kernel: %s() %s %s-%s->[%s=%s=>%s]-%s->%s sec_label="PRI_SHUNK"%s",
 	    __func__,
 	    said_boilerplate.inbound ? "inbound" : "outbound",
-	    str_selector(said_boilerplate.src.client, &scb),
+	    str_selector_subnet_port(said_boilerplate.src.client, &scb),
 	    protocol_by_ipproto(said_boilerplate.transport_proto)->name,
 	    str_address(said_boilerplate.src.address, &sab),
-	    encap.inner_proto->name,
+	    proto_encap.inner_proto->name,
 	    str_address(said_boilerplate.dst.address, &dab),
 	    protocol_by_ipproto(said_boilerplate.transport_proto)->name,
-	    str_selector(said_boilerplate.dst.client, &dcb),
+	    str_selector_subnet_port(said_boilerplate.dst.client, &dcb),
 	    /* see above */
 	    pri_shunk(said_boilerplate.sec_label),
 	    (st->st_v1_seen_sec_label.len > 0 ? " (IKEv1 seen)" :
@@ -1995,36 +2145,9 @@ static bool setup_half_ipsec_sa(struct state *st, bool inbound)
 		said_next->story = said_str(route.dst.host_addr, &ip_protocol_comp,
 					    ipcomp_spi, &text_ipcomp);
 
-		if (inbound) {
-			/*
-			 * set corresponding outbound SA. We can do this on
-			 * each SA in the bundle without harm.
-			 */
-			said_next->ref_peer = ref_peer;
-		} else if (!outgoing_ref_set) {
-			/* on outbound, pick up the SAref if not already done */
-			said_next->ref    = ref_peer;
-			outgoing_ref_set  = true;
-		}
-
 		if (!kernel_ops_add_sa(said_next, replace, st->st_logger)) {
 			log_state(RC_LOG, st, "add_sa ipcomp failed");
 			goto fail;
-		}
-
-		/*
-		 * SA refs will have been allocated for this SA.
-		 * The inner most one is interesting for the outgoing SA,
-		 * since we refer to it in the policy that we instantiate.
-		 */
-		if (new_ref_peer == IPSEC_SAREF_NULL && !inbound) {
-			new_ref_peer = said_next->ref;
-			if (kernel_ops->type != USE_XFRM && new_ref_peer == IPSEC_SAREF_NULL)
-				new_ref_peer = IPSEC_SAREF_NA;
-		}
-		if (!incoming_ref_set && inbound) {
-			st->st_ref = said_next->ref;
-			incoming_ref_set = true;
 		}
 		said_next++;
 	}
@@ -2044,8 +2167,8 @@ static bool setup_half_ipsec_sa(struct state *st, bool inbound)
 		ip_address natt_oa;
 
 		if (st->hidden_variables.st_nat_traversal & NAT_T_DETECTED ||
-		    st->st_interface->protocol == &ip_protocol_tcp) {
-			encap_type = st->st_interface->protocol->encap_esp;
+		    st->st_interface->io->protocol == &ip_protocol_tcp) {
+			encap_type = st->st_interface->io->protocol->encap_esp;
 			if (inbound) {
 				encap_sport = endpoint_hport(st->st_remote_endpoint);
 				encap_dport = endpoint_hport(st->st_interface->local_endpoint);
@@ -2205,17 +2328,6 @@ static bool setup_half_ipsec_sa(struct state *st, bool inbound)
 				 said_next->authkeylen);
 		}
 
-		if (inbound) {
-			/*
-			 * set corresponding outbound SA. We can do this on
-			 * each SA in the bundle without harm.
-			 */
-			said_next->ref_peer = ref_peer;
-		} else if (!outgoing_ref_set) {
-			/* on outbound, pick up the SAref if not already done */
-			said_next->ref = ref_peer;
-			outgoing_ref_set = true;
-		}
 		setup_esp_nic_offload(said_next, c, &nic_offload_fallback);
 
 		bool ret = kernel_ops_add_sa(said_next, replace, st->st_logger);
@@ -2234,20 +2346,6 @@ static bool setup_half_ipsec_sa(struct state *st, bool inbound)
 		if (!ret)
 			goto fail;
 
-		/*
-		 * SA refs will have been allocated for this SA.
-		 * The inner most one is interesting for the outgoing SA,
-		 * since we refer to it in the policy that we instantiate.
-		 */
-		if (new_ref_peer == IPSEC_SAREF_NULL && !inbound) {
-			new_ref_peer = said_next->ref;
-			if (kernel_ops->type != USE_XFRM && new_ref_peer == IPSEC_SAREF_NULL)
-				new_ref_peer = IPSEC_SAREF_NA;
-		}
-		if (!incoming_ref_set && inbound) {
-			st->st_ref = said_next->ref;
-			incoming_ref_set = true;
-		}
 		said_next++;
 	}
 
@@ -2295,18 +2393,6 @@ static bool setup_half_ipsec_sa(struct state *st, bool inbound)
 				 said_next->authkeylen);
 		}
 
-		if (inbound) {
-			/*
-			 * set corresponding outbound SA. We can do this on
-			 * each SA in the bundle without harm.
-			 */
-			said_next->ref_peer = ref_peer;
-		} else if (!outgoing_ref_set) {
-			/* on outbound, pick up the SAref if not already done */
-			said_next->ref = ref_peer;
-			outgoing_ref_set = true;	/* outgoing_ref_set not subsequently used */
-		}
-
 		if (!kernel_ops_add_sa(said_next, replace, st->st_logger)) {
 			/* scrub key from memory */
 			memset(said_next->authkey, 0, said_next->authkeylen);
@@ -2315,20 +2401,6 @@ static bool setup_half_ipsec_sa(struct state *st, bool inbound)
 		/* scrub key from memory */
 		memset(said_next->authkey, 0, said_next->authkeylen);
 
-		/*
-		 * SA refs will have been allocated for this SA.
-		 * The inner most one is interesting for the outgoing SA,
-		 * since we refer to it in the policy that we instantiate.
-		 */
-		if (new_ref_peer == IPSEC_SAREF_NULL && !inbound) {
-			new_ref_peer = said_next->ref;
-			if (kernel_ops->type != USE_XFRM && new_ref_peer == IPSEC_SAREF_NULL)
-				new_ref_peer = IPSEC_SAREF_NA;
-		}
-		if (!incoming_ref_set && inbound) {
-			st->st_ref = said_next->ref;
-			incoming_ref_set = true;	/* incoming_ref_set not subsequently used */
-		}
 		said_next++;
 	}
 
@@ -2342,10 +2414,10 @@ static bool setup_half_ipsec_sa(struct state *st, bool inbound)
 	 */
 	dbg("kernel: %s() is thinking about installing inbound eroute? inbound=%d owner=#%lu %s",
 	    __func__, inbound, c->spd.eroute_owner,
-	    encap_mode_name(encap.mode));
+	    encap_mode_name(proto_encap.mode));
 	if (inbound &&
 	    c->spd.eroute_owner == SOS_NOBODY &&
-	    (c->config->sec_label.len == 0 || c->ike_version == IKEv1)) {
+	    (c->config->sec_label.len == 0 || c->config->ike_version == IKEv1)) {
 		dbg("kernel: %s() is installing inbound eroute", __func__);
 		uint32_t xfrm_if_id = c->xfrmi != NULL ?
 			c->xfrmi->if_id : 0;
@@ -2360,14 +2432,13 @@ static bool setup_half_ipsec_sa(struct state *st, bool inbound)
 		 * already indicating that the parameters are going to
 		 * need reversing ...
 		 */
-		if (!raw_policy(KP_ADD_INBOUND,
-				&route.src.host_addr,	/* src_host */
+		struct kernel_encap encap = proto_encap;
+		encap.host.src = route.src.host_addr;	/* src_host */
+		encap.host.dst = route.dst.host_addr;	/* dst_host */
+		if (!raw_policy(KP_ADD_INBOUND, REPORT_NO_INBOUND,
 				&route.src.client,	/* src_client */
-				&route.dst.host_addr,	/* dst_host */
 				&route.dst.client,	/* dst_client */
-				/*old*/htonl(SPI_IGNORE), /*new*/htonl(SPI_IGNORE),
-				c->spd.this.protocol,	/* transport_proto */
-				encap.inner_proto->ipproto,	/* esatype */
+				SHUNT_UNSET,
 				&encap,			/* " */
 				deltatime(0),		/* lifetime */
 				calculate_sa_prio(c, false),	/* priority */
@@ -2396,9 +2467,8 @@ static bool setup_half_ipsec_sa(struct state *st, bool inbound)
 		 * the grouping would be ipip:esp, esp:ah.
 		 */
 		for (s = said; s < said_next - 1; s++) {
-			dbg("kernel: grouping %s (ref=%u) and %s (ref=%u)",
-			    s[0].story, s[0].ref,
-			    s[1].story, s[1].ref);
+			dbg("kernel: grouping %s and %s",
+			    s[0].story, s[1].story);
 			if (!kernel_ops->grp_sa(s + 1, s)) {
 				log_state(RC_LOG, st, "grp_sa failed");
 				goto fail;
@@ -2406,9 +2476,6 @@ static bool setup_half_ipsec_sa(struct state *st, bool inbound)
 		}
 		/* could update said, but it will not be used */
 	}
-
-	if (new_ref_peer != IPSEC_SAREF_NULL)
-		st->st_ref_peer = new_ref_peer;
 
 	/* if the impaired is set, pretend this fails */
 	if (impair.sa_creation) {
@@ -2475,7 +2542,8 @@ static unsigned append_teardown(struct dead_spi *dead, bool inbound,
 	return 0;
 }
 
-static bool teardown_half_ipsec_sa(struct state *st, bool inbound)
+static bool teardown_half_ipsec_sa(struct state *st, bool inbound,
+				   enum what_about_inbound what_about_inbound)
 {
 	/* Delete any AH, ESP, and IP in IP SPIs. */
 
@@ -2498,16 +2566,11 @@ static bool teardown_half_ipsec_sa(struct state *st, bool inbound)
 
 	/* ??? CLANG 3.5 thinks that c might be NULL */
 	if (inbound && c->spd.eroute_owner == SOS_NOBODY &&
-	    !raw_policy(KP_DELETE_INBOUND,
-			&effective_remote_address,
+	    !raw_policy(KP_DELETE_INBOUND, what_about_inbound,
 			&c->spd.that.client,
-			&c->spd.this.host_addr,
 			&c->spd.this.client,
-			htonl(SPI_IGNORE), htonl(SPI_IGNORE),
-			c->spd.this.protocol,
-			c->ipsec_mode == ENCAPSULATION_MODE_TRANSPORT ?
-			ET_ESP : ET_UNSPEC,
-			esp_transport_proto_info,
+			SHUNT_UNSET,
+			/*encap*/NULL/*no-policy-template*/,
 			deltatime(0),
 			calculate_sa_prio(c, false),
 			&c->sa_marks,
@@ -2550,13 +2613,8 @@ static bool teardown_half_ipsec_sa(struct state *st, bool inbound)
 	return result;
 }
 
-static event_callback_routine kernel_process_msg_cb;
-
-static void kernel_process_msg_cb(evutil_socket_t fd,
-				  const short event UNUSED,
-				  void *arg)
+static void kernel_process_msg_cb(int fd, void *arg, struct logger *logger)
 {
-	struct logger logger[1] = { GLOBAL_LOGGER(null_fd), }; /* event-handler */
 	const struct kernel_ops *kernel_ops = arg;
 
 	dbg("kernel: %s process netlink message", __func__);
@@ -2574,14 +2632,17 @@ static void kernel_process_queue_cb(struct logger *unused_logger UNUSED)
 	}
 }
 
-const struct kernel_ops *kernel_ops =
-#ifdef XFRM_SUPPORT
-	&xfrm_kernel_ops
+const struct kernel_ops *const kernel_stacks[] = {
+#ifdef KERNEL_XFRM
+	&xfrm_kernel_ops,
 #endif
-#ifdef BSD_KAME
-	&bsdkame_kernel_ops
+#ifdef KERNEL_BSDKAME
+	&bsdkame_kernel_ops,
 #endif
-	;
+	NULL,
+};
+
+const struct kernel_ops *kernel_ops = NULL/*kernel_stacks[0]*/;
 
 deltatime_t bare_shunt_interval = DELTATIME_INIT(SHUNT_SCAN_INTERVAL);
 
@@ -2616,12 +2677,12 @@ void init_kernel(struct logger *logger)
 
 	if (kernel_ops->async_fdp != NULL)
 		/* Note: kernel_ops is const but pluto_event_add cannot know that */
-		add_fd_read_event_handler(*kernel_ops->async_fdp, kernel_process_msg_cb,
-				  (void *)kernel_ops, "KERNEL_XRM_FD");
+		add_fd_read_listener(*kernel_ops->async_fdp, "KERNEL_XRM_FD",
+				     kernel_process_msg_cb, (void*)kernel_ops);
 
 	if (kernel_ops->route_fdp != NULL && *kernel_ops->route_fdp > NULL_FD) {
-		add_fd_read_event_handler(*kernel_ops->route_fdp, kernel_process_msg_cb,
-					  (void *)kernel_ops, "KERNEL_ROUTE_FD");
+		add_fd_read_listener(*kernel_ops->route_fdp, "KERNEL_ROUTE_FD",
+				     kernel_process_msg_cb, (void*)kernel_ops);
 	}
 
 	if (kernel_ops->process_queue != NULL) {
@@ -2642,34 +2703,6 @@ void show_kernel_interface(struct show *s)
 	if (kernel_ops != NULL) {
 		show_comment(s, "using kernel interface: %s",
 			     kernel_ops->kern_name);
-	}
-}
-
-/*
- * see if the attached connection refers to an older state.
- * if it does, then initiate this state with the appropriate outgoing
- * references, such that we won't break any userland applications
- * that are using the conn with REFINFO.
- */
-static void look_for_replacement_state(struct state *st)
-{
-	struct connection *c = st->st_connection;
-	struct state *ost = state_with_serialno(c->newest_ipsec_sa);
-
-	if (DBGP(DBG_BASE)) {
-		DBG_log("checking if this is a replacement state");
-		DBG_log("  st=%p ost=%p st->serialno=#%lu ost->serialno=#%lu",
-			st, ost, st->st_serialno,
-			ost == NULL ? 0 : ost->st_serialno);
-	}
-
-	if (ost != NULL && ost != st && ost->st_serialno != st->st_serialno) {
-		/*
-		 * then there is an old state associated, and it is
-		 * different then the new one.
-		 */
-		dbg("kernel: keeping ref_peer=%" PRIu32 " during rekey", ost->st_ref_peer);
-		st->st_ref_peer = ost->st_ref_peer;
 	}
 }
 
@@ -2727,9 +2760,9 @@ bool install_inbound_ipsec_sa(struct state *st)
 				  pri_connection(o, &cib),
 				  str_address_sensitive(&o->spd.that.host_addr, &b));
 			if (o->kind == CK_INSTANCE) {
-				delete_connection(&o, /*relations?*/false);
+				delete_connection(&o);
 			} else {
-				release_connection(o, /*relations?*/false);
+				release_connection(o);
 			}
 		}
 	}
@@ -2754,23 +2787,19 @@ bool install_inbound_ipsec_sa(struct state *st)
 		return false;
 	}
 
-	look_for_replacement_state(st);
-
 	/*
 	 * we now have to set up the outgoing SA first, so that
 	 * we can refer to it in the incoming SA.
 	 */
-	if (st->st_ref_peer == IPSEC_SAREF_NULL && !st->st_outbound_done) {
-		dbg("kernel: installing outgoing SA now as ref_peer=%u", st->st_ref_peer);
+	if (!st->st_outbound_done) {
+		dbg("kernel: installing outgoing SA now");
 		if (!setup_half_ipsec_sa(st, false)) {
-			DBG_log("failed to install outgoing SA: %u",
-				st->st_ref_peer);
+			dbg("failed to install outgoing SA");
 			return false;
 		}
 
 		st->st_outbound_done = true;
 	}
-	dbg("kernel: outgoing SA has ref_peer=%u", st->st_ref_peer);
 
 	/* (attempt to) actually set up the SAs */
 
@@ -2790,22 +2819,7 @@ bool route_and_eroute(struct connection *c,
 	selectors_buf sb;
 	dbg("kernel: route_and_eroute() for %s; proto %d, and source port %d dest port %d sec_label",
 	    str_selectors(&sr->this.client, &sr->that.client, &sb),
-	    sr->this.protocol, sr->this.port, sr->that.port);
-#if 0
-	/* XXX: apparently not so */
-	pexpect(sr->this.client.addr.ipproto == sr->this.protocol);
-	pexpect(sr->that.client.addr.ipproto == sr->that.protocol);
-	pexpect(sr->this.client.addr.hport == sr->this.port);
-	pexpect(sr->that.client.addr.hport == sr->that.port);
-#endif
-
-	/* XXX: ... so make it so */
-	update_selector_hport(&sr->this.client, sr->this.port);
-	update_selector_hport(&sr->that.client, sr->that.port);
-#if 0
-	sr->this.client.addr.ipproto = sr->this.protocol;
-	sr->that.client.addr.ipproto = sr->that.protocol;
-#endif
+	    sr->this.client.ipproto, sr->this.client.hport, sr->that.client.hport);
 
 	struct spd_route *esr, *rosr;
 	struct connection *ero;
@@ -2827,7 +2841,6 @@ bool route_and_eroute(struct connection *c,
 	/* but port set is sr->this.port and sr.that.port ! */
 	struct bare_shunt **bspp = ((ero == NULL) ? bare_shunt_ptr(&sr->this.client,
 								   &sr->that.client,
-								   sr->this.protocol,
 								   "route and eroute") :
 				    NULL);
 
@@ -2845,10 +2858,11 @@ bool route_and_eroute(struct connection *c,
 		dbg("kernel: we are replacing an eroute");
 		/* if no state provided, then install a shunt for later */
 		if (st == NULL) {
-			eroute_installed = shunt_policy(KP_REPLACE_OUTBOUND, c, sr,
-							RT_ROUTED_PROSPECTIVE,
-							"route_and_eroute() replace shunt",
-							logger);
+			eroute_installed = bare_policy_op(KP_REPLACE_OUTBOUND,
+							  THIS_IS_NOT_INBOUND,
+							  c, sr, RT_ROUTED_PROSPECTIVE,
+							  "route_and_eroute() replace shunt",
+							  logger);
 		} else {
 			eroute_installed = sag_eroute(st, sr, KP_REPLACE_OUTBOUND,
 						      "route_and_eroute() replace sag");
@@ -2869,10 +2883,11 @@ bool route_and_eroute(struct connection *c,
 
 		/* if no state provided, then install a shunt for later */
 		if (st == NULL) {
-			eroute_installed = shunt_policy(KP_ADD_OUTBOUND, c, sr,
-							RT_ROUTED_PROSPECTIVE,
-							"route_and_eroute() add",
-							logger);
+			eroute_installed = bare_policy_op(KP_ADD_OUTBOUND,
+							  REPORT_NO_INBOUND,
+							  c, sr, RT_ROUTED_PROSPECTIVE,
+							  "route_and_eroute() add",
+							  logger);
 		} else {
 			eroute_installed = sag_eroute(st, sr, KP_ADD_OUTBOUND, "add");
 		}
@@ -2946,8 +2961,8 @@ bool route_and_eroute(struct connection *c,
 		/* record unrouting */
 		if (route_installed) {
 			do {
-				dbg("kernel: installed route: ro name=%s, rosr->routing=%d", ro->name,
-					rosr->routing);
+				dbg("kernel: installed route: ro name=%s, rosr->routing was %s",
+					ro->name, enum_name(&routing_story, rosr->routing));
 				pexpect(!erouted(rosr->routing)); /* warn for now - requires fixing */
 				rosr->routing = RT_UNROUTED;
 
@@ -2997,8 +3012,7 @@ bool route_and_eroute(struct connection *c,
 			    st->st_connection->newest_ipsec_sa);
 			sr->eroute_owner = st->st_serialno;
 			/* clear host shunts that clash with freshly installed route */
-			clear_narrow_holds(&sr->this.client, &sr->that.client,
-					   sr->this.protocol, logger);
+			clear_narrow_holds(&sr->this.client, &sr->that.client, logger);
 		}
 
 #ifdef IPSEC_CONNECTION_LIMIT
@@ -3033,18 +3047,16 @@ bool route_and_eroute(struct connection *c,
 				 * gotten this far.
 				 */
 				struct bare_shunt *bs = *bspp;
-
-				ip_address dst = said_address(bs->said);
-				if (!raw_policy(KP_REPLACE_OUTBOUND,
-						&dst,        /* should be useless */
+				ip_address dst = selector_type(&bs->our_client)->address.any;
+				/* XXX: given [sic] src=dst, suspect encap ignored */
+				struct kernel_encap encap = proto_encap_transport_esp;
+				encap.host.src = dst; /* should be useless [XXX: sic] */
+				encap.host.dst = dst; /* should be useless */
+				if (!raw_policy(KP_REPLACE_OUTBOUND, THIS_IS_NOT_INBOUND,
 						&bs->our_client,
-						&dst,        /* should be useless */
 						&bs->peer_client,
-						bs->said.spi,         /* unused? network order */
-						bs->said.spi,         /* network order */
-						sr->this.protocol,    /* transport_proto */
-						ET_INT,
-						esp_transport_proto_info,
+						bs->shunt_policy,
+						/*encap*/&encap,
 						deltatime(SHUNT_PATIENCE),
 						calculate_sa_prio(c, false),
 						NULL,
@@ -3060,10 +3072,11 @@ bool route_and_eroute(struct connection *c,
 				/* restore ero's former glory */
 				if (esr->eroute_owner == SOS_NOBODY) {
 					/* note: normal or eclipse case */
-					if (!shunt_policy(KP_REPLACE_OUTBOUND,
-							  ero, esr, esr->routing,
-							  "route_and_eroute() restore",
-							  logger)) {
+					if (!bare_policy_op(KP_REPLACE_OUTBOUND,
+							    THIS_IS_NOT_INBOUND,
+							    ero, esr, esr->routing,
+							    "route_and_eroute() restore",
+							    logger)) {
 						llog(RC_LOG, logger,
 						     "shunt_policy() in route_and_eroute() failed restore/replace");
 					}
@@ -3078,8 +3091,7 @@ bool route_and_eroute(struct connection *c,
 					 * successor (for the same conn).
 					 */
 					struct state *ost =
-						state_with_serialno(
-							esr->eroute_owner);
+						state_by_serialno(esr->eroute_owner);
 
 					if (ost != NULL) {
 						if (!sag_eroute(ost, esr,
@@ -3092,10 +3104,11 @@ bool route_and_eroute(struct connection *c,
 			} else {
 				/* there was no previous eroute: delete whatever we installed */
 				if (st == NULL) {
-					if (!shunt_policy(KP_DELETE_OUTBOUND, c, sr,
-							  sr->routing,
-							  "route_and_eroute() delete",
-							  logger)) {
+					if (!bare_policy_op(KP_DELETE_OUTBOUND,
+							    REPORT_NO_INBOUND,
+							    c, sr, sr->routing,
+							    "route_and_eroute() delete",
+							    logger)) {
 						llog(RC_LOG, logger,
 						     "shunt_policy() in route_and_eroute() failed in !st case");
 					}
@@ -3139,18 +3152,16 @@ bool install_ipsec_sa(struct state *st, bool inbound_also)
 			return false;
 		}
 
-		dbg("kernel: set up outgoing SA, ref=%u/%u", st->st_ref,
-		    st->st_ref_peer);
+		dbg("kernel: set up outgoing SA");
 		st->st_outbound_done = true;
 	}
 
 	/* now setup inbound SA */
-	if (st->st_ref == IPSEC_SAREF_NULL && inbound_also) {
+	if (inbound_also) {
 		if (!setup_half_ipsec_sa(st, true))
 			return false;
 
-		dbg("kernel: set up incoming SA, ref=%u/%u", st->st_ref,
-		    st->st_ref_peer);
+		dbg("kernel: set up incoming SA");
 
 		/*
 		 * We successfully installed an IPsec SA, meaning it is safe
@@ -3171,7 +3182,8 @@ bool install_ipsec_sa(struct state *st, bool inbound_also)
 
 	/* for (sr = &st->st_connection->spd; sr != NULL; sr = sr->next) */
 	struct connection *c = st->st_connection;
-	if (c->ike_version == IKEv2 && c->spd.this.sec_label.len > 0) {
+	if (c->config->ike_version == IKEv2 &&
+	    c->spd.this.sec_label.len > 0) {
 		dbg("kernel: %s() skipping route_and_eroute(st) as security label", __func__);
 	} else {
 		for (; sr != NULL; sr = sr->spd_next) {
@@ -3215,131 +3227,106 @@ bool install_ipsec_sa(struct state *st, bool inbound_also)
 	return true;
 }
 
-bool migrate_ipsec_sa(struct state *st)
-{
-	switch (kernel_ops->type) {
-	case USE_XFRM:
-		/* support ah? if(!st->st_esp.present && !st->st_ah.present)) */
-		if (!st->st_esp.present) {
-			log_state(RC_LOG, st, "mobike SA migration only support ESP SA");
-			return false;
-		}
-
-		if (!kernel_ops->migrate_sa(st))
-			return false;
-
-		return true;
-
-	default:
-		dbg("kernel: Unsupported kernel stack in migrate_ipsec_sa");
-		return false;
-	}
-}
-
 /*
  * Delete an IPSEC SA.
- * we may not succeed, but we bull ahead anyway because
- * we cannot do anything better by recognizing failure
- * This used to have a parameter bool inbound_only, but
- * the saref code changed to always install inbound before
- * outbound so this it was always false, and thus removed
  *
+ * We may not succeed, but we bull ahead anyway because we cannot do
+ * anything better by recognizing failure.  This used to have a
+ * parameter bool inbound_only, but the saref code changed to always
+ * install inbound before outbound so this it was always false, and
+ * thus removed.
+ *
+ * But this means that while there's now always an outbound policy,
+ * there may not yet be an inbound policy!  For instance, IKEv2 IKE
+ * AUTH initiator gets rejected.  So what is there, and should this
+ * even be called?  WHAT_ABOUT_INBOUND is trying to help sort this
+ * out.
  */
-void delete_ipsec_sa(struct state *st)
+
+static void teardown_ipsec_sa(struct state *st, enum what_about_inbound what_about_inbound)
 {
 	/* XXX in IKEv2 we get a spurious call with a parent st :( */
-	if (IS_CHILD_SA(st)) {
-		if (st->st_esp.present || st->st_ah.present) {
-			/* ESP or AH means this was an established IPsec SA */
-			linux_audit_conn(st, LAK_CHILD_DESTROY);
-		}
-	} else {
-		log_state(RC_LOG, st,
-			  "delete_ipsec_sa() called with (wrong?) parent state %s",
-			  st->st_state->name);
+	if (!pexpect(IS_CHILD_SA(st))) {
+		return;
 	}
 
-	switch (kernel_ops->type) {
-	case USE_XFRM:
-		{
+	if (st->st_esp.present || st->st_ah.present) {
+		/* ESP or AH means this was an established IPsec SA */
+		linux_audit_conn(st, LAK_CHILD_DESTROY);
+	}
+
+	/*
+	 * If the state is the eroute owner, we must adjust the
+	 * routing for the connection.
+	 */
+	struct connection *c = st->st_connection;
+
+	for (struct spd_route *sr = &c->spd; sr; sr = sr->spd_next) {
+		if (sr->eroute_owner == st->st_serialno &&
+		    sr->routing == RT_ROUTED_TUNNEL) {
+			sr->eroute_owner = SOS_NOBODY;
+
 			/*
-			 * If the state is the eroute owner, we must adjust
-			 * the routing for the connection.
+			 * Routing should become RT_ROUTED_FAILURE,
+			 * but if POLICY_FAIL_NONE, then we just go
+			 * right back to RT_ROUTED_PROSPECTIVE as if
+			 * no failure happened.
 			 */
-			struct connection *c = st->st_connection;
-			struct spd_route *sr;
+			sr->routing =
+				(c->config->failure_shunt == SHUNT_NONE ?
+				 RT_ROUTED_PROSPECTIVE :
+				 RT_ROUTED_FAILURE);
 
-			for (sr = &c->spd; sr; sr = sr->spd_next) {
-				if (sr->eroute_owner == st->st_serialno &&
-					sr->routing == RT_ROUTED_TUNNEL) {
-					sr->eroute_owner = SOS_NOBODY;
+			if (sr == &c->spd &&
+			    c->remotepeertype == CISCO)
+				continue;
 
-					/*
-					 * Routing should become
-					 * RT_ROUTED_FAILURE,
-					 * but if POLICY_FAIL_NONE, then we
-					 * just go right back to
-					 * RT_ROUTED_PROSPECTIVE as if no
-					 * failure happened.
-					 */
-					sr->routing =
-						(c->policy &
-							POLICY_FAIL_MASK) ==
-						POLICY_FAIL_NONE ?
-						RT_ROUTED_PROSPECTIVE :
-						RT_ROUTED_FAILURE;
-
-					if (sr == &c->spd &&
-						c->remotepeertype == CISCO)
-						continue;
-
-					(void) do_command(c, sr, "down", st, st->st_logger);
-					if ((c->policy & POLICY_OPPORTUNISTIC) &&
-							c->kind == CK_INSTANCE) {
-						/*
-						 * in this case we get rid of
-						 * the IPSEC SA
-						 */
-						unroute_connection(c);
-					} else if ((c->policy & POLICY_DONT_REKEY) &&
-						c->kind == CK_INSTANCE) {
-						/*
-						 * in this special case,
-						 * even if the connection
-						 * is still alive (due to
-						 * an ISAKMP SA),
-						 * we get rid of routing.
-						 * Even though there is still
-						 * an eroute, the c->routing
-						 * setting will convince
-						 * unroute_connection to
-						 * delete it.
-						 * unroute_connection
-						 * would be upset
-						 * if c->routing ==
-						 * RT_ROUTED_TUNNEL
-						 */
-						unroute_connection(c);
-					} else {
-						if (!shunt_policy(KP_REPLACE_OUTBOUND,
-								  c, sr, sr->routing,
-								  "delete_ipsec_sa() replace with shunt",
-								  st->st_logger)) {
-							log_state(RC_LOG, st,
-								  "shunt_policy() failed replace with shunt in delete_ipsec_sa()");
-						}
-					}
+			(void) do_command(c, sr, "down", st, st->st_logger);
+			if ((c->policy & POLICY_OPPORTUNISTIC) &&
+			    c->kind == CK_INSTANCE) {
+				/*
+				 * in this case we get rid of the
+				 * IPSEC SA
+				 */
+				unroute_connection(c);
+			} else if ((c->policy & POLICY_DONT_REKEY) &&
+				   c->kind == CK_INSTANCE) {
+				/*
+				 * in this special case, even if the
+				 * connection is still alive (due to
+				 * an ISAKMP SA), we get rid of
+				 * routing.  Even though there is
+				 * still an eroute, the c->routing
+				 * setting will convince
+				 * unroute_connection to delete it.
+				 * unroute_connection would be upset
+				 * if c->routing == RT_ROUTED_TUNNEL
+				 */
+				unroute_connection(c);
+			} else {
+				if (!bare_policy_op(KP_REPLACE_OUTBOUND,
+						    THIS_IS_NOT_INBOUND,
+						    c, sr, sr->routing,
+						    "delete_ipsec_sa() replace with shunt",
+						    st->st_logger)) {
+					log_state(RC_LOG, st,
+						  "shunt_policy() failed replace with shunt in delete_ipsec_sa()");
 				}
 			}
-			(void) teardown_half_ipsec_sa(st, false);
 		}
-		(void) teardown_half_ipsec_sa(st, true);
+	}
+	teardown_half_ipsec_sa(st, /*inbound?*/false, THIS_IS_NOT_INBOUND);
+	teardown_half_ipsec_sa(st, /*inbound*/true, what_about_inbound);
+}
 
-		break;
-	default:
-		dbg("kernel: unknown kernel stack in delete_ipsec_sa");
-		break;
-	} /* switch kernel_ops->type */
+void delete_ipsec_sa(struct state *st)
+{
+	teardown_ipsec_sa(st, REPORT_NO_INBOUND);
+}
+
+void delete_larval_ipsec_sa(struct state *st)
+{
+	teardown_ipsec_sa(st, EXPECT_NO_INBOUND);
 }
 
 bool was_eroute_idle(struct state *st, deltatime_t since_when)
@@ -3454,12 +3441,11 @@ bool get_sa_info(struct state *st, bool inbound, deltatime_t *ago /* OUTPUT */)
 }
 
 bool orphan_holdpass(const struct connection *c, struct spd_route *sr,
-		     int transport_proto, ipsec_spi_t failure_shunt,
-		     struct logger *logger)
+		     enum shunt_policy failure_shunt, struct logger *logger)
 {
 	enum routing_t ro = sr->routing,        /* routing, old */
 			rn = ro;                 /* routing, new */
-	ipsec_spi_t negotiation_shunt = (c->policy & POLICY_NEGO_PASS) ? SPI_PASS : SPI_DROP;
+	enum shunt_policy negotiation_shunt = c->config->negotiation_shunt;
 
 	if (negotiation_shunt != failure_shunt ) {
 		dbg("kernel: failureshunt != negotiationshunt, needs replacing");
@@ -3468,7 +3454,7 @@ bool orphan_holdpass(const struct connection *c, struct spd_route *sr,
 	}
 
 	dbg("kernel: orphan_holdpass() called for %s with transport_proto '%d' and sport %d and dport %d",
-	    c->name, transport_proto, sr->this.port, sr->that.port);
+	    c->name, sr->this.client.ipproto, sr->this.client.hport, sr->that.client.hport);
 
 	passert(LHAS(LELEM(CK_PERMANENT) | LELEM(CK_INSTANCE) |
 				LELEM(CK_GOING_AWAY), c->kind));
@@ -3499,50 +3485,31 @@ bool orphan_holdpass(const struct connection *c, struct spd_route *sr,
 
 	{
 		/* are we replacing a bare shunt ? */
-		update_selector_hport(&sr->this.client, sr->this.port);
-		update_selector_hport(&sr->that.client, sr->that.port);
 		struct bare_shunt **old = bare_shunt_ptr(&sr->this.client,
 							 &sr->that.client,
-							 sr->this.protocol,
 							 "orphan holdpass");
-
 		if (old != NULL) {
 			free_bare_shunt(old);
 		}
 	}
 
-	/*
-	 * create the bare shunt and update kernel policy if needed.
-	 */
 	{
 		/*
-		 * XXX: merge this add bare shunt code with that
-		 * following the raw_policy() call!?!
+		 * Create the bare shunt and ...
 		 */
-		struct bare_shunt *bs = alloc_thing(struct bare_shunt, "orphan shunt");
+		add_bare_shunt(&sr->this.client, &sr->that.client,
+			       negotiation_shunt,
+			       ((strstr(c->name, "/32") != NULL ||
+				 strstr(c->name, "/128") != NULL) ? c->serialno : 0),
+			       "oe-failing", logger);
 
-		bs->why = "oe-failing";
-		bs->our_client = sr->this.client;
-		bs->peer_client = sr->that.client;
-		bs->transport_proto = sr->this.protocol;
-		bs->policy_prio = BOTTOM_PRIO;
-
-		bs->said = said_from_address_protocol_spi(selector_type(&sr->this.client)->address.any,
-							  &ip_protocol_internal,
-							  htonl(negotiation_shunt));
-
-		bs->count = 0;
-		bs->last_activity = mononow();
-		if (strstr(c->name, "/32") != NULL || strstr(c->name, "/128") != NULL) {
-			bs->from_serialno = c->serialno;
-		}
-
-		bs->next = bare_shunts;
-		bare_shunts = bs;
-		dbg_bare_shunt("add", bs);
-
-		/* update kernel policy if needed */
-		/* This really causes the name to remain "oe-failing", we should be able to update only only the name of the shunt */
+		/*
+		 * ... UPDATE kernel policy if needed.
+		 *
+		 * This really causes the name to remain "oe-failing",
+		 * we should be able to update only only the name of
+		 * the shunt.
+		 */
 		if (negotiation_shunt != failure_shunt ) {
 
 			dbg("kernel: replacing negotiation_shunt with failure_shunt");
@@ -3550,16 +3517,13 @@ bool orphan_holdpass(const struct connection *c, struct spd_route *sr,
 			/* fudge up parameter list */
 			const ip_address *src_address = &sr->this.host_addr;
 			const ip_address *dst_address = &sr->that.host_addr;
-			policy_prio_t policy_prio = bs->policy_prio;	/* of replacing shunt*/
-			ipsec_spi_t cur_shunt_spi = negotiation_shunt;	/* in host order! */
-			ipsec_spi_t new_shunt_spi = failure_shunt;	/* in host order! */
-			int transport_proto = bs->transport_proto;
+			policy_prio_t policy_prio = BOTTOM_PRIO;	/* of replacing shunt*/
 			const char *why = "oe-failed";
 
 			/* fudge up replace_bare_shunt() */
 			const struct ip_info *afi = address_type(src_address);
 			passert(afi == address_type(dst_address));
-			const ip_protocol *protocol = protocol_by_ipproto(transport_proto);
+			const ip_protocol *protocol = protocol_by_ipproto(sr->this.client.ipproto);
 			/* ports? assumed wide? */
 			ip_selector src = selector_from_address_protocol(*src_address, protocol);
 			ip_selector dst = selector_from_address_protocol(*dst_address, protocol);
@@ -3581,12 +3545,15 @@ bool orphan_holdpass(const struct connection *c, struct spd_route *sr,
 			 * delete things.
 			 */
 
-			const ip_address null_host = afi->address.any;
-			bool ok = raw_policy(KP_REPLACE_OUTBOUND,
-					     &null_host, &src, &null_host, &dst,
-					     htonl(cur_shunt_spi), htonl(new_shunt_spi),
-					     transport_proto, ET_INT,
-					     esp_transport_proto_info,
+			/* XXX: suspect encap ignored */
+			struct kernel_encap encap = proto_encap_transport_esp;
+			encap.host.src = afi->address.any;
+			encap.host.dst = afi->address.any;
+
+			bool ok = raw_policy(KP_REPLACE_OUTBOUND, THIS_IS_NOT_INBOUND,
+					     &src, &dst,
+					     failure_shunt,
+					     /*encap*/&encap,
 					     deltatime(SHUNT_PATIENCE),
 					     0, /* we don't know connection for priority yet */
 					     NULL, /* sa_marks */
@@ -3614,7 +3581,7 @@ bool orphan_holdpass(const struct connection *c, struct spd_route *sr,
 			 * and fiddling with the shunt only just added
 			 * above?
 			 */
-			struct bare_shunt **bs_pp = bare_shunt_ptr(&src, &dst, transport_proto, why);
+			struct bare_shunt **bs_pp = bare_shunt_ptr(&src, &dst, why);
 			/* passert(bs_pp != NULL); */
 			if (bs_pp == NULL) {
 				selectors_buf sb;
@@ -3631,15 +3598,13 @@ bool orphan_holdpass(const struct connection *c, struct spd_route *sr,
 				struct bare_shunt *bs = *bs_pp;
 				bs->why = why;
 				bs->policy_prio = policy_prio;
-				bs->said = said_from_address_protocol_spi(null_host,
-									  &ip_protocol_internal,
-									  htonl(new_shunt_spi));
+				bs->shunt_policy = failure_shunt;
 				bs->count = 0;
 				bs->last_activity = mononow();
 				dbg_bare_shunt("replace", bs);
 			} else {
 				llog(RC_LOG, logger,
-					    "assign_holdpass() failed to update shunt policy");
+				     "assign_holdpass() failed to update shunt policy");
 				free_bare_shunt(bs_pp);
 			}
 		} else {
@@ -3665,10 +3630,12 @@ static void expire_bare_shunts(struct logger *logger, bool all)
 			if (co_serial_is_set(bsp->from_serialno)) {
 				struct connection *c = connection_by_serialno(bsp->from_serialno);
 				if (c != NULL) {
-					if (!shunt_policy(KP_ADD_OUTBOUND, c, &c->spd,
-							  RT_ROUTED_PROSPECTIVE,
-							  "expire_bare_shunts() add",
-							  logger)) {
+					if (!bare_policy_op(KP_ADD_OUTBOUND,
+							    REPORT_NO_INBOUND,
+							    c, &c->spd,
+							    RT_ROUTED_PROSPECTIVE,
+							    "expire_bare_shunts() add",
+							    logger)) {
 						llog(RC_LOG, logger,
 						     "trap shunt install failed ");
 					}
@@ -3676,11 +3643,10 @@ static void expire_bare_shunts(struct logger *logger, bool all)
 			}
 			ip_address our_addr = selector_prefix(bsp->our_client);
 			ip_address peer_addr = selector_prefix(bsp->peer_client);
-			bool skip_xfrm_policy_delete = co_serial_is_set(bsp->from_serialno);
+			bool skip_policy_delete = co_serial_is_set(bsp->from_serialno);
 			if (!delete_bare_shunt(&our_addr, &peer_addr,
 					       bsp->transport_proto,
-					       ntohl(bsp->said.spi),
-					       skip_xfrm_policy_delete,
+					       skip_policy_delete,
 					       "expire_bare_shunts()", logger)) {
 				llog(RC_LOG_SERIOUS, logger,
 					    "failed to delete bare shunt");

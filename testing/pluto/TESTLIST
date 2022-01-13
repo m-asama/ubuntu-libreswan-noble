@@ -67,15 +67,20 @@ kvmplutotest    basic-pluto-08-misc		good
 kvmplutotest    basic-pluto-09-orienting	good
 kvmplutotest    basic-pluto-10-nm-configured	good
 
-kvmplutotest	linux-audit-01-ok		good
-kvmplutotest	linux-audit-02-ike-fail		good
-kvmplutotest	linux-audit-03-ipsec-fail	good
-# this test should still be written once we can whack trigger rekeys
-#kvmplutotest	linux-audit-04-rekey 		wip
+kvmplutotest	linux-audit-01-ok-ikev1		good
+kvmplutotest	linux-audit-01-ok-ikev2		good
+kvmplutotest	linux-audit-02-ike-fail-ikev1	good
+kvmplutotest	linux-audit-02-ike-fail-ikev2	good
+kvmplutotest	linux-audit-03-ipsec-fail-ikev1	good
+kvmplutotest	linux-audit-03-ipsec-fail-ikev2	good
+# this test should be written once we can whack trigger rekeys
+#kvmplutotest	linux-audit-04-rekey-ikev1	wip
+#kvmplutotest	linux-audit-04-rekey-ikev2	wip
 
 kvmplutotest	ikev1-01-fuzzer	good
 kvmplutotest	ikev1-02-fuzzer	good
 kvmplutotest	ikev1-03-fuzzer	good
+kvmplutotest	ikev2-fuzzer-01	good
 
 kvmplutotest	basic-pluto-01-wrongkey		wip
 kvmplutotest	basic-pluto-01-nokey		good
@@ -92,15 +97,19 @@ kvmplutotest	addconn-03				good
 kvmplutotest	addconn-04				good
 kvmplutotest	addconn-05				good
 kvmplutotest	addconn-06-whack-algos			good
+kvmplutotest	addconn-07-defaultroute			good
 kvmplutotest	algparse-01				good
 kvmplutotest	algparse-02-fips			good
 kvmplutotest	libipsecconf-01				good
-kvmplutotest	libipsecconf-02				good
+kvmplutotest	libipsecconf-02				good	github:540;github:579
 kvmplutotest	libipsecconf-04				good
 kvmplutotest	libipsecconf-05-empty_option		wip
 kvmplutotest	libipsecconf-06-ikev2-hash-algo		good
 kvmplutotest	libipsecconf-07				good
 kvmplutotest	libipsecconf-08-system-crypto-policies	good
+kvmplutotest	libipsecconf-09-time-prefix		wip
+kvmplutotest	libipsecconf-10-percentage-prefix	wip
+
 
 #################################################################
 # Whack UI tests
@@ -153,7 +162,7 @@ kvmplutotest	ikev2-16-alias-whack-start		good
 kvmplutotest	ikev2-19-x509-auto-start		wip
 kvmplutotest	ikev2-30-rw-no-rekey			good
 kvmplutotest	ikev2-31-nat-rw-no-rekey		good
-kvmplutotest	ikev2-32-nat-rw-rekey			good
+kvmplutotest	ikev2-32-nat-rw-rekey			wip	github:514
 kvmplutotest	ikev2-33-clearport-01			good
 kvmplutotest	ikev2-34-clearport-02			good
 kvmplutotest	ikev2-35-mismatched-child		good
@@ -167,7 +176,7 @@ kvmplutotest	ikev2-impair-02-replay-forward		good
 kvmplutotest	ikev2-46-basic-psk-netkey		good
 kvmplutotest	ikev2-47-priority			good
 kvmplutotest	ikev2-48-nat-cp				good
-kvmplutotest	ikev2-48-nat-cp-start			good
+kvmplutotest	ikev2-48-nat-cp-start			wip	github:518
 kvmplutotest	ikev2-48-nat-cp-nondefault		good
 kvmplutotest	ikev2-48-nat-cp-two-servers-same	good
 kvmplutotest	ikev2-48-nat-cp-two-servers		good
@@ -274,12 +283,16 @@ kvmplutotest	ikev1-algo-05-3des-sha2			good
 kvmplutotest	interop-ikev2-strongswan-aes_xcbc	good
 
 # ESN tests
+kvmplutotest	ikev2-algo-esn-00			good
 kvmplutotest	ikev2-algo-esn-01			good
 kvmplutotest	ikev2-algo-esn-02			good
 kvmplutotest	ikev2-algo-esn-03			good
 kvmplutotest	ikev2-algo-esn-04			good
 kvmplutotest	ikev2-algo-esn-05			good
 kvmplutotest	ikev2-algo-esn-06			good
+kvmplutotest	ikev2-algo-esn-07			good
+kvmplutotest	ikev2-algo-esn-08			good
+kvmplutotest	ikev2-algo-esn-09-replay-zero		bad
 kvmplutotest	interop-ikev2-strongswan-30-esn		good
 
 
@@ -391,13 +404,14 @@ kvmplutotest	ikev2-x509-25-missing-ca		good
 kvmplutotest	ikev2-x509-26-criticalflag		good
 kvmplutotest	ikev2-x509-27-criticalflag-clientAuth	good
 kvmplutotest	ikev2-x509-28-del-nssdb-cert		good
-kvmplutotest	ikev2-x509-29-selfsigned		good
+kvmplutotest	ikev2-x509-29-selfsigned		wip	github:542
 kvmplutotest	ikev2-x509-30-mismatch-ignore		good
 kvmplutotest	ikev2-x509-31-wifi-assist		wip
 kvmplutotest	ikev2-x509-31-wifi-assist-nonat		good
 kvmplutotest	ikev2-x509-38-failureshunt		good
 kvmplutotest	ikev2-x509-39-OU-comma			good
 kvmplutotest	ikev2-x509-40-dn-wildcard		good
+kvmplutotest	ikev2-x509-41-rightid=fromcert-rightid=ip good	github:600
 
 # wildcard ID related tests
 kvmplutotest	ikev1-x509-17-id-any			good
@@ -426,9 +440,9 @@ kvmplutotest	ikev1-switchnat-01			good
 kvmplutotest	ikev1-hub-spoke 			good
 
 kvmplutotest	ikev1-hostpair-01			good
-kvmplutotest	ikev1-hostpair-02			good
 kvmplutotest	ikev2-hostpair-01			good
-kvmplutotest	ikev2-hostpair-02			good
+kvmplutotest	ikev1-hostpair-02			wip	github:521
+kvmplutotest	ikev2-hostpair-02			wip	github:521
 kvmplutotest	ikev2-hostpair-03-initial-contact	good
 
 kvmplutotest	pluto-ipcmp-01				good
@@ -449,21 +463,21 @@ kvmplutotest	netkey-vti-07				wip
 kvmplutotest	netkey-vti-08				good
 kvmplutotest	netkey-vti-09				good
 
-kvmplutotest	netkey-tfc-01				good
-kvmplutotest	netkey-tfc-02				good
-kvmplutotest	netkey-tfc-03				good
+kvmplutotest	ikev2-tfc-01				good
+kvmplutotest	ikev2-tfc-02				good
+kvmplutotest	ikev2-tfc-03				good
 
 kvmplutotest	ikev2-xfrmi-01				good
 kvmplutotest	ikev2-xfrmi-02				good
 kvmplutotest	ikev2-xfrmi-02-responder		wip
 kvmplutotest	ikev2-xfrmi-03				good
 kvmplutotest	ikev2-xfrmi-04				good
-kvmplutotest	ikev2-xfrmi-05-remote-access-client	good
+kvmplutotest	ikev2-xfrmi-05-remote-access-client	wip	github:541
 kvmplutotest	ikev2-xfrmi-06				good
 kvmplutotest	ikev2-xfrmi-07				good
 kvmplutotest	ikev2-xfrmi-08				good
 kvmplutotest	ikev2-xfrmi-09-systemd-networkd 	good
-kvmplutotest	ikev2-xfrmi-10				good
+kvmplutotest	ikev2-xfrmi-10				wip	github:541
 kvmplutotest	ikev2-xfrmi-11-default-manual-route	good
 kvmplutotest	ikev2-xfrmi-11-vti-default-route	good
 kvmplutotest	ikev2-xfrmi-11-default-route		good
@@ -479,8 +493,8 @@ kvmplutotest	ikev1-xfrmi-04-aggr			good
 kvmplutotest	ikev1-xfrmi-05-remote-access-client	good
 
 
-kvmplutotest	netkey-decap-dscp-01			good
-kvmplutotest	netkey-nopmtudisc-01			good
+kvmplutotest	ikev2-decap-dscp-01			good
+kvmplutotest	ikev2-nopmtudisc-01			good
 
 kvmplutotest	ikev2-43-init-retransmit		good
 kvmplutotest	ikev2-44-switch-initiator-strongswan	good
@@ -491,10 +505,10 @@ kvmplutotest	ikev2-frag-03-retrans			good
 kvmplutotest	ikev2-frag-04-nofrag			good
 
 kvmplutotest	dynamic-iface-01			good
-kvmplutotest	removed-iface-01			good
+kvmplutotest	ikev2-removed-iface-01			good
 
-kvmplutotest	ikev1-replay-window			good
-kvmplutotest	ikev2-replay-window			good
+kvmplutotest	ikev1-replay-window			good	github:529
+kvmplutotest	ikev2-replay-window			good	github:529
 
 kvmplutotest	interop-ikev2-strongswan-45-initiator-ecdsa-384		good
 kvmplutotest	interop-ikev2-strongswan-46-responder-ecdsa-384		good
@@ -580,9 +594,9 @@ kvmplutotest	certoe-09-packet-host-2			good
 kvmplutotest	certoe-10-symmetric-cert-whack		good
 kvmplutotest	certoe-11-symmetric-cert-nat		good
 kvmplutotest	certoe-12-nat-server			good
-kvmplutotest	certoe-13-poc-del-slash24		good
-kvmplutotest	certoe-14-poc-del-slash32		good
-kvmplutotest	certoe-15-poc-east-west			good
+kvmplutotest	certoe-13-poc-del-slash24		wip	github:577
+kvmplutotest	certoe-14-poc-del-slash32		wip	github:528
+kvmplutotest	certoe-15-poc-east-west			wip	github:528
 
 kvmplutotest	certoe-16-rhbz1724200-halfopen-shunt	wip
 
@@ -596,7 +610,7 @@ kvmplutotest	certoe-17-asymmetric-dual-clients-behind-nat-01		good
 kvmplutotest	certoe-18-pass-then-go-slash24		wip
 kvmplutotest	certoe-18-pass-then-go-slash32		wip
 kvmplutotest	certoe-18-pass-then-go-slash24-keyingtries1	good
-kvmplutotest	certoe-18-pass-then-go-slash32-keyingtries1	good
+kvmplutotest	certoe-18-pass-then-go-slash32-keyingtries1	wip	github:530
 kvmplutotest	certoe-19-bareshunts-expire		good
 kvmplutotest	certoe-20-bareshunts-slash32		good
 
@@ -610,11 +624,11 @@ kvmplutotest	dnsoe-04				good
 kvmplutotest	dnsoe-05				good
 kvmplutotest	dnsoe-06				wip
 
-kvmplutotest	newoe-18-poc-cop-port22-whack		good
-kvmplutotest	newoe-18-poc-cop-port22			good
-kvmplutotest	newoe-18-poc-cop-port22-transport	good
-kvmplutotest	newoe-18-poc-cop-port22-both		good
-kvmplutotest	newoe-18-poc-cop-port22-both-reorder	good
+kvmplutotest	newoe-18-poc-cop-port-7-whack		good
+kvmplutotest	newoe-18-poc-cop-port-7			good
+kvmplutotest	newoe-18-poc-cop-port-7-transport	good
+kvmplutotest	newoe-18-poc-cop-port-7-both		good
+kvmplutotest	newoe-18-poc-cop-port-7-both-reorder	wip	github:519
 
 kvmplutotest	mixoe-01-authanon-authanon		good
 kvmplutotest	mixoe-02-anon-authanon			good
@@ -644,7 +658,7 @@ kvmplutotest	ikev2-asymmetric-14-rsacert-rsaraw	wip
 
 
 # RFC 3706 DPD and IKEv2 liveness tests
-kvmplutotest	dpd-01	good
+kvmplutotest	dpd-01			wip github:517
 kvmplutotest	dpd-02	good
 kvmplutotest	dpd-02-reverse	good
 kvmplutotest	dpd-03	good
@@ -659,13 +673,14 @@ kvmplutotest	dpd-11-silent		good
 kvmplutotest	ikev2-liveness-01	good
 kvmplutotest	ikev2-liveness-02	good
 kvmplutotest	ikev2-liveness-03	good
-kvmplutotest	ikev2-liveness-05	good
+kvmplutotest	ikev2-liveness-05	wip	github:531
 kvmplutotest	ikev2-liveness-06	good
-kvmplutotest	ikev2-liveness-07	good
+kvmplutotest	ikev2-liveness-07	wip	github:531
 kvmplutotest	ikev2-liveness-08	wip
 kvmplutotest	ikev2-liveness-09	good
 kvmplutotest	ikev2-liveness-10	wip
 kvmplutotest	ikev2-liveness-11-silent	good
+kvmplutotest	ikev2-liveness-12-rw-restart	wip
 kvmplutotest	ikev2-child-00-dh-hang		wip
 kvmplutotest	ikev2-child-01-pfs-no-downgrade-no	good
 kvmplutotest	ikev2-child-02-pfs-yes-downgrade-yes	good
@@ -686,11 +701,11 @@ kvmplutotest	ikev2-child-rekey-00		good
 kvmplutotest	ikev2-child-rekey-01		good
 kvmplutotest	ikev2-child-rekey-02		good
 kvmplutotest	ikev2-child-rekey-03		wip
-kvmplutotest	ikev2-child-rekey-05		wip # it exists, wasnt in thelist?
+kvmplutotest	ikev2-child-rekey-05		wip # it exists, wasn't in the list?
 kvmplutotest	ikev2-child-rekey-06-deadlock	good
 kvmplutotest	ikev2-child-rekey-07-deadlock	good
 kvmplutotest	ikev2-child-rekey-08-deadlock	wip
-kvmplutotest	ikev2-child-rekey-09-windows	good
+kvmplutotest	ikev2-child-rekey-09-windows	wip	github:576
 kvmplutotest	ikev2-child-rekey-10-impair-rekey-initiate-subnet	good
 kvmplutotest	ikev2-child-rekey-10-impair-rekey-respond-supernet	good
 kvmplutotest	ikev2-child-rekey-10-impair-rekey-respond-subnet	good
@@ -794,8 +809,8 @@ kvmplutotest	xauth-pluto-21-aggr-xr0-drop 	wip
 kvmplutotest	xauth-pluto-22		good
 kvmplutotest	xauth-pluto-23		good
 kvmplutotest	xauth-pluto-24-static-addresspool good
-kvmplutotest	xauth-pluto-25-mixed-addresspool good
-kvmplutotest	xauth-pluto-25-lsw299	good
+kvmplutotest	xauth-pluto-25-mixed-addresspool		wip	github:409
+kvmplutotest	xauth-pluto-25-lsw299				wip	github:409
 kvmplutotest	xauth-pluto-26		good
 kvmplutotest	xauth-pluto-27		good
 kvmplutotest	xauth-pluto-28-twobehindnat	good
@@ -825,7 +840,6 @@ kvmplutotest	basic-pluto-12		good
 kvmplutotest	basic-pluto-13-netkey-ondemand good
 kvmplutotest	basic-pluto-15-no-retransmit good
 
-kvmplutotest	basic-pluto-16-services	good
 kvmplutotest	basic-pluto-17-nssdir	good
 kvmplutotest	basic-pluto-18-secrets	good
 
@@ -850,24 +864,24 @@ kvmplutotest    algo-pluto-01          good
 kvmplutotest    algo-pluto-04          wip
 kvmplutotest    algo-pluto-07          good
 kvmplutotest    algo-pluto-08          good
-kvmplutotest    algo-pluto-09          good
+kvmplutotest    ikev2-algo-pluto-09          good
 kvmplutotest    algo-pluto-10          good
 kvmplutotest    algo-pluto-12-aes-default	good
 kvmplutotest    algo-pluto-13-invalid-3des	good
 kvmplutotest    algo-pluto-14-aes_ctr	good
 
 #
-# tests for usnig multiple subnets using conn aliases
+# tests for using multiple subnets using conn aliases
 #
 kvmplutotest	multinet-01		good
 kvmplutotest	multinet-03		wip
 kvmplutotest	multinet-04		good
 kvmplutotest	ikev1-rw-multiple-subnets			good
 kvmplutotest	ikev1-rw-multiple-subnets-split			good
-kvmplutotest	ikev2-rw-multiple-subnets			good
+kvmplutotest	ikev2-rw-multiple-subnets			wip	github:520
 kvmplutotest	ikev2-rw-multiple-subnets-split			wip
-kvmplutotest	ikev2-rw-multiple-subnets-2			good
-kvmplutotest	ikev2-rw-multiple-subnets-3			good
+kvmplutotest	ikev2-rw-multiple-subnets-2			wip	github:520
+kvmplutotest	ikev2-rw-multiple-subnets-3			wip	gitgub:520
 kvmplutotest	ikev2-rw-multiple-subnets-4-mismatch		good
 kvmplutotest	ikev2-rw-multiple-subnets-4-mismatch-split-up	good
 kvmplutotest	ikev2-rw-multiple-subnets-5-mismatch-frst	good
@@ -914,15 +928,20 @@ kvmplutotest	interop-ikev2-strongswan-31-asymmetric-responder	good
 kvmplutotest	interop-ikev2-strongswan-32-ip-lease			good
 kvmplutotest	interop-ikev2-xfrmi-strongswan-01			good
 
+# EAPTLS
+kvmplutotest	interop-ikev2-eaptls-strongswan-client			wip
+
 # IKEv1 Selinux / secure labeling tests
 kvmplutotest	ikev1-labeled-ipsec-01						wip
 kvmplutotest	ikev1-labeled-ipsec-02-mismatch					wip
 kvmplutotest	ikev1-labeled-ipsec-03-multi-acquires				wip
 # IKEv2 Selinux / secure labeling tests
-kvmplutotest	ikev2-labeled-ipsec-01-ike-ondemand				good
-kvmplutotest	ikev2-labeled-ipsec-01-ike-childless				good
-kvmplutotest	ikev2-labeled-ipsec-03-multi-acquires				wip
-kvmplutotest	ikev2-labeled-ipsec-03-multi-acquires-enforced			wip
+kvmplutotest	ikev2-labeled-ipsec-01-ike-ondemand-permissive			good
+kvmplutotest	ikev2-labeled-ipsec-01-ike-ondemand-enforcing			wip
+kvmplutotest	ikev2-labeled-ipsec-01-ike-childless-permissive			good
+kvmplutotest	ikev2-labeled-ipsec-01-ike-childless-enforcing			wip
+kvmplutotest	ikev2-labeled-ipsec-03-multi-acquires-permissive		wip
+kvmplutotest	ikev2-labeled-ipsec-03-multi-acquires-enforcing			wip
 kvmplutotest	ikev2-labeled-ipsec-03-multi-acquires-rekey			wip
 kvmplutotest	ikev2-labeled-ipsec-04-no-label-on-initiator			good
 kvmplutotest	ikev2-labeled-ipsec-04-no-label-on-responder-ike-childless	good
@@ -930,13 +949,18 @@ kvmplutotest	ikev2-labeled-ipsec-04-no-label-on-responder-ike-ondemand	good
 kvmplutotest	ikev2-labeled-ipsec-05-any					good
 kvmplutotest	ikev2-labeled-ipsec-06-rekey-ike-acquire			good
 kvmplutotest	ikev2-labeled-ipsec-06-reauth-ike-acquire			wip
+kvmplutotest	ikev2-labeled-ipsec-07-connswitch-ike-ondemand			wip
+kvmplutotest	ikev2-labeled-ipsec-07-connswitch-ike-childless			wip
+kvmplutotest	ikev2-labeled-ipsec-08-narrow-ike-ondemand			good
+kvmplutotest	ikev2-labeled-ipsec-08-narrow-ike-childless			good
 
 # compress tests
-kvmplutotest    compress-pluto-01		good
-kvmplutotest    compress-pluto-02		good
-kvmplutotest    ikev2-14-compress		good
-kvmplutotest    ikev2-14-compress-mismatch	good
-kvmplutotest	sourceip-01			good
+kvmplutotest    compress-pluto-01			good
+kvmplutotest    compress-pluto-01-cleanup		wip	github:512
+kvmplutotest    compress-pluto-02			good
+kvmplutotest    ikev2-14-compress			good
+kvmplutotest    ikev2-14-compress-mismatch		good
+kvmplutotest	sourceip-01				good
 
 #################################################################
 # IPv6 tests
@@ -959,7 +983,7 @@ kvmplutotest	interop-ikev2-strongswan-47-addresspool-ipv6	good
 kvmplutotest	ipv6-addresspool-01-ikev2		good
 kvmplutotest	ipv6-addresspool-02-ikev2		good
 kvmplutotest	ipv6-addresspool-02-3-clients-ikev2	good
-kvmplutotest	ipv6-addresspool-04-src-address-selection good
+kvmplutotest	ikev2-ipv6-addresspool-04-src-address-selection good
 kvmplutotest 	ipv6-addresspool-05-dual-stack		wip
 
 
@@ -1122,11 +1146,11 @@ kvmplutotest	nss-cert-04-ikev2		good
 kvmplutotest	nss-cert-05			good
 kvmplutotest	nss-cert-05-ikev2		good
 kvmplutotest	nss-cert-06			good
-kvmplutotest	nss-cert-08-mismatch		good
-kvmplutotest	nss-cert-chain-01		good
-kvmplutotest	nss-cert-chain-02		good
-kvmplutotest	nss-cert-chain-03		good
-kvmplutotest	nss-cert-chain-04		good
+kvmplutotest	ikev2-nss-cert-08-mismatch		good
+kvmplutotest	nss-cert-chain-01-ikev1		good
+kvmplutotest	nss-cert-chain-02-ikev1		good
+kvmplutotest	nss-cert-chain-03-ikev1		good
+kvmplutotest	nss-cert-chain-04-ikev1		good
 kvmplutotest	nss-cert-chain-01-ikev2		good
 kvmplutotest	nss-cert-chain-02-ikev2		good
 kvmplutotest	nss-cert-chain-03-ikev2		good
@@ -1138,33 +1162,33 @@ kvmplutotest	nss-cert-crl-03			good
 kvmplutotest	nss-cert-crl-03-strict		good
 kvmplutotest	nss-cert-crl-04-additional-crl	wip
 kvmplutotest	nss-cert-nosecret		good
-kvmplutotest	nss-cert-ocsp-01		good
-kvmplutotest	nss-cert-ocsp-01-chain		good
-kvmplutotest	nss-cert-ocsp-01-ikev2		good
-kvmplutotest	nss-cert-ocsp-01-strict		good
-kvmplutotest	nss-cert-ocsp-02		good
-kvmplutotest	nss-cert-ocsp-02-ikev2		good
-kvmplutotest	nss-cert-ocsp-03		good
-kvmplutotest	nss-cert-ocsp-03-ikev2		good
-kvmplutotest	nss-cert-ocsp-03-strict		good
-kvmplutotest	nss-cert-ocsp-04		good
-kvmplutotest	nss-cert-ocsp-05		good
-kvmplutotest	nss-cert-ocsp-05-ikev2		good
-kvmplutotest	nss-cert-ocsp-05-strict		good
-kvmplutotest	nss-cert-ocsp-06		good
-kvmplutotest	nss-cert-ocsp-07-nourl		good
-kvmplutotest	nss-cert-ocsp-08-post		good
+kvmplutotest	nss-cert-ocsp-01-ikev1			good
+kvmplutotest	nss-cert-ocsp-01-ikev2			good
+kvmplutotest	nss-cert-ocsp-01-strict-ikev1		good
+kvmplutotest	nss-cert-ocsp-02-revoked-ikev1		good
+kvmplutotest	nss-cert-ocsp-02-revoked-ikev2		good
+kvmplutotest	nss-cert-ocsp-03-bogus-uri-ikev1	good
+kvmplutotest	nss-cert-ocsp-03-bogus-uri-ikev2	good
+kvmplutotest	nss-cert-ocsp-03-bogus-uri-strict-ikev1	good
+kvmplutotest	nss-cert-ocsp-04-revoked-ikev1		good
+kvmplutotest	nss-cert-ocsp-05-no-trust-ikev1		good
+kvmplutotest	nss-cert-ocsp-05-no-trust-ikev2		good
+kvmplutotest	nss-cert-ocsp-05-no-trust-strict-ikev1	good
+kvmplutotest	nss-cert-ocsp-06-no-trust-revoked-ikev1	good
+kvmplutotest	nss-cert-ocsp-07-nourl-ikev1		good
+kvmplutotest	nss-cert-ocsp-08-post-ikev1		good
+kvmplutotest	nss-cert-ocsp-09-chain-ikev1		good
 #
-kvmplutotest	nss-cert-09-notyetvalid-initiator	good
+kvmplutotest	nss-cert-09-notyetvalid-initiator-ikev1	good
 kvmplutotest	nss-cert-09-notyetvalid-initiator-ikev2	good
-kvmplutotest	nss-cert-10-notyetvalid-responder	good
+kvmplutotest	nss-cert-10-notyetvalid-responder-ikev1	good
 kvmplutotest	nss-cert-10-notyetvalid-responder-ikev2	good
 #
 kvmplutotest	nss-cert-badca-01		good
 
 # this test is really "good", but installing softhsm causes lots
 # of crashers in pluto shutdown, so we cannot run it for now.
-kvmplutotest	nss-cert-pkcs11-uri-01		skiptest
+kvmplutotest	ikev2-nss-cert-pkcs11-uri-01		skiptest
 
 kvmplutotest	ikev1-2behind-nat-01		wip
 
@@ -1210,7 +1234,7 @@ kvmplutotest	ikev2-redirect-01-global-load-balancer		good
 # MOBIKE tests
 kvmplutotest	ikev2-mobike-01				good
 kvmplutotest	ikev2-mobike-02				good
-kvmplutotest	ikev2-mobike-03				good
+kvmplutotest	ikev2-mobike-03					wip	github:527
 kvmplutotest	ikev2-mobike-04				good
 kvmplutotest	ikev2-mobike-05-gcm			good
 kvmplutotest	ikev2-mobike-06				good
@@ -1221,24 +1245,26 @@ kvmplutotest 	interop-ikev2-strongswan-39-mobike-responder	good
 kvmplutotest	bad-nexthop-01		wip
 
 # TCP tests and UDP encap tests
-kvmplutotest	ikev2-tcp-00-yes				good
-kvmplutotest	ikev2-tcp-00-fallback				good
-kvmplutotest	ikev2-tcp-01-eof				good
-kvmplutotest	ikev2-tcp-02-timeout				wip
-kvmplutotest	ikev2-tcp-03-basic-rawrsa-blocking		good
-kvmplutotest	ikev2-tcp-03-basic-rawrsa-nonblocking		good
-kvmplutotest	ikev2-tcp-04-ikeport				wip
-kvmplutotest	ikev2-tcp-05-transport-mode			wip
-kvmplutotest	ikev2-tcp-06-fail-ike-sa-init-cookie		skiptest
-kvmplutotest	ikev2-tcp-06-fail-ike-sa-init-invalid-ke	skiptest
-kvmplutotest	ikev2-tcp-06-fail-ike-sa-init-redirect		wip
-kvmplutotest	ikev2-tcp-07-fail-ike-auth-authentication-failed	wip
-kvmplutotest	ikev2-tcp-07-fail-ike-auth-redirect		wip
-kvmplutotest	ikev2-tcp-10-rekey-child			good
-kvmplutotest	ikev2-tcp-10-rekey-ike				good
-kvmplutotest	ikev2-tcp-25-rw-nat				good
-kvmplutotest	ikev2-tcp-26-rw-nat-keepalive			good
-kvmplutotest	ikev2-udp-05-transport-mode 			good
+
+kvmplutotest	ikev2-tcp-00-yes					good
+kvmplutotest	ikev2-tcp-00-fallback					good
+kvmplutotest	ikev2-tcp-01-eof					good
+kvmplutotest	ikev2-tcp-02-timeout					good
+kvmplutotest	ikev2-tcp-03-basic-rawrsa-blocking			good
+kvmplutotest	ikev2-tcp-03-basic-rawrsa-nonblocking			good
+kvmplutotest	ikev2-tcp-04-ikeport					good
+kvmplutotest	ikev2-tcp-06-fail-ike-sa-init-cookie			good
+kvmplutotest	ikev2-tcp-06-fail-ike-sa-init-invalid-ke		good
+kvmplutotest	ikev2-tcp-06-fail-ike-sa-init-redirect			good
+kvmplutotest	ikev2-tcp-07-fail-ike-auth-authentication-failed	good
+kvmplutotest	ikev2-tcp-07-fail-ike-auth-redirect			good
+kvmplutotest	ikev2-tcp-10-rekey-child				good
+kvmplutotest	ikev2-tcp-10-rekey-ike					good
+kvmplutotest	ikev2-tcp-25-rw-nat					good
+kvmplutotest	ikev2-tcp-26-rw-nat-keepalive				good
+
+kvmplutotest	ikev2-tcp-05-transport-mode				good
+kvmplutotest	ikev2-udp-05-transport-mode 				good
 
 # OpenBSD interop
 kvmplutotest	interop-ikev2-openbsd-01-iked-responder	good
@@ -1252,7 +1278,7 @@ kvmplutotest	ikev2-intermediate-02-psk		good
 kvmplutotest	ikev2-systemrole-01-host-to-host	good
 kvmplutotest	ikev2-systemrole-02-net-to-net		good
 kvmplutotest	ikev2-systemrole-03-certs		good
-kvmplutotest	ikev2-systemrole-04-mesh		good
+kvmplutotest	ikev2-systemrole-04-mesh		wip	github:534
 
 kvmplutotest	ikev1-policy-01-drop			good
 kvmplutotest	ikev1-policy-02-reject			good
@@ -1261,6 +1287,8 @@ kvmplutotest	ikev2-revive-through-nat		good
 kvmplutotest	ikev2-revive-through-nat-02-cleanfail	good
 
 # crossing the stream race conditions
-kvmplutotest	ikev2-crossing-streams-01		good
+kvmplutotest	ikev2-crossing-streams-01		wip	github:557
 kvmplutotest	ikev2-crossing-streams-02		good
-kvmplutotest	ikev2-crossing-streams-03-iface		good
+kvmplutotest	ikev2-crossing-streams-03-iface		wip	github:557
+
+kvmplutotest	interop-netbsd-01-pluto-initiator-ikev2	netbsd

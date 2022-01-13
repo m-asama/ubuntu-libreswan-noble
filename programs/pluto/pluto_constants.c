@@ -26,7 +26,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <netinet/in.h>
-#ifdef XFRM_SUPPORT
+#ifdef KERNEL_XFRM
 #include "linux/xfrm.h" /* local (if configured) or system copy */
 #endif
 #include "passert.h"
@@ -48,18 +48,6 @@
  * USE_3DES USE_AES USE_MD5 USE_SHA1 USE_SHA2
  */
 
-static const char *const kern_interface_name[] = {
-	[USE_XFRM] = "netkey",
-	[USE_BSDKAME] = "bsdkame",
-};
-
-enum_names kern_interface_names = {
-	USE_XFRM, USE_BSDKAME,
-	ARRAY_REF(kern_interface_name),
-	"USE_", /* prefix */
-	NULL
-};
-
 /* DPD actions */
 static const char *const dpd_action_name[] = {
 	"action:disabled",
@@ -75,7 +63,7 @@ enum_names dpd_action_names = {
 	NULL
 };
 
-#ifdef XFRM_SUPPORT
+#ifdef KERNEL_XFRM
 /* netkey SA direction names */
 static const char *const netkey_sa_dir_name[] = {
 	"XFRM_IN",
@@ -184,11 +172,6 @@ static const char *const sa_policy_bit_name[] = {
 	P(POLICY_ALLOW_NO_SAN),
 	P(POLICY_DNS_MATCH_ID),
 	P(POLICY_SHA2_TRUNCBUG),
-	P(POLICY_SHUNT0),
-	P(POLICY_SHUNT1),
-	P(POLICY_FAIL0),
-	P(POLICY_FAIL1),
-	P(POLICY_NEGO_PASS),
 	P(POLICY_DONT_REKEY),
 	P(POLICY_REAUTH),
 	P(POLICY_OPPORTUNISTIC),
@@ -219,7 +202,7 @@ static const char *const sa_policy_bit_name[] = {
 #undef P
 };
 
-static const enum_names sa_policy_bit_names = {
+enum_names sa_policy_bit_names = {
 	0, POLICY_IX_LAST,
 	ARRAY_REF(sa_policy_bit_name),
 	"POLICY_", /* prefix */
@@ -251,10 +234,11 @@ static const char *const keyword_authby_name[] = {
 	"rsasig",
 	"ecdsa",
 	"null",
+	"eaponly",
 };
 
 enum_names keyword_authby_names = {
-	AUTHBY_UNSET, AUTHBY_NULL,
+	AUTHBY_UNSET, AUTHBY_EAPONLY,
 	ARRAY_REF(keyword_authby_name),
 	NULL, /* prefix */
 	NULL
@@ -274,20 +258,6 @@ enum_names allow_global_redirect_names = {
 	NULL
 };
 
-static const char *const policy_shunt_names[4] = {
-	"TRAP",
-	"PASS",
-	"DROP",
-	"REJECT",
-};
-
-static const char *const policy_fail_names[4] = {
-	"NONE",
-	"PASS",
-	"DROP",
-	"REJECT",
-};
-
 static const char *const dns_auth_level_name[] = {
 	"PUBKEY_LOCAL",
 	"DNSSEC_INSECURE",
@@ -302,41 +272,39 @@ enum_names dns_auth_level_names = {
 };
 
 /*
- * enum sa_type
+ * enum sa_type -> enum ike_version
  */
 
-static const char *const v1_sa_type_name[] = {
-	[IKE_SA] = "ISAKMP SA",
-	[IPSEC_SA] = "IPsec SA"
+static const char *const ike_version_child_sa_name[] = {
+	[IKEv1-IKEv1] = "IPsec SA",
+	[IKEv2-IKEv1] = "Child SA"
 };
 
-enum_names v1_sa_type_names = {
-	SA_TYPE_FLOOR, SA_TYPE_ROOF-1,
-	ARRAY_REF(v1_sa_type_name),
-	NULL, /* prefix */
-	NULL,
-};
-
-static const char *const v2_sa_type_name[] = {
-	[IKE_SA] = "IKE SA",
-	[IPSEC_SA] = "Child SA"
-};
-
-enum_names v2_sa_type_names = {
-	SA_TYPE_FLOOR, SA_TYPE_ROOF-1,
-	ARRAY_REF(v2_sa_type_name),
-	NULL, /* prefix */
-	NULL,
-};
-
-static const enum_names *sa_type_name[] = {
-	[IKEv1 - IKEv1] = &v1_sa_type_names,
-	[IKEv2 - IKEv1] = &v2_sa_type_names,
-};
-
-enum_enum_names sa_type_names = {
+enum_names ike_version_child_sa_names = {
 	IKEv1, IKEv2,
-	ARRAY_REF(sa_type_name),
+	ARRAY_REF(ike_version_child_sa_name),
+	NULL, NULL,
+};
+
+static const char *const ike_version_parent_sa_name[] = {
+	[IKEv1-IKEv1] = "ISAKMP SA",
+	[IKEv2-IKEv1] = "IKE SA"
+};
+
+enum_names ike_version_parent_sa_names = {
+	IKEv1, IKEv2,
+	ARRAY_REF(ike_version_parent_sa_name),
+	NULL, NULL,
+};
+
+static const enum_names *sa_type_ike_version_sa_name[] = {
+	[IKE_SA] = &ike_version_parent_sa_names,
+	[IPSEC_SA] = &ike_version_child_sa_names,
+};
+
+enum_enum_names sa_type_ike_version_sa_names = {
+	SA_TYPE_FLOOR, SA_TYPE_ROOF-1,
+	ARRAY_REF(sa_type_ike_version_sa_name),
 };
 
 /* enum kernel_policy_op_names */
@@ -374,6 +342,25 @@ enum_names perspective_names = {
 	NULL,
 };
 
+static const char *const shunt_policy_name[] = {
+#define A(S) [S] = #S
+	A(SHUNT_UNSET),
+	A(SHUNT_HOLD),
+	A(SHUNT_NONE),
+	A(SHUNT_PASS),
+	A(SHUNT_DROP),
+	A(SHUNT_REJECT),
+	A(SHUNT_TRAP),
+#undef A
+};
+
+enum_names shunt_policy_names = {
+	SHUNT_UNSET, SHUNT_POLICY_ROOF-1,
+	ARRAY_REF(shunt_policy_name),
+	"SHUNT_", /* prefix */
+	NULL,
+};
+
 /* print a policy: like bitnamesof, but it also does the non-bitfields.
  * Suppress the shunt and fail fields if 0.
  */
@@ -382,22 +369,8 @@ size_t jam_policy(struct jambuf *buf, lset_t policy)
 {
 	size_t s = 0;
 
-	lset_t other = policy & ~(POLICY_SHUNT_MASK | POLICY_FAIL_MASK);
-	const char *sep = "";
-	if (other != LEMPTY) {
-		s += jam_lset_short(buf, &sa_policy_bit_names, "+", other);
-		sep = "+";
-	}
-
-	lset_t shunt = (policy & POLICY_SHUNT_MASK);
-	if (shunt != POLICY_SHUNT_TRAP) {
-		s += jam(buf, "%s%s", sep, policy_shunt_names[shunt >> POLICY_SHUNT_SHIFT]);
-		sep = "+";
-	}
-	lset_t fail = (policy & POLICY_FAIL_MASK);
-	if (fail != POLICY_FAIL_NONE) {
-		s += jam(buf, "%sfailure%s", sep, policy_fail_names[fail >> POLICY_FAIL_SHIFT]);
-		sep = "+";
+	if (policy != LEMPTY) {
+		s += jam_lset_short(buf, &sa_policy_bit_names, "+", policy);
 	}
 	return s;
 }
@@ -410,20 +383,20 @@ const char *str_policy(lset_t policy, policy_buf *dst)
 }
 
 static const enum_names *pluto_enum_names_checklist[] = {
-	&kern_interface_names,
 	&dpd_action_names,
 	&sd_action_names,
 	&natt_method_names,
 	&routing_story,
 	&stf_status_names,
-#ifdef XFRM_SUPPORT
+#ifdef KERNEL_XFRM
 	&netkey_sa_dir_names,
 #endif
-	&v1_sa_type_names,
-	&v2_sa_type_names,
+	&ike_version_parent_sa_names,
+	&ike_version_child_sa_names,
 	&perspective_names,
 	&sa_policy_bit_names,
 	&kernel_policy_op_names,
+	&shunt_policy_names,
 };
 
 void init_pluto_constants(void) {

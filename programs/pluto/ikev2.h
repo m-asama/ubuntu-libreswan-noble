@@ -27,8 +27,9 @@ typedef stf_status crypto_transition_fn(struct state *st, struct msg_digest *md,
 					struct pluto_crypto_req *r);
 
 void ikev2_process_packet(struct msg_digest *mdp);
-void ikev2_process_state_packet(struct ike_sa *ike, struct state *st,
-				struct msg_digest *mdp);
+
+void process_protected_v2_message(struct ike_sa *ike, struct state *st,
+				  struct msg_digest *md);
 
 typedef stf_status ikev2_state_transition_fn(struct ike_sa *ike,
 					     struct child_sa *child, /* could be NULL */
@@ -40,70 +41,6 @@ extern void complete_v2_state_transition(struct state *st,
 
 void schedule_reinitiate_v2_ike_sa_init(struct ike_sa *ike,
 					stf_status (*resume)(struct ike_sa *ike));
-
-struct ikev2_proposal;
-struct ikev2_proposals;
-
-void DBG_log_ikev2_proposal(const char *prefix, const struct ikev2_proposal *proposal);
-
-void free_ikev2_proposal(struct ikev2_proposal **proposal);
-void free_ikev2_proposals(struct ikev2_proposals **proposals);
-
-/*
- * On-demand, generate proposals for either the IKE SA or the CHILD
- * SA.
- *
- * For CHILD SAs, two different proposal suites are used: during the
- * IKE_AUTH exchange a stripped down proposal that excludes DH; and
- * during the CREATE_CHILD_SA exchange DH a mashed up proposal that
- * can include the IKE SA's latest DH.
- *
- * This is done on-demand as, only at the point where the IKE or CHILD
- * SA is being instantiated, is it clear what proposals are needed.
- * For instance, when a CHILD SA shares an existing IKE SA, the CHILD
- * won't need IKE proposals but will need the IKE SA's DH.
- *
- * XXX: Should the CREATE CHILD SA proposals be stored in the state?
- */
-
-struct ikev2_proposals *get_v2_ike_proposals(struct connection *c, const char *why,
-					     struct logger *logger);
-struct ikev2_proposals *get_v2_ike_auth_child_proposals(struct connection *c, const char *why,
-							struct logger *logger);
-struct ikev2_proposals *get_v2_create_child_proposals(struct connection *c, const char *why,
-						      const struct dh_desc *default_dh,
-						      struct logger *logger);
-
-bool ikev2_emit_sa_proposal(struct pbs_out *pbs,
-			    const struct ikev2_proposal *proposal,
-			    shunk_t local_spi);
-
-bool ikev2_emit_sa_proposals(struct pbs_out *outs,
-			     const struct ikev2_proposals *proposals,
-			     const shunk_t local_spi);
-
-const struct dh_desc *ikev2_proposals_first_dh(const struct ikev2_proposals *proposals,
-					       struct logger *logger);
-
-bool ikev2_proposals_include_modp(const struct ikev2_proposals *proposals,
-				  oakley_group_t modp);
-
-stf_status ikev2_process_sa_payload(const char *what,
-				    pb_stream *sa_payload,
-				    bool expect_ike,  /* IKE vs ESP or AH */
-				    bool expect_spi,
-				    bool expect_accepted,
-				    bool opportunistic,
-				    struct ikev2_proposal **chosen,
-				    const struct ikev2_proposals *local_proposals,
-				    struct logger *logger);
-
-bool ikev2_proposal_to_proto_info(const struct ikev2_proposal *proposal,
-				  struct ipsec_proto_info *proto_info,
-				  struct logger *logger);
-
-bool ikev2_proposal_to_trans_attrs(const struct ikev2_proposal *chosen,
-				   struct trans_attrs *ta_out, struct logger *logger);
 
 extern void ikev2_log_parentSA(const struct state *st);
 
@@ -138,14 +75,6 @@ extern void ikev2_derive_child_keys(struct ike_sa *ike, struct child_sa *child);
 void schedule_v2_replace_event(struct state *st);
 
 bool ikev2_parse_cp_r_body(struct payload_digest *cp_pd, struct child_sa *child);
-
-struct ikev2_payload_errors {
-	bool bad;
-	lset_t excessive;
-	lset_t missing;
-	lset_t unexpected;
-	v2_notification_t notification;
-};
 
 struct ikev2_expected_payloads {
 	/* required payloads: one of each type must be present */
@@ -192,19 +121,13 @@ struct v2_state_transition {
 	ikev2_state_transition_fn *const processor;
 };
 
-void ikev2_copy_cookie_from_sa(const struct ikev2_proposal *accepted_ike_proposal,
-				ike_spi_t *cookie);
-
-void ikev2_ike_sa_established(struct ike_sa *ike,
-			      const struct v2_state_transition *svm,
-			      enum state_kind new_state);
+void v2_ike_sa_established(struct ike_sa *ike);
 
 extern bool emit_v2KE(chunk_t g, const struct dh_desc *group, pb_stream *outs);
 
 extern void init_ikev2(void);
 
-void jam_v2_stf_status(struct jambuf *buf, unsigned ret);
-
+void jam_v2_ike_details(struct jambuf *buf, struct state *st);
 void v2_event_sa_rekey(struct state *st);
 void v2_event_sa_reauth(struct state *st);
 void v2_event_sa_replace(struct state *st);
@@ -237,7 +160,7 @@ bool id_ipseckey_allowed(struct ike_sa *ike, enum ikev2_auth_method atype);
 struct crypt_mac v2_hash_id_payload(const char *id_name, struct ike_sa *ike,
 				    const char *key_name, PK11SymKey *key);
 
-void IKE_SA_established(const struct ike_sa *ike);
+void wipe_old_v2_connections(const struct ike_sa *ike);
 
 bool negotiate_hash_algo_from_notification(const struct pbs_in *payload_pbs,
 					   struct ike_sa *ike);
@@ -251,5 +174,7 @@ bool v2_notification_fatal(v2_notification_t n);
 stf_status stf_status_from_v2_notification(v2_notification_t n);
 
 bool already_has_larval_v2_child(struct ike_sa *ike, const struct connection *c);
+
+void ikev2_child_emancipate(struct ike_sa *old_ike, struct child_sa *new_ike);
 
 #endif

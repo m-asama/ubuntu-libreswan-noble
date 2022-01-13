@@ -32,7 +32,6 @@
 
 #include "defs.h"
 #include "log.h"
-#include "state_db.h"
 #include "connections.h"
 #include "state.h"
 #include "kernel.h"	/* for kernel_ops */
@@ -308,7 +307,7 @@ void rate_log(const struct msg_digest *md,
 		rate_log_raw("", md->md_logger, message, ap);
 	} else if (nr_rate_limited_logs == limit) {
 		rate_log_raw("", md->md_logger, message, ap);
-		llog(LOG_STREAM, &failsafe_logger,
+		llog(LOG_STREAM, &global_logger,
 		     "rate limited log reached limit of %u entries", limit);
 	} else if (DBGP(DBG_BASE)) {
 		rate_log_raw(DEBUG_PREFIX, md->md_logger, message, ap);
@@ -327,7 +326,7 @@ static void reset_log_rate_limit(struct logger *logger)
 	nr_rate_limited_logs = 0;
 }
 
-void init_rate_log(void)
+void init_rate_log_timer(void)
 {
 	enable_periodic_timer(EVENT_RESET_LOG_RATE_LIMIT,
 			      reset_log_rate_limit,
@@ -576,8 +575,8 @@ struct logger *clone_logger(const struct logger *stack, where_t where)
 	}
 	/* construct the clone */
 	struct logger heap = {
-		.global_whackfd = fd_dup(stack->global_whackfd, where),
-		.object_whackfd = fd_dup(stack->object_whackfd, where),
+		.global_whackfd = fd_addref_where(stack->global_whackfd, where),
+		.object_whackfd = fd_addref_where(stack->object_whackfd, where),
 		.where = stack->where,
 		.object_vec = object_vec,
 		.object = clone_str(prefix, "heap logger prefix"),
@@ -605,7 +604,7 @@ struct logger *string_logger(struct fd *whackfd, where_t where, const char *fmt,
 	}
 	/* construct the clone */
 	struct logger logger = {
-		.global_whackfd = fd_dup(whackfd, where),
+		.global_whackfd = fd_addref_where(whackfd, where),
 		.object_whackfd = null_fd,
 		.where = where,
 		.object_vec = &logger_string_vec,
@@ -620,8 +619,8 @@ struct logger *string_logger(struct fd *whackfd, where_t where, const char *fmt,
 void free_logger(struct logger **logp, where_t where)
 {
 	dbg_free("logger", *logp, where);
-	close_any_fd(&(*logp)->global_whackfd, where);
-	close_any_fd(&(*logp)->object_whackfd, where);
+	fd_delref_where(&(*logp)->global_whackfd, where);
+	fd_delref_where(&(*logp)->object_whackfd, where);
 	/*
 	 * For instance the string allocated by clone_logger().  More
 	 * complex objects are freed by other means.
@@ -670,7 +669,7 @@ void log_state(lset_t rc_flags, const struct state *st,
 		llog_va_list(rc_flags, st->st_logger, msg, ap);
 	} else {
 		/* still get the message out */
-		llog_va_list(rc_flags, &failsafe_logger, msg, ap);
+		llog_va_list(rc_flags, &global_logger, msg, ap);
 
 	}
 	va_end(ap);

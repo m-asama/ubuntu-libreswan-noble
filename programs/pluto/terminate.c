@@ -63,8 +63,8 @@
 static int terminate_a_connection(struct connection *c, void *unused_arg UNUSED, struct logger *logger)
 {
 	/* XXX: something better? */
-	close_any(&c->logger->global_whackfd);
-	c->logger->global_whackfd = fd_dup(logger->global_whackfd, HERE);
+	fd_delref(&c->logger->global_whackfd);
+	c->logger->global_whackfd = fd_addref(logger->global_whackfd);
 
 	llog(RC_LOG, c->logger,
 	     "terminating SAs using this connection");
@@ -72,16 +72,14 @@ static int terminate_a_connection(struct connection *c, void *unused_arg UNUSED,
 	c->policy &= ~POLICY_UP;
 	flush_pending_by_connection(c);
 
-	bool connection_still_exists;
 	if (shared_phase1_connection(c)) {
-		connection_still_exists = true;
 		llog(RC_LOG, c->logger,
 		     "IKE SA is shared - only terminating IPsec SA");
 		if (c->newest_ipsec_sa != SOS_NOBODY) {
-			struct state *st = state_with_serialno(c->newest_ipsec_sa);
+			struct state *st = state_by_serialno(c->newest_ipsec_sa);
 			/* XXX: something better? */
-			close_any(&st->st_logger->global_whackfd);
-			st->st_logger->global_whackfd = fd_dup(logger->global_whackfd, HERE);
+			fd_delref(&st->st_logger->global_whackfd);
+			st->st_logger->global_whackfd = fd_addref(logger->global_whackfd);
 			delete_state(st);
 		}
 	} else {
@@ -89,14 +87,13 @@ static int terminate_a_connection(struct connection *c, void *unused_arg UNUSED,
 		 * CK_INSTANCE is deleted simultaneous to deleting
 		 * state :-/
 		 */
-		connection_still_exists = c->kind != CK_INSTANCE;
 		dbg("connection not shared - terminating IKE and IPsec SA");
-		delete_states_by_connection(c, /*relations?*/false);
+		delete_states_by_connection(&c);
 	}
 
-	if (connection_still_exists) {
+	if (c != NULL) {
 		/* XXX: something better? */
-		close_any(&c->logger->global_whackfd);
+		fd_delref(&c->logger->global_whackfd);
 	}
 
 	return 1;

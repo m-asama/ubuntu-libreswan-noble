@@ -37,7 +37,6 @@
 #include <limits.h>
 #include <sys/types.h>
 
-
 #include "sysdep.h"
 #include "lswconf.h"
 #include "lswnss.h"
@@ -73,7 +72,6 @@
 #include "pluto_x509.h"
 #include "nss_cert_load.h"
 #include "nss_cert_verify.h"
-#include "nss_err.h"
 
 /* NSS */
 #include <prtime.h>
@@ -289,6 +287,16 @@ generalName_t *collect_rw_ca_candidates(struct msg_digest *md)
 	generalName_t *top = NULL;
 	FOR_EACH_HOST_PAIR_CONNECTION(md->iface->ip_dev->id_address, unset_address, d) {
 
+#if 0
+		/* REMOTE==%any so d can never be an instance */
+		if (d->kind == CK_INSTANCE && d->spd.that.id.kind == ID_NULL) {
+			connection_buf cb;
+			dbg("skipping unauthenticated "PRI_CONNECTION" with ID_NULL",
+			    pri_connection(d, &cb));
+			continue;
+		}
+#endif
+
 		if (NEVER_NEGOTIATE(d->policy)) {
 			continue;
 		}
@@ -296,7 +304,7 @@ generalName_t *collect_rw_ca_candidates(struct msg_digest *md)
 		/* we require a road warrior connection */
 		if (d->kind != CK_TEMPLATE ||
 		    (d->policy & POLICY_OPPORTUNISTIC) ||
-		    d->spd.that.ca.ptr == NULL) {
+		    d->remote->host.ca.ptr == NULL) {
 			continue;
 		}
 
@@ -305,12 +313,12 @@ generalName_t *collect_rw_ca_candidates(struct msg_digest *md)
 				/* prepend a new gn for D */
 				gn = alloc_thing(generalName_t, "generalName");
 				gn->kind = GN_DIRECTORY_NAME;
-				gn->name = d->spd.that.ca;
+				gn->name = d->remote->host.ca;
 				gn->next = top;
 				top = gn;
 				break;
 			}
-			if (same_dn(gn->name, d->spd.that.ca)) {
+			if (same_dn(gn->name, d->remote->host.ca)) {
 				/* D's CA already in list */
 				break;
 			}
@@ -548,18 +556,18 @@ int get_auth_chain(chunk_t *out_chain, int chain_max,
  */
 bool find_crl_fetch_dn(chunk_t *issuer_dn, struct connection *c)
 {
-	if (c->spd.that.ca.ptr != NULL && c->spd.that.ca.len > 0) {
-		*issuer_dn = c->spd.that.ca;
+	if (c->remote->host.ca.ptr != NULL && c->remote->host.ca.len > 0) {
+		*issuer_dn = c->remote->host.ca;
 		return true;
 	}
 
-	if (c->spd.that.cert.nss_cert != NULL) {
-		*issuer_dn = same_secitem_as_chunk(c->spd.that.cert.nss_cert->derIssuer);
+	if (c->remote->host.cert.nss_cert != NULL) {
+		*issuer_dn = same_secitem_as_chunk(c->remote->host.cert.nss_cert->derIssuer);
 		return true;
 	}
 
-	if (c->spd.this.ca.ptr != NULL && c->spd.this.ca.len > 0) {
-		*issuer_dn = c->spd.this.ca;
+	if (c->local->host.ca.ptr != NULL && c->local->host.ca.len > 0) {
+		*issuer_dn = c->local->host.ca;
 		return true;
 	}
 
@@ -577,7 +585,8 @@ bool find_crl_fetch_dn(chunk_t *issuer_dn, struct connection *c)
  */
 
 diag_t match_end_cert_id(const struct certs *certs,
-			 struct id *peer_id /*ID_FROMCERT => updated*/)
+			 const struct id *peer_id,
+			 struct id *cert_id)
 {
 	CERTCertificate *end_cert = certs->cert;
 
@@ -606,13 +615,12 @@ diag_t match_end_cert_id(const struct certs *certs,
 			DBG_log("ID_DER_ASN1_DN '%s' does not need further ID verification; stomping on peer_id with '%s'",
 				str_id(peer_id, &idb), str_dn(end_cert_der_subject, &dnb));
 		}
-		/* replace peer_id */
-		struct id id = {
+		/* provide replacement */
+		*cert_id = (struct id) {
 			.kind = ID_DER_ASN1_DN,
 			/* safe as duplicate_id() will clone this */
 			.name = end_cert_der_subject,
 		};
-		duplicate_id(peer_id, &id);
 		return NULL;
 	}
 
@@ -634,14 +642,11 @@ diag_t match_end_cert_id(const struct certs *certs,
 				end_cert->subjectName);
 		}
 
-		int wildcards;  /* value ignored */
-		bool m = match_dn_any_order_wild(end_cert_der_subject, peer_id->name, &wildcards);
+		int wildcards;
+		bool m = match_dn_any_order_wild("", end_cert_der_subject,
+						 peer_id->name,
+						 &wildcards);
 		if (!m) {
-			/*
-			 * XXX: can these two errors be merged?  The
-			 * latter refers to a public key but this is
-			 * all about certificates.
-			 */
 			id_buf idb;
 			return diag("peer ID_DER_ASN1_DN '%s' does not match expected '%s'",
 				    end_cert->subjectName, str_id(peer_id, &idb));
@@ -652,6 +657,14 @@ diag_t match_end_cert_id(const struct certs *certs,
 			DBG_log("ID_DER_ASN1_DN '%s' matched our ID '%s'",
 				end_cert->subjectName,
 				str_id(peer_id, &idb));
+		}
+		if (wildcards) {
+			/* provide replacement */
+			*cert_id = (struct id) {
+				.kind = ID_DER_ASN1_DN,
+				/* safe as duplicate_id() will clone this */
+				.name = end_cert_der_subject,
+			};
 		}
 		return NULL;
 	}
@@ -698,7 +711,7 @@ bool v1_decode_certs(struct msg_digest *md)
 	 * once.
 	 *
 	 * The way this code is called is broken (see functions
-	 * ikev1_decode_peer_id() and oakley_id_and_auth()):
+	 * ikev1_decode_peer_id*() and oakley_auth()):
 	 *
 	 * - it is repeatedly called to decode the same cert payload
 	 * (causing a cert payload the be decoded multiple times)
@@ -707,12 +720,6 @@ bool v1_decode_certs(struct msg_digest *md)
 	 * (for instance the first aggressive request)
 	 */
 	st->st_remote_certs.processed = true;
-
-	/* if we already verified ID, no need to do it again */
-	if (st->st_v1_peer_alt_id) {
-		dbg("Peer ID was already confirmed");
-		return true;
-	}
 
 	struct payload_digest *cert_payloads = md->chain[ISAKMP_NEXT_CERT];
 	if (cert_payloads == NULL) {
@@ -803,53 +810,6 @@ bool v1_decode_certs(struct msg_digest *md)
 	return true;
 }
 
-bool v1_verify_certs(struct msg_digest *md)
-{
-	struct state *st = md->v1_st;
-	struct ike_sa *ike = ike_sa(st, HERE);
-	struct connection *c = st->st_connection;
-	passert(st->st_ike_version == IKEv1);
-
-	/* if we already verified ID, no need to do it again */
-	if (st->st_v1_peer_alt_id) {
-		dbg("Peer ID was already confirmed");
-		return true;
-	}
-
-	struct payload_digest *cert_payloads = md->chain[ISAKMP_NEXT_CERT];
-	if (cert_payloads == NULL) {
-		return true;
-	}
-
-	struct certs *certs = ike->sa.st_remote_certs.verified;
-	if (certs == NULL) {
-		return true;
-	}
-
-	/* end cert is at the front */
-	CERTCertificate *end_cert = certs->cert;
-	log_state(RC_LOG, st,
-		  "certificate verified OK: %s", end_cert->subjectName);
-
-	if (LIN(POLICY_ALLOW_NO_SAN, c->policy)) {
-		dbg("SAN ID matching skipped due to policy (require-id-on-certificate=no)");
-	} else {
-		diag_t d = match_end_cert_id(certs, &c->spd.that.id /*ID_FROMCERT => updated*/);
-		if (d != NULL) {
-			llog_diag(RC_LOG_SERIOUS, st->st_logger, &d, "%s", "");
-			return false;
-		}
-		dbg("SAN ID matched, updating that.cert");
-	}
-
-	st->st_v1_peer_alt_id = true;
-	if (c->spd.that.cert.nss_cert != NULL) {
-		CERT_DestroyCertificate(c->spd.that.cert.nss_cert);
-	}
-	c->spd.that.cert.nss_cert = CERT_DupCertificate(certs->cert);
-	return true;
-}
-
 /*
  * Decode the CR payload of Phase 1.
  *
@@ -866,97 +826,70 @@ bool v1_verify_certs(struct msg_digest *md)
  *  treat such payloads as synonymous with "X.509 Certificate -
  *  Signature".
  */
-void ikev1_decode_cr(struct msg_digest *md, struct logger *logger)
+
+static void decode_certificate_request(struct state *st, enum ike_cert_type cert_type,
+				       const struct pbs_in *pbs)
 {
-	for (struct payload_digest *p = md->chain[ISAKMP_NEXT_CR];
-	     p != NULL; p = p->next) {
+	switch (cert_type) {
+	case CERT_X509_SIGNATURE:
+	{
+#if 0
+		shunk_t ca_name = pbs_in_left_as_shunk(pbs);
+#else
 		chunk_t ca_name = {
-			.len = pbs_left(&p->pbs),
-			.ptr = pbs_left(&p->pbs) > 0 ? p->pbs.cur : NULL
+			.len = pbs_left(pbs),
+			.ptr = pbs_left(pbs) > 0 ? pbs->cur : NULL
 		};
+#endif
 
 		if (DBGP(DBG_BASE)) {
 			DBG_dump_hunk("CR", ca_name);
 		}
 
-		const struct isakmp_cr *const cr = &p->payload.cr;
-
-		if (cr->isacr_type == CERT_X509_SIGNATURE) {
-			if (ca_name.len > 0) {
-				if (!is_asn1(ca_name))
-					continue;
-
-				generalName_t *gn = alloc_thing(generalName_t, "generalName");
-
-				gn->name = clone_hunk(ca_name, "ca name");
-				gn->kind = GN_DIRECTORY_NAME;
-				gn->next = md->v1_st->st_requested_ca;
-				md->v1_st->st_requested_ca = gn;
+		if (ca_name.len > 0) {
+			if (!is_asn1(ca_name)) {
+				llog(RC_LOG_SERIOUS, st->st_logger,
+				     "ignoring CERTREQ payload that is not ASN1");
+				return;
 			}
 
-			if (DBGP(DBG_BASE)) {
-				dn_buf buf;
-				DBG_log("requested CA: '%s'",
-					str_dn_or_null(ca_name, "%any", &buf));
-			}
-		} else {
-			esb_buf b;
-			llog(RC_LOG_SERIOUS, logger,
-			     "ignoring %s certificate request payload",
-			     enum_show(&ike_cert_type_names, cr->isacr_type, &b));
+			generalName_t *gn = alloc_thing(generalName_t, "generalName");
+			gn->name = clone_hunk(ca_name, "ca name");
+			gn->kind = GN_DIRECTORY_NAME;
+			gn->next = st->st_requested_ca;
+			st->st_requested_ca = gn;
 		}
+
+		if (DBGP(DBG_BASE)) {
+			dn_buf buf;
+			DBG_log("requested CA: '%s'",
+				str_dn_or_null(ca_name, "%any", &buf));
+		}
+		break;
+	}
+	default:
+	{
+		enum_buf b;
+		llog(RC_LOG_SERIOUS, st->st_logger,
+		     "ignoring CERTREQ payload of unsupported type %s",
+		     str_enum(&ikev2_cert_type_names, cert_type, &b));
+	}
 	}
 }
 
-/*
- * Decode the IKEv2 CR payload of Phase 1.
- *
- * This needs to handle the SHA-1 hashes instead. However, receiving CRs
- * does nothing ATM.
- */
-void ikev2_decode_cr(struct msg_digest *md, struct logger *logger)
+void decode_v1_certificate_requests(struct state *st, struct msg_digest *md)
 {
-	for (struct payload_digest *p = md->chain[ISAKMP_NEXT_v2CERTREQ];
-	     p != NULL; p = p->next) {
+	for (struct payload_digest *p = md->chain[ISAKMP_NEXT_CR]; p != NULL; p = p->next) {
+		const struct isakmp_cr *const cr = &p->payload.cr;
+		decode_certificate_request(st, cr->isacr_type, &p->pbs);
+	}
+}
+
+void decode_v2_certificate_requests(struct state *st, struct msg_digest *md)
+{
+	for (struct payload_digest *p = md->chain[ISAKMP_NEXT_v2CERTREQ]; p != NULL; p = p->next) {
 		const struct ikev2_certreq *const cr = &p->payload.v2certreq;
-		switch (cr->isacertreq_enc) {
-		case CERT_X509_SIGNATURE:
-		{
-			chunk_t ca_name = {
-				.len = pbs_left(&p->pbs),
-				.ptr = pbs_left(&p->pbs) > 0 ? p->pbs.cur : NULL
-			};
-			if (DBGP(DBG_BASE)) {
-				DBG_dump_hunk("CERT_X509_SIGNATURE CR:", ca_name);
-			}
-
-			if (ca_name.len > 0) {
-				if (!is_asn1(ca_name))
-					continue;
-
-				generalName_t *gn =
-					alloc_thing(generalName_t, "generalName");
-				gn->name = clone_hunk(ca_name, "ca name");
-				gn->kind = GN_DIRECTORY_NAME;
-				gn->next = md->v1_st->st_requested_ca;
-				md->v1_st->st_requested_ca = gn;
-			}
-
-			if (DBGP(DBG_BASE)) {
-				dn_buf buf;
-				DBG_log("requested CA: '%s'",
-					str_dn_or_null(ca_name, "%any", &buf));
-			}
-			break;
-		}
-		default:
-		{
-			esb_buf b;
-			llog(RC_LOG_SERIOUS, logger,
-			     "ignoring CERTREQ payload of unsupported type %s",
-			     enum_show(&ikev2_cert_type_names, cr->isacertreq_enc, &b));
-		}
-		}
+		decode_certificate_request(st, cr->isacertreq_enc, &p->pbs);
 	}
 }
 
@@ -1113,7 +1046,7 @@ bool ikev2_build_and_ship_CR(enum ike_cert_type type,
 				jam(buf, "NSS: locating CA cert \'");
 				jam_dn(buf, ca, jam_sanitized_bytes);
 				jam(buf, "\' for CERTREQ using CERT_FindCertByName() failed: ");
-				jam_nss_error(buf);
+				jam_nss_error_code(buf, PR_GetError());
 			}
 		}
 	}
@@ -1144,13 +1077,13 @@ bool ikev2_send_cert_decision(const struct ike_sa *ike)
 		policy_buf pb;
 		dbg("IKEv2 CERT: policy does not have RSASIG or ECDSA: %s",
 		    str_policy(c->policy & POLICY_ID_AUTH_MASK, &pb));
-	} else if (this->cert.nss_cert == NULL) {
+	} else if (this->host->config->cert.nss_cert == NULL) {
 		dbg("IKEv2 CERT: no certificate to send");
-	} else if (this->sendcert == CERT_SENDIFASKED &&
-		   ike->sa.hidden_variables.st_got_certrequest) {
+	} else if (c->local->host.sendcert == CERT_SENDIFASKED &&
+		   ike->sa.st_requested_ca != NULL) {
 		dbg("IKEv2 CERT: OK to send requested certificate");
 		sendit = true;
-	} else if (this->sendcert == CERT_ALWAYSSEND) {
+	} else if (c->local->host.sendcert == CERT_ALWAYSSEND) {
 		dbg("IKEv2 CERT: OK to send a certificate (always)");
 		sendit = true;
 	} else {
@@ -1166,7 +1099,7 @@ stf_status ikev2_send_certreq(struct state *st, struct msg_digest *md,
 		dbg("connection->kind is CK_PERMANENT so send CERTREQ");
 
 		if (!ikev2_build_and_ship_CR(CERT_X509_SIGNATURE,
-					     st->st_connection->spd.that.ca,
+					     st->st_connection->remote->host.ca,
 					     outpbs))
 			return STF_INTERNAL_ERROR;
 	} else {
@@ -1218,7 +1151,7 @@ bool ikev2_send_certreq_INIT_decision(const struct state *st,
 		return false;
 	}
 
-	if (c->spd.that.ca.ptr == NULL || c->spd.that.ca.len < 1) {
+	if (c->remote->host.ca.ptr == NULL || c->remote->host.ca.len < 1) {
 		dbg("IKEv2 CERTREQ: no CA DN known to send");
 		return false;
 	}
@@ -1231,7 +1164,7 @@ bool ikev2_send_certreq_INIT_decision(const struct state *st,
 /* Send v2 CERT and possible CERTREQ (which should be separated eventually) */
 stf_status ikev2_send_cert(const struct connection *c, struct pbs_out *outpbs)
 {
-	const struct cert *mycert = c->spd.this.cert.nss_cert != NULL ? &c->spd.this.cert : NULL;
+	const struct cert *mycert = c->local->host.cert.nss_cert != NULL ? &c->local->host.cert : NULL;
 	bool send_authcerts = c->send_ca != CA_SEND_NONE;
 	bool send_full_chain = send_authcerts && c->send_ca == CA_SEND_ALL;
 
@@ -1269,7 +1202,7 @@ stf_status ikev2_send_cert(const struct connection *c, struct pbs_out *outpbs)
 	if (send_authcerts) {
 		chain_len = get_auth_chain(auth_chain, MAX_CA_PATH_LEN,
 					   mycert,
-					   send_full_chain ? TRUE : FALSE);
+					   send_full_chain ? true : false);
 	}
 
 	const struct ikev2_cert certhdr = {

@@ -17,51 +17,24 @@
 #include "connections.h"
 #include "log.h"
 #include "hash_table.h"
-
-static struct hash_table connection_hash_tables[];
-
-static void jam_connection_serialno(struct jambuf *buf, const void *data)
-{
-	if (data == NULL) {
-		jam(buf, PRI_CO, UNSET_CO_SERIAL);
-	} else {
-		const struct connection *c = data;
-		jam(buf, PRI_CO, pri_co(c->serialno));
-	}
-}
-
-/*
- * A table ordered by serialno.
- */
-
-static const struct list_info connection_serialno_list_info = {
-	.name = "serialno list",
-	.jam = jam_connection_serialno,
-};
-
-static struct list_head connection_serialno_list_head = INIT_LIST_HEAD(&connection_serialno_list_head,
-								       &connection_serialno_list_info);
+#include "refcnt.h"
 
 /*
  * A table hashed by serialno.
  */
 
-static hash_t serialno_hasher(const co_serial_t *serialno)
+static void jam_connection_serialno(struct jambuf *buf, const struct connection *c)
 {
-	return hash_table_hasher(shunk2(serialno, sizeof(*serialno)), zero_hash);
+	jam_connection(buf, c);
+	jam(buf, " "PRI_CO, pri_co(c->serialno));
 }
 
-static hash_t connection_serialno_hasher(const void *data)
+static hash_t hash_connection_serialno(const co_serial_t *serialno)
 {
-	const struct connection *c = data;
-	return serialno_hasher(&c->serialno);
+	return hash_thing(*serialno, zero_hash);
 }
 
-static struct list_entry *connection_serialno_entry(void *data)
-{
-	struct connection *c = data;
-	return &c->hash_table_entries[CONNECTION_SERIALNO_HASH_TABLE];
-}
+HASH_TABLE(connection, serialno, .serialno, STATE_TABLE_SIZE);
 
 struct connection *connection_by_serialno(co_serial_t serialno)
 {
@@ -70,8 +43,8 @@ struct connection *connection_by_serialno(co_serial_t serialno)
 	 * SOS_NOBODY always returns NULL.
 	 */
 	struct connection *c;
-	hash_t hash = connection_serialno_hasher(&serialno);
-	struct list_head *bucket = hash_table_bucket(&connection_hash_tables[CONNECTION_SERIALNO_HASH_TABLE], hash);
+	hash_t hash = hash_connection_serialno(&serialno);
+	struct list_head *bucket = hash_table_bucket(&connection_serialno_hash_table, hash);
 	FOR_EACH_LIST_ENTRY_NEW2OLD(bucket, c) {
 		if (c->serialno == serialno) {
 			return c;
@@ -81,158 +54,288 @@ struct connection *connection_by_serialno(co_serial_t serialno)
 }
 
 /*
- * See also {new2old,old2new}_state()
+ * An ID hash table.
  */
 
-static struct list_head *query_head(struct connection_query *query)
+static hash_t hash_connection_that_id(const struct id *id)
 {
-	struct list_head *bucket = &connection_serialno_list_head;
-	dbg("FOR_EACH_CONNECTION_.... in "PRI_WHERE, pri_where(query->where));
-	return bucket;
+	hash_t hash = zero_hash;
+	if (id->kind != ID_NONE) {
+		shunk_t body;
+		enum ike_id_type type = id_to_payload(id, &unset_address/*ignored*/, &body);
+		hash = hash_thing(type, hash);
+		hash = hash_hunk(body, hash);
+	}
+	return hash;
 }
 
-static bool query_matches(struct connection *c UNUSED, struct connection_query *query UNUSED)
+static void jam_connection_that_id(struct jambuf *buf, const struct connection *c)
 {
-	return true; /* sure */
+	jam_connection_serialno(buf, c);
+	jam(buf, ": that_id=");
+	jam_id_bytes(buf, &c->spd.that.id, jam_sanitized_bytes);
 }
 
-bool old2new_connection(struct connection_query *query)
+HASH_TABLE(connection, that_id, .spd.that.id, STATE_TABLE_SIZE);
+
+void rehash_db_connection_that_id(struct connection *c)
 {
-#define ADV newer
-	if (query->internal == NULL) {
+	id_buf idb;
+	dbg("%s() rehashing "PRI_CO" that_id=%s",
+	    __func__, pri_co(c->serialno), str_id(&c->spd.that.id, &idb));
+	rehash_table_entry(&connection_that_id_hash_table, c);
+}
+
+void replace_connection_that_id(struct connection *c, const struct id *src)
+{
+	struct id *dst = &c->spd.that.id;
+	passert(dst->name.ptr == NULL || dst->name.ptr != src->name.ptr);
+	free_id_content(dst);
+	*dst = clone_id(src, "replaing connection id");
+	rehash_db_connection_that_id(c);
+}
+
+/*
+ * SPD_ROUTE database.
+ */
+
+static void jam_spd_route(struct jambuf *buf, const struct spd_route *sr)
+{
+	jam_connection(buf, sr->connection);
+	jam_string(buf, " ");
+	jam_selectors(buf, &sr->this.client, &sr->that.client);
+}
+
+static void jam_spd_route_remote_client(struct jambuf *buf, const struct spd_route *sr)
+{
+	jam_spd_route(buf, sr);
+}
+
+static hash_t hash_spd_route_remote_client(const ip_selector *sr)
+{
+	return hash_thing(sr->bytes, zero_hash);
+}
+
+HASH_TABLE(spd_route, remote_client, .that.client, STATE_TABLE_SIZE);
+
+HASH_DB(spd_route,
+	&spd_route_remote_client_hash_table);
+
+void rehash_db_spd_route_remote_client(struct spd_route *sr)
+{
+	rehash_table_entry(&spd_route_remote_client_hash_table, sr);
+}
+
+static struct list_head *spd_route_filter_head(struct spd_route_filter *filter)
+{
+	/* select list head */
+	if (filter->remote_client_range != NULL) {
+		selector_buf sb;
+		dbg("FOR_EACH_SPD_ROUTE[remote_client_range=%s]... in "PRI_WHERE,
+		    str_selector(filter->remote_client_range, &sb), pri_where(filter->where));
+		hash_t hash = hash_spd_route_remote_client(filter->remote_client_range);
+		return hash_table_bucket(&spd_route_remote_client_hash_table, hash);
+	}
+
+	/* else other queries? */
+	dbg("FOR_EACH_SPD_ROUTE_... in "PRI_WHERE, pri_where(filter->where));
+	return &spd_route_db_list_head;
+}
+
+static bool matches_spd_route_filter(struct spd_route *spd, struct spd_route_filter *filter)
+{
+	if (filter->remote_client_range != NULL &&
+	    !selector_range_eq_selector_range(*filter->remote_client_range, spd->that.client)) {
+		return false;
+	}
+	return true;
+}
+
+bool next_spd_route(enum chrono order, struct spd_route_filter *filter)
+{
+	if (filter->internal == NULL) {
 		/*
 		 * Advance to first entry of the circular list (if the
 		 * list is entry it ends up back on HEAD which has no
 		 * data).
 		 */
-		query->internal = query_head(query)->head.ADV;
+		filter->internal = spd_route_filter_head(filter)->head.next[order];
 	}
 	/* Walk list until an entry matches */
-	query->c = NULL;
-	for (struct list_entry *entry = query->internal;
+	filter->spd = NULL;
+	for (struct list_entry *entry = filter->internal;
 	     entry->data != NULL /* head has DATA == NULL */;
-	     entry = entry->ADV) {
-		struct connection *c = (struct connection *) entry->data;
-		if (query_matches(c, query)) {
+	     entry = entry->next[order]) {
+		struct spd_route *spd = (struct spd_route *) entry->data;
+		if (matches_spd_route_filter(spd, filter)) {
 			/* save connection; but step off current entry */
-			query->internal = entry->ADV;
-			dbg("found "PRI_CO" for "PRI_WHERE,
-			    pri_co(c->serialno), pri_where(query->where));
-			query->c = c;
+			filter->internal = entry->next[order];
+			filter->count++;
+			LSWDBGP(DBG_BASE, buf) {
+				jam_string(buf, "  found ");
+				jam_spd_route(buf, spd);
+			}
+			filter->spd = spd;
 			return true;
 		}
 	}
-	dbg("no match for "PRI_WHERE, pri_where(query->where));
+	dbg("  matches: %d", filter->count);
 	return false;
-#undef ADV
 }
 
-bool new2old_connection(struct connection_query *query)
+struct spd_route *clone_spd_route(struct connection *c, where_t where)
 {
-#define ADV older
-	if (query->internal == NULL) {
-		/*
-		 * Advance to first entry of the circular list (if the
-		 * list is entry it ends up back on HEAD which has no
-		 * data).
-		 */
-		query->internal = query_head(query)->head.ADV;
-	}
-	/* Walk list until an entry matches */
-	query->c = NULL;
-	for (struct list_entry *entry = query->internal;
-	     entry->data != NULL /* head has DATA == NULL */;
-	     entry = entry->ADV) {
-		struct connection *c = (struct connection *) entry->data;
-		if (query_matches(c, query)) {
-			/* save connection; but step off current entry */
-			query->internal = entry->ADV;
-			dbg("found "PRI_CO" for "PRI_WHERE,
-			    pri_co(c->serialno), pri_where(query->where));
-			query->c = c;
-			return true;
-		}
-	}
-	dbg("no match for "PRI_WHERE, pri_where(query->where));
-	return false;
-#undef ADV
+	/* always first!?! */
+	struct spd_route *sr = clone_thing(c->spd, where->func);
+	sr->spd_next = NULL;
+	pexpect(sr->connection == c);
+	/* unshare pointers */
+	sr->this.id.name = EMPTY_CHUNK;
+	sr->that.id.name = EMPTY_CHUNK;
+	sr->this.virt = NULL;
+	sr->that.virt = NULL;
+
+	zero_thing(sr->hash_table_entries); /* keep init_list_entry() happy */
+	init_db_spd_route(sr);
+
+	unshare_connection_end(c, &sr->this);
+	unshare_connection_end(c, &sr->that);
+
+	add_db_spd_route(sr);
+	return sr;
 }
 
 /*
  * Maintain the contents of the hash tables.
- *
- * Unlike serialno, the IKE SPI[ir] keys can change over time.
  */
 
-static struct list_head hash_slots[CONNECTION_HASH_TABLES_ROOF][STATE_TABLE_SIZE];
+HASH_DB(connection,
+	&connection_serialno_hash_table,
+	&connection_that_id_hash_table);
 
-static struct hash_table connection_hash_tables[] = {
-	[CONNECTION_SERIALNO_HASH_TABLE] = {
-		.info = {
-			.name = "st_serialno table",
-			.jam = jam_connection_serialno,
-		},
-		.hasher = connection_serialno_hasher,
-		.entry = connection_serialno_entry,
-		.nr_slots = elemsof(hash_slots[CONNECTION_SERIALNO_HASH_TABLE]),
-		.slots = hash_slots[CONNECTION_SERIALNO_HASH_TABLE],
-	},
-};
+/*
+ * Allocate connections.
+ */
 
-static void add_connection_to_db(struct connection *c)
+static void finish_connection(struct connection *c, const char *name,
+			      co_serial_t serial_from, where_t where)
 {
-	dbg("Connection DB: adding connection \"%s\" "PRI_CO"", c->name, pri_co(c->serialno));
-	passert(c->serialno != UNSET_CO_SERIAL);
+	/* announce it (before code below logs its address) */
+	dbg_alloc(name, c, where);
 
-	/* serial NR list, entries are only added */
-	c->serialno_list_entry = list_entry(&connection_serialno_list_info, c);
-	insert_list_entry(&connection_serialno_list_head,
-			  &c->serialno_list_entry);
-
-	for (unsigned h = 0; h < elemsof(connection_hash_tables); h++) {
-		add_hash_table_entry(&connection_hash_tables[h], c);
-	}
-}
-
-static struct connection *finish_connection(struct connection *c, const char *name, where_t where)
-{
 	c->name = clone_str(name, __func__);
 	c->logger = alloc_logger(c, &logger_connection_vec, where);
 	/* logger is GO! */
+
+	/* needed by jam_spd_route_*() */
+	c->spd.connection = c;
+
+	init_db_connection(c);
+	init_db_spd_route(&c->spd);
+
+	/*
+	 * Update counter, set serialno and add to serialno list.
+	 *
+	 * The connection will be hashed after the caller has finished
+	 * populating it.
+	 */
 	static co_serial_t connection_serialno;
-	/* first save old SERIALNO (0 for new connection) ... */
-	c->serial_from = c->serialno;
-	/* ... then update to new value */
 	connection_serialno++;
+	passert(connection_serialno > 0); /* can't overflow */
 	c->serialno = connection_serialno;
-	add_connection_to_db(c);
-	return c;
+
+	c->serial_from = serial_from;
 }
 
 struct connection *alloc_connection(const char *name, where_t where)
 {
 	struct connection *c = alloc_thing(struct connection, where->func);
-	return finish_connection(c, name, where);
+	finish_connection(c, name, 0/*no template*/, where);
+	return c;
 }
 
 struct connection *clone_connection(const char *name, struct connection *t, where_t where)
 {
 	struct connection *c = clone_thing(*t, where->func);
-	return finish_connection(c, name, where);
+	zero_thing(c->hash_table_entries); /* keep init_list_entry() happy */
+	zero_thing(c->spd.hash_table_entries); /* keep init_list_entry() happy */
+	finish_connection(c, name, t->serialno, where);
+	return c;
 }
 
-void remove_connection_from_db(struct connection *c)
+/*
+ * See also {new2old,old2new}_state()
+ */
+
+static struct list_head *connection_filter_head(struct connection_filter *filter)
 {
-	dbg("Connection DB: deleting connection "PRI_CO, pri_co(c->serialno));
-	remove_list_entry(&c->serialno_list_entry);
-	for (unsigned h = 0; h < elemsof(connection_hash_tables); h++) {
-		del_hash_table_entry(&connection_hash_tables[h], c);
+	if (filter->that_id_eq != NULL) {
+		id_buf idb;
+		dbg("FOR_EACH_CONNECTION[that_id_eq=%s].... in "PRI_WHERE,
+		    str_id(filter->that_id_eq, &idb), pri_where(filter->where));
+		hash_t hash = hash_connection_that_id(filter->that_id_eq);
+		return hash_table_bucket(&connection_that_id_hash_table, hash);
 	}
+
+	dbg("FOR_EACH_CONNECTION_.... in "PRI_WHERE, pri_where(filter->where));
+	return &connection_db_list_head;
 }
 
-void init_connection_db(void)
+static bool matches_connection_filter(struct connection *c, struct connection_filter *filter)
 {
-	for (unsigned h = 0; h < elemsof(connection_hash_tables); h++) {
-		init_hash_table(&connection_hash_tables[h]);
+	if (filter->kind != 0 && filter->kind != c->kind) {
+		return false;
 	}
+	if (filter->name != NULL && !streq(filter->name, c->name)) {
+		return false;
+	}
+	if (filter->this_id_eq != NULL && !id_eq(filter->this_id_eq, &c->spd.this.id)) {
+		return false;
+	}
+	if (filter->that_id_eq != NULL && !id_eq(filter->that_id_eq, &c->spd.that.id)) {
+		return false;
+	}
+	return true; /* sure */
+}
+
+static bool next_connection(enum chrono adv, struct connection_filter *filter)
+{
+	if (filter->internal == NULL) {
+		/*
+		 * Advance to first entry of the circular list (if the
+		 * list is entry it ends up back on HEAD which has no
+		 * data).
+		 */
+		filter->internal = connection_filter_head(filter)->head.next[adv];
+	}
+	/* Walk list until an entry matches */
+	filter->c = NULL;
+	for (struct list_entry *entry = filter->internal;
+	     entry->data != NULL /* head has DATA == NULL */;
+	     entry = entry->next[adv]) {
+		struct connection *c = (struct connection *) entry->data;
+		if (matches_connection_filter(c, filter)) {
+			/* save connection; but step off current entry */
+			filter->internal = entry->next[adv];
+			filter->count++;
+			LSWDBGP(DBG_BASE, buf) {
+				jam_string(buf, "  found ");
+				jam_connection(buf, c);
+			}
+			filter->c = c;
+			return true;
+		}
+	}
+	dbg("  matches: %d", filter->count);
+	return false;
+}
+
+bool next_connection_old2new(struct connection_filter *filter)
+{
+	return next_connection(OLD2NEW, filter);
+}
+
+bool next_connection_new2old(struct connection_filter *filter)
+{
+	return next_connection(NEW2OLD, filter);
 }

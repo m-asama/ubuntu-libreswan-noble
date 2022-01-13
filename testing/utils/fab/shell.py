@@ -22,10 +22,11 @@ from fab import timing
 
 TIMEOUT = 10
 
-# The following prompt is assumed.  It only displays status when it is
-# non-zero:
-PS1='[\\u@\\h \\W$(x=$? ; test $x -ne 0 && echo " $x")]\\$ '
-#PS1='[\\u@\\h \\W $?]\\$ '
+# The following prompt is assumed.
+# - it only displays status when it is non-zero
+# - \h \u \W don't work on NetBSD
+# - OpenBSD doesn't define ${HOST} or ${HOSTNAME}
+PS1='[$USER@$(hostname|sed -e s/\\\\..*//) \\$(s=\\$?;p=\\${PWD##*/};echo \\${p:-/} \\${s#0})]# '
 
 # Named groups for each part of the above
 USERNAME_GROUP = "username"
@@ -56,14 +57,35 @@ def compile_prompt(logger, username=None, hostname=None):
             dollar = "#"
         else:
             dollar = "$"
-    prompt = (r'\[' +
-              r'(?P<' + USERNAME_GROUP + r'>' + (username or USERNAME_PATTERN) + r')' +
-              r'@' +
-              r'(?P<' + HOSTNAME_GROUP + r'>' + (hostname or HOSTNAME_PATTERN) + r')' +
-              r' ' +
-              r'(?P<' + BASENAME_GROUP + r'>' + (BASENAME_PATTERN) + r')' +
-              r'(?P<' + STATUS_GROUP + r'>'   + (STATUS_PATTERN) + r')' +
-              r'\]' +
+
+    # XXX:
+    #
+    # There's this new fangled thing called "bracketed paste mode"
+    # which throws magic escape characters into the output stream.
+    # The below will match them letting KVMSH login.  This doesn't do
+    # anything for *.console.verbose.txt that will likely also be full
+    # of it.
+    #
+    # Can't anchor this pattern to the end-of-buffer using $ as other
+    # random output may appear.
+
+    prompt = (r'(|\x1b\[\?2004h)' + # bracketed paste mode prefix!
+              r'(' +
+              (
+                  (hostname or HOSTNAME_PATTERN)
+              ) +
+              r'|' +
+              (
+                  r'\[' +
+                  r'(?P<' + USERNAME_GROUP + r'>' + (username or USERNAME_PATTERN) + r')' +
+                  r'@' +
+                  r'(?P<' + HOSTNAME_GROUP + r'>' + HOSTNAME_PATTERN + r')' +
+                  r' ' +
+                  r'(?P<' + BASENAME_GROUP + r'>' + (BASENAME_PATTERN) + r')' +
+                  r'(?P<' + STATUS_GROUP + r'>'   + (STATUS_PATTERN) + r')' +
+                  r'\]'
+              ) +
+              r')' +
               r'(?P<' + DOLLAR_GROUP + r'>'   + (dollar or DOLLAR_PATTERN)  + r')' +
               r' ')
     logger.debug("prompt '%s'", prompt)
@@ -122,9 +144,9 @@ class Debug:
 
 class Remote:
 
-    def __init__(self, command, hostname=None, username=None, prefix=""):
+    def __init__(self, command, logger, hostname=None, username=None):
         # Need access to HOSTNAME.
-        self.logger = logutil.getLogger(prefix, __name__, hostname)
+        self.logger = logger
         self.unicode_output_file = None
         self.basename = None
         self.hostname = hostname
@@ -132,7 +154,7 @@ class Remote:
         self.prompt = compile_prompt(self.logger, hostname=hostname, username=username)
         # Create the child: configure -ve timeout parameters to act
         # like poll, and give all methods an explicit default of
-        # TIMEOUT seconds; leave searchwindowsize set to the infinte
+        # TIMEOUT seconds; leave searchwindowsize set to the infinite
         # default so that expect patterns do not mysteriously fail.
         self.logger.debug("spawning '%s'", command)
         self.child = pexpect.spawn(command, timeout=0)
@@ -162,16 +184,27 @@ class Remote:
         self.hostname = hostname
         self.username = username
         self.prompt = compile_prompt(self.logger, hostname=self.hostname, username=self.username)
+
         # Sync with the remote end by matching a known and unique
         # pattern.  Strictly match PATTERN+PROMPT so that earlier
         # prompts that might also be lurking in the output are
         # discarded.
-        number = str(random.randrange(1000000, 100000000))
+        number = str(random.randrange(10000, 1000000))
         sync = "sync=" + number + "=cnyc"
         self.sendline("echo " + sync)
         self.expect(sync.encode() + rb'\s+' + self.prompt.pattern, timeout=timeout)
+
         # Fix the prompt
-        self.run("PS1='" + PS1 + "'")
+        self.run("expr $SHELL : '.*/sh' > /dev/null && set -o promptcmds")
+        self.run("PS1=\"" + PS1 + "\"")
+
+        # Re-sync with the prompt; the string setting the prompt
+        # confuses the prompt match code.  OOPS.
+        number = str(random.randrange(10000, 1000000))
+        sync = "sync=" + number + "=cnyc"
+        self.sendline("echo " + sync)
+        self.expect(sync.encode() + rb'\s+' + self.prompt.pattern, timeout=timeout)
+
         # Set noecho the PTY inside the VM (not pexpect's PTY).
         self.run("export TERM=dumb; unset LS_COLORS; stty sane -echo -onlcr")
 

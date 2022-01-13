@@ -31,11 +31,10 @@ struct fd {
 	refcnt_t refcnt;
 };
 
-struct fd *fd_dup(struct fd *fd, const struct where *where)
+struct fd *fd_addref_where(struct fd *fd, const struct where *where)
 {
 	pexpect(fd == NULL || fd->magic == FD_MAGIC);
-	addref(fd, where);
-	return fd;
+	return addref_where(fd, where);
 }
 
 static void free_fd(void *obj, where_t where)
@@ -44,7 +43,7 @@ static void free_fd(void *obj, where_t where)
 	pexpect(fd->magic == FD_MAGIC);
 	if (close(fd->fd) != 0) {
 		if (DBGP(DBG_BASE)) {
-			llog_errno(DEBUG_STREAM, &failsafe_logger, errno,
+			llog_errno(DEBUG_STREAM, &global_logger, errno,
 				   "freeref "PRI_FD" close() failed "PRI_WHERE/*: */,
 				   pri_fd(fd), pri_where(where));
 		}
@@ -56,9 +55,9 @@ static void free_fd(void *obj, where_t where)
 	pfree(fd);
 }
 
-void close_any_fd(struct fd **fd, where_t where)
+void fd_delref_where(struct fd **fd, where_t where)
 {
-	delref(fd, where);
+	delref_where(fd, where);
 }
 
 void fd_leak(struct fd *fd, where_t where)

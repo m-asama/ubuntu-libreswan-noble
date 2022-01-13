@@ -29,9 +29,7 @@ config.mk = true
 if-enabled = $(if $(filter true, $($(strip $(1)))),$(2),$(3))
 
 
-#
-#
-# TODO: Some creative ifeq ($(BUILDENV,xxx) to automatically determine
+# TODO: Some creative ifeq ($(OSDEP,xxx) to automatically determine
 # where we are building on and disable things
 
 #  Doc:		man make
@@ -42,20 +40,20 @@ if-enabled = $(if $(filter true, $($(strip $(1)))),$(2),$(3))
 include ${LIBRESWANSRCDIR}/mk/local.mk
 
 # Pull in the target/build/host description and get a definition of
-# OBJDIR, BUILDENV, et.al.
+# OBJDIR, OSDEP, et.al.
 include ${LIBRESWANSRCDIR}/mk/objdir.mk
 
 # Pull in OSDEP specific makefile stub.
 #
 # Don't try to deal with OS family variants (debian vs fedora vs ...)
 # needing different build options (e.g., auditing, fips).  Instead,
-# put all that code in the OS family ${BUILDENV}.mk file - the logic
-# ends up being a horrible mess so that hopefully keeps it a little
-# contained.
+# put all that code in the OS family $(OSDEP).mk file - the logic ends
+# up being a horrible mess so hopefully that helps to keep the mess
+# within the family.
 #
 # Using the "build" machine to select "target" configuration options
 # is, to say the least, a little weird.  It's "historic".
-include ${LIBRESWANSRCDIR}/mk/defaults/${BUILDENV}.mk
+include ${LIBRESWANSRCDIR}/mk/defaults/${OSDEP}.mk
 
 # "Final" and "finally" refer to where the files will end up on the
 # running IPsec system, as opposed to where they get installed by our
@@ -194,6 +192,12 @@ MANDIR ?= $(DESTDIR)$(FINALMANDIR)
 # where configuration files go
 FINALSYSCONFDIR ?= /etc
 
+# where INITSYSTEM files go
+FINALINITSYSTEMDIR ?= $(FINALSYSCONFDIR)/$(INITSYSTEM)
+INITSYSTEMDIR ?= $(DESTDIR)$(FINALINITSYSTEMDIR)
+FINALINITSYSTEMEXAMPLESDIR ?= $(PREFIX)/share/examples/$(INITSYSTEM)
+INITSYSTEMEXAMPLESDIR ?= $(DESTDIR)$(FINALINITSYSTEMEXAMPLESDIR)
+
 # run dir - defaults to /run/pluto
 # Some older systems might need to set this to /var/run/pluto
 FINALRUNDIR ?= /run/pluto
@@ -258,6 +262,7 @@ FINALINITDDIR ?= $(shell for d in $(INITDDIRS) ; \
 		do if test -d $(DESTDIR)/$$d ; \
 		then echo $$d ; exit 0 ; \
 		fi ; done ; echo $(INITDDIR_DEFAULT) )
+# XXX: overlaps FINALINITSYSTEMDIR
 INITDDIR ?= $(DESTDIR)$(FINALINITDDIR)
 
 # PYTHON_BINARY is used for python scripts shebang
@@ -433,10 +438,10 @@ HAVE_BROKEN_POPEN ?= false
 
 NONINTCONFIG = oldconfig
 
--include ${LIBRESWANSRCDIR}/Makefile.ver
+include $(top_srcdir)/mk/version.mk
 
-# make sure we only run this once per build,  its too expensive to run
-# every time Makefile.inc is included
+# Make sure we only run this once per build, its too expensive to run
+# every time mk/config.mk is included
 ifndef IPSECVERSION
  ifeq ($(VERSION_ADD_GIT_DIRTY),true)
   ADD_GIT_DIRTY = --add-git-diry
@@ -476,49 +481,53 @@ WHACKLIB = ${OBJDIRTOP}/lib/libwhack/libwhack.a
 IPSECCONFLIB = ${OBJDIRTOP}/lib/libipsecconf/libipsecconf.a
 
 # export everything so that scripts can use them.
-export LIBSWANDIR LIBRESWANSRCDIR ARCH
+export LIBSWANDIR LIBRESWANSRCDIR
 export LIBRESWANLIB LSWTOOLLIB
 export WHACKLIB IPSECCONFLIB
 
 IPSEC_SECRETS_FILE ?= $(FINALCONFDIR)/ipsec.secrets
 
 # how to do variable substitution in sed-transformed files
-TRANSFORM_VARIABLES = sed -e "s:@IPSECVERSION@:$(IPSECVERSION):g" \
+TRANSFORM_VARIABLES = sed \
 			-e "/@${OSDEP}_START@/,/@${OSDEP}_END@/d" \
-			-e "s:@OSDEP@:${OSDEP}:g" \
+			-e "s:@DOCKER_PLUTONOFORK@:$(DOCKER_PLUTONOFORK):g" \
 			-e "s:@EXAMPLECONFDIR@:$(EXAMPLECONFDIR):g" \
 			-e "s:@FINALCONFDDIR@:$(FINALCONFDDIR):g" \
 			-e "s:@FINALCONFDIR@:$(FINALCONFDIR):g" \
 			-e "s:@FINALCONFFILE@:$(FINALCONFFILE):g" \
 			-e "s:@FINALDOCDIR@:$(FINALDOCDIR):g" \
 			-e "s:@FINALEXAMPLECONFDIR@:$(FINALEXAMPLECONFDIR):g" \
+			-e "s:@FINALINITDDIR@:$(FINALINITDDIR):g" \
+			-e "s:@FINALINITSYSTEMDIR@:$(FINALINITSYSTEMDIR):g" \
+			-e "s:@FINALINITSYSTEMEXAMPLESDIR@:$(FINALINITSYSTEMEXAMPLESDIR):g" \
 			-e "s:@FINALLIBEXECDIR@:$(FINALLIBEXECDIR):g" \
 			-e "s:@FINALLOGDIR@:$(FINALLOGDIR):g" \
 			-e "s:@FINALLOGROTATEDDIR@:$(FINALLOGROTATEDDIR):g" \
-			-e "s:@FINALINITDDIR@:$(FINALINITDDIR):g" \
 			-e "s:@FINALSBINDIR@:$(FINALSBINDIR):g" \
 			-e "s:@FINALSYSCONFDIR@:$(FINALSYSCONFDIR):g" \
 			-e "s:@FINALVARDIR@:$(FINALVARDIR):g" \
+			-e "s:@INITSYSTEM@:$(INITSYSTEM):g" \
+			-e "s:@IPSECVERSION@:$(IPSECVERSION):g" \
 			-e "s:@IPSEC_CONF@:$(FINALCONFFILE):g" \
 			-e "s:@IPSEC_CONFDDIR@:$(FINALCONFDDIR):g" \
-			-e "s:@IPSEC_RUNDIR@:$(FINALRUNDIR):g" \
+			-e "s:@IPSEC_EXECDIR@:$(FINALLIBEXECDIR):g" \
 			-e "s:@IPSEC_NSSDIR@:$(FINALNSSDIR):g" \
 			-e "s:@IPSEC_PPKDIR@:$(FINALPPKDIR):g" \
-			-e "s:@IPSEC_EXECDIR@:$(FINALLIBEXECDIR):g" \
-			-e "s:@IPSEC_VARDIR@:$(FINALVARDIR):g" \
+			-e "s:@IPSEC_RUNDIR@:$(FINALRUNDIR):g" \
 			-e "s:@IPSEC_SBINDIR@:$(FINALSBINDIR):g" \
 			-e "s:@IPSEC_SECRETS_FILE@:$(IPSEC_SECRETS_FILE):g" \
-			-e "s:@MODPROBEBIN@:$(MODPROBEBIN):g" \
+			-e "s:@IPSEC_VARDIR@:$(FINALVARDIR):g" \
 			-e "s:@MODPROBEARGS@:$(MODPROBEARGS):g" \
+			-e "s:@MODPROBEBIN@:$(MODPROBEBIN):g" \
+			-e "s:@OSDEP@:${OSDEP}:g" \
 			-e "s:@PYTHON_BINARY@:$(PYTHON_BINARY):g" \
+			-e "s:@SD_PLUTO_OPTIONS@:$(SD_PLUTO_OPTIONS):g" \
+			-e "s:@SD_RESTART_TYPE@:$(SD_RESTART_TYPE):g" \
+			-e "s:@SD_TYPE@:$(SD_TYPE):g" \
+			-e "s:@SD_WATCHDOGSEC@:$(SD_WATCHDOGSEC):g" \
 			-e "s:@SHELL_BINARY@:$(SHELL_BINARY):g" \
 			-e "s:@USE_DEFAULT_CONNS@:$(USE_DEFAULT_CONNS):g" \
-			-e "s:@SD_TYPE@:$(SD_TYPE):g" \
-			-e "s:@SD_RESTART_TYPE@:$(SD_RESTART_TYPE):g" \
-			-e "s:@SD_PLUTO_OPTIONS@:$(SD_PLUTO_OPTIONS):g" \
-			-e "s:@SD_WATCHDOGSEC@:$(SD_WATCHDOGSEC):g" \
-			-e "s:@INITSYSTEM@:$(INITSYSTEM):g" \
-			-e "s:@DOCKER_PLUTONOFORK@:$(DOCKER_PLUTONOFORK):g" \
+			$(NULL)
 
 # For KVM testing setup
 #POOL ?= ${LIBRESWANSRCDIR}/pool
@@ -560,15 +569,14 @@ USE_BSDKAME ?= false
 USE_XFRM_INTERFACE ?= true
 
 ifeq ($(USE_XFRM),true)
-USERLAND_CFLAGS += -DXFRM_SUPPORT
+USERLAND_CFLAGS += -DKERNEL_XFRM
 ifeq ($(USE_XFRM_INTERFACE), true)
 USERLAND_CFLAGS += -DUSE_XFRM_INTERFACE
 endif
 endif
 
 ifeq ($(USE_BSDKAME),true)
-USE_XFRM ?= false
-USERLAND_CFLAGS += -DBSD_KAME
+USERLAND_CFLAGS += -DKERNEL_BSDKAME
 endif
 
 ifeq ($(USE_DNSSEC),true)

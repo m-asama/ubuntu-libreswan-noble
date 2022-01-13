@@ -1,6 +1,6 @@
 # KVM make targets, for Libreswan
 #
-# Copyright (C) 2015-2020 Andrew Cagney
+# Copyright (C) 2015-2021 Andrew Cagney
 #
 # This program is free software; you can redistribute it and/or modify it
 # under the terms of the GNU General Public License as published by the
@@ -18,26 +18,36 @@
 # as .PHONY.  Sigh!
 
 # Note: for pattern targets, the value of % can be found in the make
-# variable '$*'.  It is used to extract the DOMAIN from targets like
+# variable '$*' (why not $%!?!?!, because that was used for archives).
+# It is used to extract the DOMAIN from targets like
 # kvm-install-DOMAIN.
+
+empty =
+comma = ,
+sp = $(empty) $(empty)
+# the first blank line is ignored
+define crlf
+
+
+endef
 
 #
 # The guest operating system.
 #
 # Pull in all its defaults so that they override everything below.
 
-KVM_GUEST_OS ?= f32
-KVM_GUEST_OS_BSD?= openbsd67
-include testing/libvirt/$(KVM_GUEST_OS).mk
-include testing/libvirt/BSD/$(KVM_GUEST_OS_BSD).mk
-include testing/libvirt/debian.mk
+include testing/libvirt/fedora/fedora.mk
+include testing/libvirt/netbsd/netbsd.mk
+include testing/libvirt/openbsd/openbsd67.mk
 
 #
 # where things live and what gets created
 #
 
+# can be a separate directories
 KVM_SOURCEDIR ?= $(abs_top_srcdir)
 KVM_TESTINGDIR ?= $(abs_top_srcdir)/testing
+
 # An educated guess ...
 KVM_POOLDIR ?= $(abspath $(abs_top_srcdir)/../pool)
 KVM_LOCALDIR ?= $(KVM_POOLDIR)
@@ -61,7 +71,7 @@ KVM_GID ?= $(shell id -g $(KVM_GROUP))
 
 KVM_CONNECTION ?= qemu:///system
 
-VIRSH = sudo virsh --connect $(KVM_CONNECTION)
+VIRSH = sudo virsh --connect=$(KVM_CONNECTION)
 
 
 #
@@ -75,11 +85,14 @@ KVM_USE_NSS_KDF ?= true
 KVM_ALL_ALGS ?= false
 KVM_USE_SECCOMP ?= true
 KVM_USE_LABELED_IPSEC ?= true
-KVM_SD_RESTART_TYPE=no
+KVM_SD_RESTART_TYPE ?= no
 KVM_USE_FIPSCHECK ?= false
 KVM_FINALNSSDIR ?= $(FINALCONFDIR)/ipsec.d
+KVM_FEDORA_NSS_CFLAGS ?=
+KVM_FEDORA_NSS_LDFLAGS ?=
 
-KVM_MAKEFLAGS ?= \
+KVM_MAKEFLAGS ?= -j$(shell expr $(KVM_WORKERS) + 1)
+KVM_FEDORA_MAKEFLAGS = \
 	USE_EFENCE=$(KVM_USE_EFENCE) \
 	ALL_ALGS=$(KVM_ALL_ALGS) \
 	USE_SECCOMP=$(KVM_USE_SECCOMP) \
@@ -88,8 +101,10 @@ KVM_MAKEFLAGS ?= \
 	SD_RESTART_TYPE=$(KVM_SD_RESTART_TYPE) \
 	USE_NSS_KDF=$(KVM_USE_NSS_KDF) \
 	FINALNSSDIR=$(KVM_FINALNSSDIR) \
-	USE_FIPSCHECK=$(KVM_USE_FIPSCHECK)
-
+	USE_FIPSCHECK=$(KVM_USE_FIPSCHECK) \
+	$(if $(KVM_FEDORA_NSS_CFLAGS),NSS_CFLAGS="$(KVM_FEDORA_NSS_CFLAGS)") \
+	$(if $(KVM_FEDORA_NSS_LDFLAGS),NSS_LDFLAGS="$(KVM_FEDORA_NSS_LDFLAGS)") \
+	$(NULL)
 
 #
 # Generate local names using prefixes
@@ -107,190 +122,146 @@ KVM_FIRST_PREFIX = $(call strip-prefix,$(firstword $(KVM_PREFIXES)))
 print-kvm-prefixes: ; @echo "$(KVM_PREFIXES)"
 
 
+# Fine-tune the BASE and BUILD machines.
 #
-# manipulate QEMU snapshots
+# BASE is kept small.
 #
+# BUILD is more complex:
+#
+# CPUs: so as to not over allocate host cores, stick with
+# $(KVM_WORKERS) (default 1). The heuristic is to set $(KVM_WORKERS)
+# to #cores/2 - as it seems that a [booting] machine ties up two
+# cores.
+#
+# Memory: a test typically requires two 512mb VMs. With $(KVM_WORKERS)
+# that makes at least $(KVM_WORKERS)*2*512mb of ram being used by
+# tests VMs.  Boost build's memory by that amount.
+#
+# XXX: Ignore KVM_PREFIXES, it is probably going away.
 
-QEMU_IMG ?= sudo qemu-img
-SNAPSHOT_REVERT ?= 								\
-	snapshot_revert() 							\
-	{									\
-		snapshot=$$1 ;							\
-		disk=$$2 ;							\
-		$(QEMU_IMG) snapshot -l $${disk} |				\
-		grep $${snapshot} |						\
-		tail -1 |							\
-		while read n s ignore; do					\
-			echo "$${s}: reverting to snapshot $${n}" ;		\
-			$(QEMU_IMG) snapshot -a $${s} $${disk} ;		\
-		done ;								\
-	} ;									\
-	snapshot_revert
-
-# Take a new snapshot; delete any old snapshots.
-SNAPSHOT_DELETE ?=								\
-	snapshot_delete()							\
-	{									\
-		snapshot=$$1 ;							\
-		disk=$$2 ;							\
-		echo "$${disk}: deleting all '$$snapshot' snapshots" ;		\
-		$(QEMU_IMG) snapshot -l $${disk} |				\
-		grep $${snapshot} |						\
-		while read n s ignore ; do					\
-			echo "$${disk}: deleting '$${snapshot}' snapshot $${n}" ; \
-			$(QEMU_IMG) snapshot -d $${s} $${disk} ;		\
-		done ;								\
-	} ;									\
-	snapshot_delete
-
-# Take a new snapshot; delete any old snapshots.
-SNAPSHOT_TAKE ?=								\
-	snapshot_take()								\
-	{									\
-		snapshot=$$1 ;							\
-		disk=$$2 ;							\
-		$(QEMU_IMG) snapshot -l $${disk} |				\
-		grep $${snapshot} |						\
-		while read n s ignore ; do					\
-			echo "$${s}: deleting snapshot $${n}" ;			\
-			$(QEMU_IMG) snapshot -d $${s} $${disk} ;		\
-		done ;								\
-		echo "$${snapshot}: new snapshot created" ;			\
-		$(QEMU_IMG) snapshot -c $${snapshot} $${disk} ;			\
-	} ;									\
-	snapshot_take
-
-
-VIRT_INSTALL ?= sudo virt-install --connect $(KVM_CONNECTION) --check path_in_use=off
-VIRT_CPU ?= --cpu host-passthrough
+VIRT_INSTALL ?= sudo virt-install
+VIRT_CPU ?= --cpu=host-passthrough
 VIRT_DISK_SIZE_GB ?=8
-VIRT_RND ?= --rng type=random,device=/dev/random
-VIRT_SECURITY ?= --security type=static,model=dac,label='$(KVM_UID):$(KVM_GID)',relabel=yes
+VIRT_RND ?= --rng=type=random,device=/dev/random
+VIRT_SECURITY ?= --security=type=static,model=dac,label='$(KVM_UID):$(KVM_GID)',relabel=yes
 VIRT_GATEWAY ?= --network=network:$(KVM_GATEWAY),model=virtio
-VIRT_SOURCEDIR ?= --filesystem type=mount,accessmode=squash,source=$(KVM_SOURCEDIR),target=source
-VIRT_TESTINGDIR ?= --filesystem type=mount,accessmode=squash,source=$(KVM_TESTINGDIR),target=testing
-VIRT_POOLDIR ?= --filesystem type=mount,accessmode=squash,source=$(KVM_POOLDIR),target=pool
-KVM_OS_VARIANT ?= $(KVM_GUEST_OS)
-VIRT_OS_VARIANT ?= --os-variant $(KVM_OS_VARIANT)
+VIRT_POOLDIR ?= --filesystem=target=pool,type=mount,accessmode=squash,source=$(KVM_POOLDIR)
+VIRT_SOURCEDIR ?= --filesystem=target=source,type=mount,accessmode=squash,source=$(KVM_SOURCEDIR)
+VIRT_TESTINGDIR ?= --filesystem=target=testing,type=mount,accessmode=squash,source=$(KVM_TESTINGDIR)
 
-VIRT_INSTALL_BASE_FLAGS = --memory 1024
-VIRT_INSTALL_BUILD_FLAGS = --memory 2048 --vcpus 2
-
-VIRT_INSTALL_COMMAND = \
-	$(VIRT_INSTALL) \
-	$(VIRT_OS_VARIANT) \
-	--vcpus=1 \
-	--nographics \
+VIRT_INSTALL_FLAGS = \
+	--connect=$(KVM_CONNECTION) \
+	--check=path_in_use=off \
+	--graphics=none \
+	--virt-type=kvm \
+	--noreboot \
+	--console=pty,target_type=serial \
+	--vcpus=$(KVM_WORKERS) \
+	--memory=$(shell expr 1024 + $(KVM_WORKERS) \* 2 \* 512) \
+	$(VIRT_CPUS) \
 	$(VIRT_CPU) \
 	$(VIRT_GATEWAY) \
 	$(VIRT_RND) \
 	$(VIRT_SECURITY) \
-	$(VIRT_SOURCEDIR) \
-	$(VIRT_TESTINGDIR) \
-	$(VIRT_POOLDIR) \
-	--noreboot
-
-
-# To avoid the problem where the host has no "default" KVM network
-# (there's a rumour that libreswan's main testing machine has this
-# problem) define a dedicated swandefault gateway.
-
-KVM_GATEWAY ?= swandefault
-
+	$(VIRT_POOLDIR)
 
 #
 # Hosts
 #
 
-KVM_BASE_HOST = swan$(KVM_GUEST_OS)base
+KVM_DEBIAN_HOSTS =
+KVM_FEDORA_HOSTS = east west north road nic
+ifdef KVM_NETBSD
+KVM_NETBSD_HOSTS = netbsde netbsdw
+endif
+KVM_OPENBSD_HOSTS ?= openbsde openbsdw
 
-KVM_BUILD_HOST = build
-KVM_BUILD_HOST_CLONES = $(filter-out $(KVM_BASIC_HOSTS), $(KVM_LINUX_HOSTS))
+KVM_TEST_HOSTS = $(foreach platform, $(KVM_PLATFORMS), $(KVM_$($(platform))_HOSTS))
+KVM_BUILD_HOSTS = $(foreach platform, $(KVM_PLATFORMS), $(foreach variant, base upgrade build, $(platform)-$(variant)))
 
-KVM_LIBVIRT_HOSTS = $(notdir $(wildcard testing/libvirt/vm/*[a-z]))
-KVM_OPENBSD_HOSTS = $(filter openbsd%, $(KVM_LIBVIRT_HOSTS))
-KVM_LINUX_HOSTS = $(filter-out $(KVM_BASIC_HOSTS), $(filter-out openbsd%, $(KVM_LIBVIRT_HOSTS)))
-KVM_BASIC_HOSTS = nic
-KVM_TEST_HOSTS ?= $(KVM_LINUX_HOSTS) $(KVM_BASIC_HOSTS) $(KVM_OPENBSD_HOSTS)
-
-KVM_LOCAL_HOSTS = $(sort $(KVM_BUILD_HOST) $(KVM_TEST_HOSTS))
-
-KVM_HOSTS = $(KVM_BASE_HOST) $(KVM_LOCAL_HOSTS)
-
+KVM_HOSTS = $(KVM_TEST_HOSTS) $(KVM_BUILD_HOSTS)
 
 #
 # Domains
 #
 
-KVM_BASE_DOMAIN = $(addprefix $(KVM_FIRST_PREFIX), $(KVM_BASE_HOST))
-KVM_BASE_DOMAIN_CLONES = $(KVM_BUILD_DOMAIN) $(KVM_BASIC_DOMAINS)
+# so that $($*) conversts % to upper case
+fedora = FEDORA
+debian = DEBIAN
+netbsd = NETBSD
+openbsd = OPENBSD
 
-KVM_BASIC_DOMAINS = $(call add-kvm-prefixes, $(KVM_BASIC_HOSTS))
+#KVM_PLATFORMS += debian
+KVM_PLATFORMS += fedora
+KVM_PLATFORMS += netbsd
+KVM_PLATFORMS += openbsd
 
-KVM_BUILD_DOMAIN = $(addprefix $(KVM_FIRST_PREFIX), $(KVM_BUILD_HOST))
-KVM_BUILD_DOMAIN_CLONES = $(call add-kvm-prefixes, $(KVM_BUILD_HOST_CLONES))
+KVM_POOLDIR_PREFIX = $(KVM_POOLDIR)/$(KVM_FIRST_PREFIX)
+KVM_LOCALDIR_PREFIXES = \
+	$(call strip-prefix, \
+		$(foreach prefix, $(KVM_PREFIXES), \
+			$(addprefix $(KVM_LOCALDIR)/, $(prefix))))
+add-kvm-localdir-prefixes = \
+	$(foreach prefix, $(KVM_LOCALDIR_PREFIXES), \
+		$(patsubst %, $(prefix)%, $(1)))
 
-KVM_OPENBSD_DOMAIN_CLONES = $(call add-kvm-prefixes, $(KVM_OPENBSD_HOSTS))
+# full path
+KVM_DEBIAN_CLONES = $(call add-kvm-localdir-prefixes, $(KVM_DEBIAN_HOSTS))
+KVM_FEDORA_CLONES = $(call add-kvm-localdir-prefixes, $(KVM_FEDORA_HOSTS))
+KVM_OPENBSD_CLONES = $(call add-kvm-localdir-prefixes, $(KVM_OPENBSD_HOSTS))
+KVM_NETBSD_CLONES = $(call add-kvm-localdir-prefixes, $(KVM_NETBSD_HOSTS))
+KVM_CLONES = $(strip $(foreach os, $(KVM_PLATFORMS), $(KVM_$($(os))_CLONES)))
 
 KVM_TEST_DOMAINS = $(call add-kvm-prefixes, $(KVM_TEST_HOSTS))
 
-KVM_LOCAL_DOMAINS = $(sort $(KVM_BUILD_DOMAIN) $(KVM_TEST_DOMAINS))
+KVM_LOCAL_DOMAINS = $(sort $(KVM_TEST_DOMAINS))
 
-KVM_DOMAINS = $(KVM_BASE_DOMAIN) $(KVM_LOCAL_DOMAINS)
+KVM_DOMAINS =  $(sort $(KVM_LOCAL_DOMAINS) $(XXX_WHAT_ABOUT_NEW_DOMAINS))
 
 #
 # Other utilities and directories
 #
 
-KVMSH ?= $(KVM_PYTHON) $(abs_top_srcdir)/testing/utils/kvmsh.py
-KVMRUNNER ?= $(KVM_PYTHON) $(abs_top_srcdir)/testing/utils/kvmrunner.py
-KVMRESULTS ?= $(KVM_PYTHON) $(abs_top_srcdir)/testing/utils/kvmresults.py
-KVMTEST ?= $(KVM_PYTHON) $(abs_top_srcdir)/testing/utils/kvmtest.py
+KVMSH ?= $(KVM_PYTHON) testing/utils/kvmsh.py
+KVMRUNNER ?= $(KVM_PYTHON) testing/utils/kvmrunner.py
+KVMRESULTS ?= $(KVM_PYTHON) testing/utils/kvmresults.py
+KVMTEST ?= $(KVM_PYTHON) testing/utils/kvmtest.py
 
-KVM_OBJDIR = OBJ.kvm
-
-RPM_VERSION = $(shell make showrpmversion)
+RPM_VERSION = $(shell make --no-print-directory showrpmversion)
 RPM_PREFIX  = libreswan-$(RPM_VERSION)
 RPM_BUILD_CLEAN ?= --rmsource --rmspec --clean
 
-# file to mark keys are up-to-date
-KVM_KEYS = testing/x509/keys/up-to-date
-
 
 #
-# For when HOST!=DOMAIN, generate maps from the host rule to the
-# domain rule.
+# Detect a fresh boot of the host machine.  Use this as a dependency
+# for actions that should only be run once after each boot.
+#
+# The first time $(MAKE) is run after a boot, this file is touched,
+# any further rules leave the file alone.
 #
 
-define kvm-HOST-DOMAIN
-  #(info kvm-HOST-DOMAIN prefix=$(1) host=$(2) suffix=$(3))
-  .PHONY: $(1)$(2)$(3)
-  $(1)$(2)$(3): $(1)$$(addprefix $$(KVM_FIRST_PREFIX),$(2))$(3)
-endef
-
-
+KVM_FRESH_BOOT_FILE = $(KVM_POOLDIR_PREFIX)boot.ok
+$(KVM_FRESH_BOOT_FILE): $(firstword $(wildcard /var/run/rc.log /var/log/boot.log)) | $(KVM_LOCALDIR)
+	touch $@
 
 #
-# Check that things are correctly configured for creating the KVM
-# domains
+# Check that there is enough entoropy for running the domains.
 #
 # Only do this once per boot.
 #
 
-KVM_BOOT_FILE = $(firstword $(wildcard /var/run/rc.log /var/log/boot.log))
-
-KVM_ENTROPY_FILE ?= /proc/sys/kernel/random/entropy_avail
-
-$(KVM_LOCALDIR)/$(KVM_FIRST_PREFIX)entropy-ok: $(KVM_BOOT_FILE) | $(KVM_LOCALDIR)
-	@if test ! -r $(KVM_ENTROPY_FILE); then				\
+KVM_HOST_ENTROPY_FILE ?= /proc/sys/kernel/random/entropy_avail
+KVM_HOST_ENTROPY_OK = $(KVM_POOLDIR_PREFIX)entropy.ok
+$(KVM_HOST_ENTROPY_OK): $(KVM_FRESH_BOOT_FILE) | $(KVM_POOLDIR)
+	@if test ! -r $(KVM_HOST_ENTROPY_FILE); then			\
 		echo no entropy to check ;				\
-	elif test $$(cat $(KVM_ENTROPY_FILE)) -gt 100 ; then		\
+	elif test $$(cat $(KVM_HOST_ENTROPY_FILE)) -gt 100 ; then	\
 		echo lots of entropy ;					\
 	else								\
 		echo ;							\
 		echo  According to:					\
 		echo ;							\
-		echo      $(KVM_ENTROPY_FILE) ;				\
+		echo      $(KVM_HOST_ENTROPY_FILE) ;			\
 		echo ;							\
 		echo  your computer does not have much entropy ;	\
 		echo ;							\
@@ -300,20 +271,23 @@ $(KVM_LOCALDIR)/$(KVM_FIRST_PREFIX)entropy-ok: $(KVM_BOOT_FILE) | $(KVM_LOCALDIR
 	fi
 	touch $@
 
-KVM_QEMUDIR ?= /var/lib/libvirt/qemu
+KVM_HOST_OK += $(KVM_HOST_ENTROPY_OK)
 
 #
-# Use $(KVM_BOOT_FILE) to trigger a check that the qemudir is still ok.
+# Check that the QEMUDIR is writeable by us.
 #
 # (assumes that the machine is rebooted after a qemu update)
 #
 
-$(KVM_LOCALDIR)/$(KVM_FIRST_PREFIX)qemudir-ok: $(KVM_BOOT_FILE) | $(KVM_LOCALDIR)
-	@if ! test -w $(KVM_QEMUDIR) ; then				\
+
+KVM_HOST_QEMUDIR ?= /var/lib/libvirt/qemu
+KVM_HOST_QEMUDIR_OK = $(KVM_POOLDIR_PREFIX)qemudir.ok
+$(KVM_HOST_QEMUDIR_OK): $(KVM_FRESH_BOOT_FILE) | $(KVM_POOLDIR)
+	@if ! test -w $(KVM_HOST_QEMUDIR) ; then			\
 		echo ;							\
 		echo "  The directory:" ;				\
 		echo ;							\
-		echo "     $(shell ls -ld $(KVM_QEMUDIR))" ;		\
+		echo "     $(shell ls -ld $(KVM_HOST_QEMUDIR))" ;	\
 		echo ;							\
 		echo "  is not writeable." ;				\
 		echo ;							\
@@ -324,6 +298,18 @@ $(KVM_LOCALDIR)/$(KVM_FIRST_PREFIX)qemudir-ok: $(KVM_BOOT_FILE) | $(KVM_LOCALDIR
 	fi
 	touch $@
 
+KVM_HOST_OK += $(KVM_HOST_QEMUDIR_OK)
+
+#
+# ensure that NFS is running and everything is exported
+#
+
+KVM_HOST_NFS_OK = $(KVM_POOLDIR_PREFIX)nfs.ok
+$(KVM_HOST_NFS_OK): testing/libvirt/nfs.sh $(KVM_FRESH_BOOT_FILE) | $(KVM_POOLDIR)
+	sh testing/libvirt/nfs.sh $(KVM_POOLDIR) $(KVM_SOURCEDIR) $(KVM_TESTINGDIR)
+	touch $@
+
+KVM_HOST_OK += $(KVM_HOST_NFS_OK)
 
 #
 # Don't create $(KVM_POOLDIR) - let the user do that as it lives
@@ -374,7 +360,7 @@ endif
 # yet passed?  Since each alternative has merit, let the user decide
 # by providing both kvm-test and kvm-retest.
 
-KVM_TESTS ?= testing/pluto
+KVM_TESTS ?= $(KVM_TESTINGDIR)/pluto
 
 # Given a make command like:
 #
@@ -394,18 +380,15 @@ web-pages-disabled:
 
 # Run the testsuite.
 #
-# - depends on kvm-keys and not $(KVM_KEYS) so that the check that the
-#   keys are up-to-date is run.
+# - depends on kvm-keys-ok and not kvm-keys or $(KVM_KEYS) so that the
+#   check that the keys are up-to-date is run.
 #
 # - need local domains shutdown as, otherwise, test domains can refuse
 #   to boot because the domain they were cloned from is still running.
 
 define kvm-test
 .PHONY: $(1)
-$(1): 		$(KVM_LOCALDIR)/$(KVM_FIRST_PREFIX)qemudir-ok \
-		$(KVM_LOCALDIR)/$(KVM_FIRST_PREFIX)entropy-ok \
-		kvm-keys-ok \
-		kvm-shutdown-local-domains
+$(1): $(KVM_HOST_OK) kvm-keys-ok kvm-shutdown
 	@$(MAKE) $$(if $$(WEB_ENABLED), web-test-prep, -s web-pages-disabled)
 	: kvm-test target=$(1) param=$(2)
 	: KVM_TESTS=$(STRIPPED_KVM_TESTS)
@@ -430,17 +413,15 @@ kvm-status:
 	test -s "$(KVM_PIDFILE)" && ps $(file < $(KVM_PIDFILE))
 
 # "test" and "check" just runs the entire testsuite.
-$(eval $(call kvm-test,kvm-check kvm-test, --test-status "good"))
+KVM_TEST_STATUS ?= good$(if $(KVM_NETBSD),|netbsd)
+$(eval $(call kvm-test,kvm-check kvm-test, --test-status "$(KVM_TEST_STATUS)"))
 
 # "retest" and "recheck" re-run the testsuite updating things that
 # didn't pass.
-$(eval $(call kvm-test,kvm-retest kvm-recheck, --test-status "good" --skip passed))
+$(eval $(call kvm-test,kvm-retest kvm-recheck, --test-status "$(KVM_TEST_STATUS)" --skip passed))
 
 # clean up; accept pretty much everything
-KVM_TEST_CLEAN_TARGETS = \
-	clean-kvm-check kvm-clean-check kvm-check-clean \
-	clean-kvm-test kvm-clean-test kvm-test-clean \
-	clean-kvm-tests kvm-clean-tests kvm-tests-clean
+KVM_TEST_CLEAN_TARGETS = kvm-clean-check kvm-check-clean kvm-clean-test kvm-test-clean
 .PHONY: $(KVM_TEST_CLEAN_TARGETS)
 $(KVM_TEST_CLEAN_TARGETS):
 	find $(STRIPPED_KVM_TESTS) -name OUTPUT -type d -prune -print0 | xargs -0 -r rm -r
@@ -452,25 +433,6 @@ kvm-results:
 kvm-diffs:
 	$(KVMRESULTS) $(KVMRESULTS_FLAGS) $(KVM_TEST_FLAGS) $(STRIPPED_KVM_TESTS) $(if $(KVM_BASELINE),--baseline $(KVM_BASELINE)) --print diffs
 
-KVM_MODIFIED_TESTS = git status testing/pluto/*/ | awk '/(modified|deleted|renamed):/ { print $$NF }' | cut -d/ -f1-3 | sort -u
-
-.PHONY: kvm-modified
-kvm-modified:
-	@$(KVM_MODIFIED_TESTS)
-.PHONY: kvm-modified-test kvm-modified-check
-kvm-modified-test kvm-modified-check:
-	$(MAKE) kvm-test KVM_TESTS="$$($(KVM_MODIFIED_TESTS))"
-.PHONY: kvm-modified-retest kvm-modified-recheck
-kvm-modified-retest kvm-modified-recheck:
-	$(MAKE) kvm-retest KVM_TESTS="$$($(KVM_MODIFIED_TESTS))"
-.PHONY: kvm-modified-results
-kvm-modified-results:
-	$(KVMRESULTS) $$($(KVM_MODIFIED_TESTS))
-.PHONY: kvm-modified-diffs
-kvm-modified-diffs:
-	$(KVMRESULTS) --print diffs $$($(KVM_MODIFIED_TESTS))
-
-
 #
 # Build the KVM keys using the KVM.
 #
@@ -480,9 +442,9 @@ kvm-modified-diffs:
 # invoked by testing/pluto/Makefile which relies on old domain
 # configurations.
 #
-# Make certain everything is shutdown.  Can't depend on the phony
-# target kvm-shutdown-local-domains as that triggers an unconditional
-# rebuild.  Instead invoke that rule inline.
+# Make certain everything is shutdown.  Can't directly depend on the
+# phony target kvm-shutdown as that triggers an unconditional rebuild.
+# Instead invoke that rule inline.
 #
 # "dist_certs.py" can't create a directory called "certs/" on a 9p
 # mounted file system (OSError: [Errno 13] Permission denied:
@@ -494,68 +456,72 @@ kvm-modified-diffs:
 # "dist_certs.py" always writes its certificates to $(dirname $0).
 # Get around this by running a copy of dist_certs.py placed in /tmp.
 
+# file to mark keys are up-to-date
+KVM_KEYS = $(KVM_TESTINGDIR)/x509/keys/up-to-date
 KVM_KEYS_EXPIRATION_DAY = 7
 KVM_KEYS_EXPIRED = find testing/x509/*/ -type f -mtime +$(KVM_KEYS_EXPIRATION_DAY) -ls
+KVM_KEYS_DOMAIN = $(addprefix $(KVM_FIRST_PREFIX), fedora)
 
 .PHONY: kvm-keys
-kvm-keys: $(KVM_KEYS)
-
-$(KVM_KEYS):	$(top_srcdir)/testing/x509/dist_certs.py \
-		$(top_srcdir)/testing/x509/openssl.cnf \
-		$(top_srcdir)/testing/x509/strongswan-ec-gen.sh \
-		$(top_srcdir)/testing/baseconfigs/all/etc/bind/generate-dnssec.sh
-	: check machine ok
-	$(MAKE) $(KVM_LOCALDIR)/$(KVM_FIRST_PREFIX)qemudir-ok $(KVM_LOCALDIR)/$(KVM_FIRST_PREFIX)entropy-ok
+kvm-keys:
 	: invoke phony target to shut things down and delete old keys
-	$(MAKE) kvm-shutdown-local-domains
-	$(MAKE) $(KVM_LOCALDIR)/$(KVM_BUILD_DOMAIN).xml
-	$(MAKE) kvm-keys-clean
+	$(MAKE) kvm-shutdown
+	$(MAKE) kvm-clean-keys
+	$(MAKE) $(KVM_KEYS)
+
+$(KVM_KEYS):	$(KVM_TESTINGDIR)/x509/dist_certs.py \
+		$(KVM_TESTINGDIR)/x509/openssl.cnf \
+		$(KVM_TESTINGDIR)/x509/strongswan-ec-gen.sh \
+		$(KVM_TESTINGDIR)/baseconfigs/all/etc/bind/generate-dnssec.sh \
+		| \
+		$(KVM_POOLDIR)/$(KVM_KEYS_DOMAIN) \
+		$(KVM_HOST_OK)
 	:
 	: disable FIPS
 	:
-	$(KVMSH) $(KVM_BUILD_DOMAIN) rm -f /etc/system-fips
-	$(KVMSH) --chdir . $(KVM_BUILD_DOMAIN) ./testing/guestbin/fipsoff
+	$(KVMSH) --chdir /testing $(KVM_KEYS_DOMAIN) rm -f /etc/system-fips
+	$(KVMSH) --chdir /testing $(KVM_KEYS_DOMAIN) guestbin/fipsoff
 	:
-	: create the empty /tmp/x509 directory ready for the keys
+	: Copy the scripts to the empty /tmp/x509 directory
 	:
-	$(KVMSH) $(KVM_BUILD_DOMAIN) rm -rf /tmp/x509
-	$(KVMSH) $(KVM_BUILD_DOMAIN) mkdir /tmp/x509
+	$(KVMSH) --chdir /testing $(KVM_KEYS_DOMAIN) rm -rf /tmp/x509
+	$(KVMSH) --chdir /testing $(KVM_KEYS_DOMAIN) mkdir /tmp/x509
+	$(KVMSH) --chdir /testing $(KVM_KEYS_DOMAIN) cp -f x509/dist_certs.py /tmp/x509
+	$(KVMSH) --chdir /testing $(KVM_KEYS_DOMAIN) cp -f x509/openssl.cnf /tmp/x509
+	$(KVMSH) --chdir /testing $(KVM_KEYS_DOMAIN) cp -f x509/strongswan-ec-gen.sh /tmp/x509
 	:
-	: per comments, generate everything in /tmp/x509
+	: run key scripts in /tmp/x509
 	:
-	$(KVMSH) --chdir . $(KVM_BUILD_DOMAIN) cp -f ./testing/x509/dist_certs.py /tmp/x509
-	$(KVMSH) --chdir . $(KVM_BUILD_DOMAIN) cp -f ./testing/x509/openssl.cnf /tmp/x509
-	$(KVMSH) --chdir /tmp/x509 $(KVM_BUILD_DOMAIN) ./dist_certs.py
-	$(KVMSH) --chdir . $(KVM_BUILD_DOMAIN) cp -f ./testing/x509/strongswan-ec-gen.sh /tmp/x509
-	$(KVMSH) --chdir /tmp/x509 $(KVM_BUILD_DOMAIN) ./strongswan-ec-gen.sh
+	$(KVMSH) --chdir /tmp/x509 $(KVM_KEYS_DOMAIN) ./dist_certs.py
+	$(KVMSH) --chdir /tmp/x509 $(KVM_KEYS_DOMAIN) ./strongswan-ec-gen.sh
 	:
 	: copy the certs from guest to host in a tar ball to avoid 9fs bug
 	:
-	rm -f testing/x509/kvm-keys.tar
-	$(KVMSH) --chdir /tmp/x509 $(KVM_BUILD_DOMAIN) tar cf kvm-keys.tar '*/' nss-pw
-	$(KVMSH) --chdir . $(KVM_BUILD_DOMAIN) cp /tmp/x509/kvm-keys.tar testing/x509
-	cd testing/x509 && tar xf kvm-keys.tar
-	rm -f testing/x509/kvm-keys.tar
+	rm -f $(KVM_POOLDIR_PREFIX)kvm-keys.tar
+	$(KVMSH) --chdir /tmp/x509 $(KVM_KEYS_DOMAIN) tar cf kvm-keys.tar '*/' nss-pw
+	$(KVMSH) --chdir /tmp/x509 $(KVM_KEYS_DOMAIN) cp kvm-keys.tar /pool/$(KVM_FIRST_PREFIX)kvm-keys.tar
+	cd $(KVM_TESTINGDIR)/x509 && tar xf $(KVM_POOLDIR_PREFIX)kvm-keys.tar
+	rm -f $(KVM_POOLDIR_PREFIX)kvm-keys.tar
 	:
 	: Also regenerate the DNSSEC keys
 	:
-	$(KVMSH) --chdir . $(KVM_BUILD_DOMAIN) ./testing/baseconfigs/all/etc/bind/generate-dnssec.sh
+	$(KVMSH) --chdir /testing $(KVM_KEYS_DOMAIN) ./baseconfigs/all/etc/bind/generate-dnssec.sh
 	:
 	: All done.
 	:
-	$(KVMSH) --shutdown $(KVM_BUILD_DOMAIN)
+	$(KVMSH) --shutdown $(KVM_KEYS_DOMAIN)
 	touch $@
 
-KVM_KEYS_CLEAN_TARGETS = clean-kvm-keys kvm-clean-keys kvm-keys-clean
-.PHONY: $(KVM_KEYS_CLEAN_TARGETS)
-$(KVM_KEYS_CLEAN_TARGETS):
-	rm -rf testing/x509/*/
-	rm -f testing/x509/nss-pw
-	rm -f testing/baseconfigs/all/etc/bind/signed/*.signed
-	rm -f testing/baseconfigs/all/etc/bind/keys/*.key
-	rm -f testing/baseconfigs/all/etc/bind/keys/*.private
-	rm -f testing/baseconfigs/all/etc/bind/dsset/dsset-*
-	rm -f testing/x509/kvm-keys.tar
+.PHONY: kvm-clean-keys kvm-keys-clean
+kvm-clean-keys kvm-keys-clean:
+	: careful output mixed with repo files
+	rm -rf $(KVM_TESTINGDIR)/x509/*/
+	rm -f $(KVM_TESTINGDIR)/x509/nss-pw
+	rm -f $(KVM_TESTINGDIR)/baseconfigs/all/etc/bind/signed/*.signed
+	rm -f $(KVM_TESTINGDIR)/baseconfigs/all/etc/bind/keys/*.key
+	rm -f $(KVM_TESTINGDIR)/baseconfigs/all/etc/bind/keys/*.private
+	rm -f $(KVM_TESTINGDIR)/baseconfigs/all/etc/bind/dsset/dsset-*
+	rm -f $(KVM_POOLDIR_PREFIX)kvm-keys.tar
 
 # For moment don't force keys to be re-built.
 .PHONY: kvm-keys-ok
@@ -575,28 +541,6 @@ kvm-keys-ok:
 	fi
 
 #
-# Create an RPM for the test domains
-#
-
-.PHONY: kvm-rpm
-kvm-rpm:
-	@echo building rpm for libreswan testing
-	mkdir -p ~/rpmbuild/SPECS/
-	sed -e "s/@IPSECBASEVERSION@/$(RPM_VERSION)/g" \
-		-e "s/^Version:.*/Version: $(RPM_VERSION)/g" \
-		-e "s/@INITSYSTEM@/$(INITSYSTEM)/g" \
-		testing/packaging/fedora/libreswan-testing.spec \
-		> ~/rpmbuild/SPECS/libreswan-testing.spec
-	mkdir -p ~/rpmbuild/SOURCES
-	git archive --format=tar --prefix=$(RPM_PREFIX)/ \
-		-o ~/rpmbuild/SOURCES/$(RPM_PREFIX).tar HEAD
-	if [ -a Makefile.inc.local ] ; then \
-		tar --transform "s|^|$(RPM_PREFIX)/|" -rf ~/rpmbuild/SOURCES/$(RPM_PREFIX).tar Makefile.inc.local ; \
-	fi;
-	gzip -f ~/rpmbuild/SOURCES/$(RPM_PREFIX).tar
-	rpmbuild -ba $(RPM_BUILD_CLEAN) ~/rpmbuild/SPECS/libreswan-testing.spec
-
-#
 # Build a pool of networks from scratch
 #
 
@@ -605,21 +549,22 @@ kvm-rpm:
 
 define create-kvm-network
 	:
-        : create-kvm-network network=$(1) file=$(2)
+        : create-kvm-network file=$(strip $(1))
 	:
-	$(VIRSH) net-define '$(2)'
-	$(VIRSH) net-autostart '$(1)'
-	$(VIRSH) net-start '$(1)'
+	$(VIRSH) net-define $(1)
+	$(VIRSH) net-autostart $(basename $(notdir $(1)))
+	$(VIRSH) net-start $(basename $(notdir $(1)))
 endef
 
 define destroy-kvm-network
-	: destroy-kvm-network network=$(1)
-	if $(VIRSH) net-info '$(1)' 2>/dev/null | grep 'Active:.*yes' > /dev/null ; then \
-		$(VIRSH) net-destroy '$(1)' ; \
+	: destroy-kvm-network network=$(strip $(1))
+	if $(VIRSH) net-info '$(basename $(notdir $(1)))' 2>/dev/null | grep 'Active:.*yes' > /dev/null ; then \
+		$(VIRSH) net-destroy '$(basename $(notdir $(1)))' ; \
 	fi
-	if $(VIRSH) net-info '$(1)' >/dev/null 2>&1 ; then \
-		$(VIRSH) net-undefine '$(1)' ; \
+	if $(VIRSH) net-info '$(basename $(notdir $(1)))' >/dev/null 2>&1 ; then \
+		$(VIRSH) net-undefine '$(basename $(notdir $(1)))' ; \
 	fi
+	rm -f $(1)
 endef
 
 
@@ -627,33 +572,25 @@ endef
 # The Gateway
 #
 # Because the gateway is created directly from libvirt/swandefault and
-# that file contains hardwired IP addresses, only one is possible.
+# that file contains hardwired IP addresses, but only one is possible.
 #
 # XXX: Why?  Perhaps it is so that SSHing into the VMs is possible,
 # but with lots of VMs what address gets assigned stops being
 # predictable.
-#
+
+# To avoid the problem where the host has no "default" KVM network
+# (there's a rumour that libreswan's main testing machine has this
+# problem) define a dedicated swandefault gateway.
+
+KVM_GATEWAY ?= swandefault
+KVM_GATEWAY_ADDRESS ?= 192.168.234.1
 
 KVM_GATEWAY_FILE = $(KVM_POOLDIR)/$(KVM_GATEWAY).gw
 
-.PHONY: install-kvm-network-$(KVM_GATEWAY)
-install-kvm-network-$(KVM_GATEWAY): $(KVM_GATEWAY_FILE)
-
-.PHONY: uninstall-kvm-network-$(KVM_GATEWAY) kvm-uninstall-base-network
-uninstall-kvm-network-$(KVM_GATEWAY) kvm-uninstall-base-network:
-	rm -f $(KVM_GATEWAY_FILE)
-	$(call destroy-kvm-network,$(KVM_GATEWAY))
-
-$(KVM_GATEWAY_FILE): | testing/libvirt/net/$(KVM_GATEWAY) $(KVM_POOLDIR)
-	$(call destroy-kvm-network,$(KVM_GATEWAY))
-	$(call create-kvm-network,$(KVM_GATEWAY),testing/libvirt/net/$(KVM_GATEWAY))
+$(KVM_POOLDIR)/$(KVM_GATEWAY).gw: | testing/libvirt/net/$(KVM_GATEWAY) $(KVM_POOLDIR)
+	$(call destroy-kvm-network, $@)
+	$(call create-kvm-network, testing/libvirt/net/$(KVM_GATEWAY))
 	touch $@
-
-# zap dependent domains
-
-uninstall-kvm-network-$(KVM_GATEWAY): uninstall-kvm-domain-$(KVM_BASE_DOMAIN)
-uninstall-kvm-network-$(KVM_GATEWAY): uninstall-kvm-domain-$(KVM_BUILD_DOMAIN)
-
 
 #
 # Test networks.
@@ -662,24 +599,18 @@ uninstall-kvm-network-$(KVM_GATEWAY): uninstall-kvm-domain-$(KVM_BUILD_DOMAIN)
 # are stored in $(KVM_POOLDIR) and not $(KVM_LOCALDIR).
 #
 
-KVM_TEST_SUBNETS = \
-	$(notdir $(wildcard testing/libvirt/net/192_*))
+KVM_TEST_SUBNETS = $(notdir $(wildcard testing/libvirt/net/192_*))
+KVM_TEST_NETWORKS = $(addsuffix .net, $(call add-kvm-localdir-prefixes, $(KVM_TEST_SUBNETS)))
 
-KVM_TEST_NETWORKS = \
-	$(call add-kvm-prefixes, $(KVM_TEST_SUBNETS))
-
-KVM_TEST_NETWORK_FILES = \
-	$(addsuffix .net, $(addprefix $(KVM_POOLDIR)/, $(KVM_TEST_NETWORKS)))
-
-.PRECIOUS: $(KVM_TEST_NETWORK_FILES)
+.PRECIOUS: $(KVM_TEST_NETWORKS)
 
 # <prefix><network>.net; if <prefix> is blank call it swan<network>*
 KVM_BRIDGE_NAME = $(strip $(if $(patsubst 192_%,,$*), \
 			$*, \
 			swan$(subst _,,$(patsubst %192_,,$*))))
 
-$(KVM_POOLDIR)/%.net: | $(KVM_POOLDIR)
-	$(call destroy-kvm-network,$*)
+$(KVM_LOCALDIR)/%.net: | $(KVM_LOCALDIR)
+	$(call destroy-kvm-network, $@)
 	rm -f '$@.tmp'
 	echo "<network ipv6='yes'>" 					>> '$@.tmp'
 	echo "  <name>$*</name>"					>> '$@.tmp'
@@ -691,219 +622,285 @@ $(KVM_POOLDIR)/%.net: | $(KVM_POOLDIR)
 	$(if $(patsubst 192_%,, $*), \
 	echo "    -->" 							>> '$@.tmp')
 	echo "</network>"						>> '$@.tmp'
-	$(call create-kvm-network,$*,$@.tmp)
-	mv $@.tmp $@
+	: rename .net.tmp to .tmp
+	mv $@.tmp $(basename $@).tmp
+	$(call create-kvm-network, $(basename $@).tmp)
+	mv $(basename $@).tmp $@
 
-.PHONY: kvm-install-test-networks
-kvm-install-test-networks: $(KVM_TEST_NETWORK_FILES)
-.PHONY: kvm-uninstall-test-networks
-kvm-uninstall-test-networks: kvm-uninstall-test-domains
-	$(foreach network_file, $(KVM_TEST_NETWORK_FILES), \
-		$(call destroy-kvm-network,$(notdir $(basename $(network_file))))$(crlf) \
-		rm -f $(network_file)$(crlf))
+.PHONY: kvm-networks kvm-gateway
+kvm-gateway: $(KVM_GATEWAY_FILE)
+kvm-networks: $(KVM_TEST_NETWORKS)
+.PHONY: kvm-purge-networks kvm-purge-gateway
+kvm-purge-networks:
+	$(foreach network, $(KVM_TEST_NETWORKS), \
+		$(call destroy-kvm-network, $(network)))
+kvm-purge-gateway:
+	$(call destroy-kvm-network, $(KVM_GATEWAY_FILE)
 
 
+##
+##
+## Download all required ISOs
+##
+##
+
+# NetBSD requires a serial boot ISO (boot-com.iso) and an install ISO
+# (NetBSD-*.iso).
 #
-# Build KVM domains from scratch
+# Try to give the OpenBSD and NetBSD ISOs meaningful names.
 #
-
-KVM_ISO = $(notdir $(KVM_ISO_URL))
+# Note: Remember, $(basename) is counter intuitive - unlike UNIX
+# basename it doesn't strip the directory.
 
 .PHONY: kvm-iso
-kvm-iso: $(KVM_ISO)
-$(KVM_POOLDIR)/$(KVM_ISO): | $(KVM_POOLDIR)
-	wget --output-document $@.tmp --no-clobber -- $(KVM_ISO_URL)
+
+KVM_LINUX_ISO = $(KVM_POOLDIR)/$(notdir $(KVM_LINUX_ISO_URL))
+kvm-iso: $(KVM_LINUX_ISO)
+$(KVM_LINUX_ISO): | $(KVM_POOLDIR)
+	wget --output-document $@.tmp --no-clobber -- $(KVM_LINUX_ISO_URL)
 	mv $@.tmp $@
 
-define destroy-kvm-domain
-	: destroy-kvm-domain domain=$(1)
-	if $(VIRSH) domstate $(1) 2>/dev/null | grep running > /dev/null ; then \
-		$(VIRSH) destroy $(1) ; \
-	fi
-	if $(VIRSH) dominfo $(1) >/dev/null 2>&1 ; then \
-		$(VIRSH) undefine $(1) ; \
-	fi
+KVM_FEDORA_ISO = $(KVM_POOLDIR)/$(notdir $(KVM_FEDORA_ISO_URL))
+kvm-iso: $(KVM_FEDORA_ISO)
+$(KVM_FEDORA_ISO): | $(KVM_POOLDIR)
+	wget --output-document $@.tmp --no-clobber -- $(KVM_FEDORA_ISO_URL)
+	mv $@.tmp $@
+
+KVM_OPENBSD_ISO = $(KVM_POOLDIR)/OpenBSD-$(notdir $(KVM_OPENBSD_ISO_URL))
+kvm-iso: $(KVM_OPENBSD_ISO)
+$(KVM_OPENBSD_ISO): | $(KVM_POOLDIR)
+	wget --output-document $@.tmp --no-clobber -- $(KVM_OPENBSD_ISO_URL)
+	mv $@.tmp $@
+
+KVM_NETBSD_INSTALL_ISO ?= $(KVM_POOLDIR)/$(notdir $(KVM_NETBSD_INSTALL_ISO_URL))
+KVM_NETBSD_BOOT_ISO ?= $(basename $(KVM_NETBSD_INSTALL_ISO))-boot.iso
+kvm-iso: $(KVM_NETBSD_BOOT_ISO) $(KVM_NETBSD_INSTALL_ISO)
+$(KVM_NETBSD_INSTALL_ISO): | $(KVM_POOLDIR)
+	wget --output-document $@.tmp --no-clobber -- $(KVM_NETBSD_INSTALL_ISO_URL)
+	mv $@.tmp $@
+$(KVM_NETBSD_BOOT_ISO): | $(KVM_POOLDIR)
+	wget --output-document $@.tmp --no-clobber -- $(KVM_NETBSD_BOOT_ISO_URL)
+	mv $@.tmp $@
+
+##
+##
+## Utilities
+##
+##
+
+define undefine-os-domain
+	: undefine-os-domain
+	:    path=$(strip $(1))
+	:    domain=$(notdir $(1))
+	case "$$($(VIRSH) domstate $(notdir $(1)))" in \
+	"running" ) $(VIRSH) destroy $(notdir $(1)) ; $(VIRSH) undefine $(notdir $(1)) ;; \
+	"shut off" ) $(VIRSH) undefine $(notdir $(1)) ;; \
+	"" ) ;; \
+	esac
+	rm -f $(1)
+	rm -f $(1).*
 endef
 
+define clone-os-disk
+	: clone-os-disk
+	:    in=$(strip $(1))
+	:    out=$(strip $(2))
+	sudo qemu-img create -f qcow2 -F qcow2 -b $(1) $(2)
+endef
 
+##
+##
+## Build the base domains
+##
+##
 
-#
-# Create + package install + package upgrade the base domain
-#
-# Create and upgrade the base domain and (as a side effect) the disk
-# image.
-#
-# The package install is to ensure that all currently required
-# packages are present (perhaps $(KVM_PACKAGES) changed), and the
-# upgrade is to ensure that the latest version is installed (rather
-# than an older version from the DVD image, say).
-#
-# Does the order matter?  Trying to upgrade an uninstalled package
-# barfs.  And re-installing a package with a pending upgrade does
-# nothing.
-#
-# To avoid unintended re-builds triggered by things like a git branch
-# switch, this target is order-only dependent on its sources.
-#
-# The create the domain rule's target is .kickstarted - moved into
-# place right at the very end.  That way the problem of a virt-install
-# crash leaving the disk-image in an incomplete state is avoided.
-#
-# The .upgraded target then depends on the .kickstarted target.  This
-# way an upgrade can be triggered without needing to re-create the
-# entire base domain.
+.PHONY: kvm-base
+kvm-base: $(patsubst %, $(KVM_POOLDIR_PREFIX)%-base, $(KVM_PLATFORMS))
 
-.PRECIOUS: $(KVM_POOLDIR)/$(KVM_BASE_DOMAIN).kickstarted
-$(KVM_POOLDIR)/$(KVM_BASE_DOMAIN).kickstarted: \
-		| \
-		$(KVM_POOLDIR)/$(KVM_ISO) \
-		$(KVM_KICKSTART_FILE) \
-		$(KVM_GATEWAY_FILE) \
-		$(KVM_POOLDIR)
-	: Confirm that there is a tty - else virt-install fails mysteriously
-	tty
-	: Confirm that QEMU is ok - not a dependency else as only needed when building
-	$(MAKE) $(KVM_LOCALDIR)/$(KVM_FIRST_PREFIX)qemudir-ok
-	: clean up
-	$(call destroy-kvm-domain,$(KVM_BASE_DOMAIN))
-	: delete any old disk and let virt-install create the image
-	rm -f '$(basename $@).qcow2'
-	$(VIRT_INSTALL_COMMAND) \
-		$(VIRT_INSTALL_BASE_FLAGS) \
-		--name=$(KVM_BASE_DOMAIN) \
-		--disk size=$(VIRT_DISK_SIZE_GB),cache=writeback,path=$(basename $@).qcow2 \
-		--location=$(KVM_POOLDIR)/$(KVM_ISO) \
-		--initrd-inject=$(KVM_KICKSTART_FILE) \
-		--extra-args="swanname=$(KVM_BASE_DOMAIN) ks=file:/$(notdir $(KVM_KICKSTART_FILE)) console=tty0 console=ttyS0,115200 net.ifnames=0 biosdevname=0"
-	: the reboot message from virt-install can be ignored
-	: snapshot the disk
-	$(SNAPSHOT_TAKE) kickstarted $(basename $@).qcow2
+$(patsubst %, kvm-%-base, $(KVM_PLATFORMS)): \
+kvm-%-base:
+	rm -f $(KVM_POOLDIR_PREFIX)$(*)-base
+	rm -f $(KVM_POOLDIR_PREFIX)$(*)-base.*
+	$(MAKE) $(KVM_POOLDIR_PREFIX)$(*)-base
+
+$(patsubst %, $(KVM_POOLDIR_PREFIX)%-base, $(KVM_PLATFORMS)): \
+$(KVM_POOLDIR_PREFIX)%-base: | \
+		testing/libvirt/%/base.py \
+		$(KVM_POOLDIR) \
+		$(KVM_HOST_OK) \
+		$(KVM_GATEWAY_FILE)
+	: clean up old domains
+	$(call undefine-os-domain, $@)
+	: use script to drive build of new domain
+	DOMAIN=$(notdir $@) \
+	GATEWAY=$(KVM_GATEWAY_ADDRESS) \
+	POOLDIR=$(KVM_POOLDIR) \
+	$(KVM_PYTHON) testing/libvirt/$*/base.py \
+		$(VIRT_INSTALL) \
+			$(VIRT_INSTALL_FLAGS) \
+			--name=$(notdir $@) \
+			--os-variant=$(KVM_$($*)_VIRT_INSTALL_OS_VARIANT) \
+			--disk=path=$@.qcow2,size=$(VIRT_DISK_SIZE_GB),bus=virtio,format=qcow2 \
+			$(KVM_$($*)_VIRT_INSTALL_FLAGS)
+	: things are working: true is true and false is !true
+	$(KVMSH) $(notdir $@) -- true
+	! $(KVMSH) $(notdir $@) -- false
+	$(KVMSH) --shutdown $(notdir $@)
 	touch $@
+
+# Fedora
+
+KVM_FEDORA_BASE_DOMAIN = $(KVM_POOLDIR_PREFIX)fedora-base
+KVM_FEDORA_VIRT_INSTALL_OS_VARIANT ?= fedora30
+KVM_FEDORA_VIRT_INSTALL_FLAGS = \
+	--location=$(KVM_FEDORA_ISO) \
+	--initrd-inject=$(KVM_FEDORA_KICKSTART_FILE) \
+	--extra-args="inst.ks=file:/$(notdir $(KVM_FEDORA_KICKSTART_FILE)) console=ttyS0,115200 net.ifnames=0 biosdevname=0"
+
+$(KVM_FEDORA_BASE_DOMAIN): | $(KVM_FEDORA_ISO) $(KVM_FEDORA_KICKSTART_FILE)
+
+# NetBSD
+
+KVM_NETBSD_BASE_DOMAIN = $(KVM_POOLDIR_PREFIX)netbsd-base
+KVM_NETBSD_VIRT_INSTALL_OS_VARIANT ?= netbsd8.0
+KVM_NETBSD_VIRT_INSTALL_FLAGS = \
+	--cdrom=$(KVM_NETBSD_BOOT_ISO) \
+	--disk=path=$(KVM_NETBSD_INSTALL_ISO),readonly=on,device=cdrom
+
+$(KVM_NETBSD_BASE_DOMAIN): | $(KVM_NETBSD_INSTALL_ISO) $(KVM_NETBSD_BOOT_ISO)
+
+# OpenBSD needs to mangle the ISO
+
+KVM_OPENBSD_BASE_DOMAIN = $(KVM_POOLDIR_PREFIX)openbsd-base
+KVM_OPENBSD_VIRT_INSTALL_OS_VARIANT ?= openbsd6.5
+KVM_OPENBSD_INSTALL_ISO = $(KVM_POOLDIR_PREFIX)openbsd.iso
+KVM_OPENBSD_VIRT_INSTALL_FLAGS = --cdrom=$(KVM_OPENBSD_INSTALL_ISO)
+
+$(KVM_OPENBSD_BASE_DOMAIN): | $(KVM_OPENBSD_INSTALL_ISO)
+
+$(KVM_OPENBSD_INSTALL_ISO): $(KVM_OPENBSD_ISO) testing/libvirt/openbsd/install.conf testing/libvirt/openbsd/boot.conf
+	cp $(KVM_OPENBSD_ISO) $@.tmp
+	growisofs -M $@.tmp -l -R -input-charset utf-8 \
+		-graft-points \
+		/install.conf="testing/libvirt/openbsd/install.conf" \
+		/etc/boot.conf="testing/libvirt/openbsd/boot.conf"
+	mv $@.tmp $@
+
+##
+## Create and update the base domain, installing missing packages.
+##
+## Repeated kvm-$(OS)-upgrade calls upgrade (not fresh install) the
+## domain.  Use kvm-$(OS)-downgrade to force this.
+##
+## At this point only /pool is accessible (/source and /testing are
+## not, see below).
+
+$(patsubst %, kvm-%-downgrade, $(KVM_PLATFORMS)): \
+kvm-%-downgrade:
+	rm -f $(KVM_POOLDIR_PREFIX)$(*)-upgrade
+	rm -f $(KVM_POOLDIR_PREFIX)$(*)-upgrade.*
 
 .PHONY: kvm-downgrade
-kvm-downgrade:
-	$(MAKE) $(KVM_LOCALDIR)/$(KVM_FIRST_PREFIX)qemudir-ok
-	$(MAKE) kvm-uninstall kvm-shutdown
-	: go back to the raw fresh kickstarted image
-	$(SNAPSHOT_DELETE) upgraded $(KVM_POOLDIR)/$(KVM_BASE_DOMAIN).qcow2
-	$(SNAPSHOT_REVERT) transmogrified $(KVM_POOLDIR)/$(KVM_BASE_DOMAIN).qcow2
-	$(SNAPSHOT_REVERT) kickstarted $(KVM_POOLDIR)/$(KVM_BASE_DOMAIN).qcow2
-	: remove all targets so that next make triggers everything
-	rm -f $(KVM_POOLDIR)/$(KVM_BASE_DOMAIN).upgraded
-	rm -f $(KVM_POOLDIR)/$(KVM_BASE_DOMAIN).transmgorified
-	rm -f $(KVM_POOLDIR)/$(KVM_BASE_DOMAIN).xml
+kvm-downgrade: $(patsubst %, kvm-%-downgrade, $(KVM_PLATFORMS))
 
-$(KVM_POOLDIR)/$(KVM_BASE_DOMAIN).upgraded: $(KVM_POOLDIR)/$(KVM_BASE_DOMAIN).kickstarted
-	: update all packages
-	$(if $(KVM_PACKAGE_INSTALL), $(if $(KVM_INSTALL_PACKAGES), \
-		$(KVMSH) $(KVM_BASE_DOMAIN) $(KVM_PACKAGE_INSTALL) $(KVM_INSTALL_PACKAGES)))
-	$(if $(KVM_PACKAGE_UPGRADE), $(if $(KVM_UPGRADE_PACKAGES), \
-		$(KVMSH) $(KVM_BASE_DOMAIN) $(KVM_PACKAGE_UPGRADE) $(KVM_UPGRADE_PACKAGES)))
-	$(if $(KVM_INSTALL_RPM_LIST), \
-		$(KVMSH) $(KVM_BASE_DOMAIN) $(KVM_INSTALL_RPM_LIST))
-	$(if $(KVM_DEBUGINFO_INSTALL), $(if $(KVM_DEBUGINFO), \
-		$(KVMSH) $(KVM_BASE_DOMAIN) $(KVM_DEBUGINFO_INSTALL) $(KVM_DEBUGINFO)))
-	$(MAKE) kvm-shutdown-base-domain
-	: take snapshot so that next upgrade is incremental
-	$(SNAPSHOT_TAKE) upgraded $(basename $@).qcow2
-	touch $@
+$(patsubst %, kvm-%-upgrade, $(KVM_PLATFORMS)): \
+kvm-%-upgrade:
+	rm -f $(KVM_POOLDIR_PREFIX)$(*)-upgrade  # not .*
+	$(MAKE) $(KVM_POOLDIR_PREFIX)$(*)-upgrade
 
 .PHONY: kvm-upgrade
-kvm-upgrade:
-	$(MAKE) $(KVM_LOCALDIR)/$(KVM_FIRST_PREFIX)qemudir-ok
-	$(MAKE) kvm-uninstall kvm-shutdown-base-domain
-	: drop transmogrification but keep upgrades
-	$(SNAPSHOT_DELETE) transmogrified $(KVM_POOLDIR)/$(KVM_BASE_DOMAIN).qcow2
-	$(SNAPSHOT_REVERT) upgraded $(KVM_POOLDIR)/$(KVM_BASE_DOMAIN).qcow2
-	: force an upgrade
-	rm -f $(KVM_POOLDIR)/$(KVM_BASE_DOMAIN).upgraded
-	$(MAKE) $(KVM_POOLDIR)/$(KVM_BASE_DOMAIN).upgraded
+kvm-upgrade: $(patsubst %, kvm-%-upgrade, $(KVM_PLATFORMS))
 
-# run, or re-run transmogrify from scratch
-
-$(KVM_POOLDIR)/$(KVM_BASE_DOMAIN).transmogrified: \
-		$(KVM_POOLDIR)/$(KVM_BASE_DOMAIN).upgraded \
-		| \
-		testing/libvirt/$(KVM_GUEST_OS).transmogrify.sh
-	: transmogrify
-	$(KVMSH) $(KVM_BASE_DOMAIN) sh /testing/libvirt/$(KVM_GUEST_OS).transmogrify.sh
-	: snapshot transmogrify result
-	$(MAKE) kvm-shutdown-base-domain
-	$(SNAPSHOT_TAKE) transmogrified $(basename $@).qcow2
+$(patsubst %, $(KVM_POOLDIR_PREFIX)%-upgrade.vm, $(KVM_PLATFORMS)): \
+$(KVM_POOLDIR_PREFIX)%-upgrade.vm: $(KVM_POOLDIR_PREFIX)%-base \
+		testing/libvirt/%/install.sh \
+		| $(KVM_HOST_OK)
+	: creating domain ...-upgrade, not -upgrade.vm, hence basename
+	$(call undefine-os-domain, $(basename $@))
+	$(call clone-os-disk, $<.qcow2, $(basename $@).qcow2)
+	$(VIRT_INSTALL) \
+		$(VIRT_INSTALL_FLAGS) \
+		--name=$(notdir $(basename $@)) \
+		--os-variant=$(KVM_$($*)_VIRT_INSTALL_OS_VARIANT) \
+		--disk=cache=writeback,path=$(basename $@).qcow2 \
+		--import \
+		--noautoconsole
+	: install $(notdir $(basename $@)) using install.sh from $(srcdir) and not $(KVM_SOURCEDIR)
+	cp testing/libvirt/$*/install.sh $(KVM_POOLDIR)/$(KVM_FIRST_PREFIX)$*.install.sh
+	$(KVMSH) $(notdir $(basename $@)) -- /pool/$(KVM_FIRST_PREFIX)$*.install.sh $(KVM_$($*)_INSTALL_FLAGS)
+	: only shutdown when install works
+	$(KVMSH) --shutdown $(basename $(notdir $@))
 	touch $@
 
+$(patsubst %, $(KVM_POOLDIR_PREFIX)%-upgrade, $(KVM_PLATFORMS)): \
+$(KVM_POOLDIR_PREFIX)%-upgrade: $(KVM_POOLDIR_PREFIX)%-upgrade.vm \
+		testing/libvirt/%/upgrade.sh \
+		| $(KVM_HOST_OK)
+	: upgrade $($*) using upgrade.sh from $(srcdir) and not $(KVM_SOURCEDIR)
+	cp testing/libvirt/$*/upgrade.sh $(KVM_POOLDIR)/$(KVM_FIRST_PREFIX)$*.upgrade.sh
+	$(KVMSH) $(notdir $@) -- /pool/$(KVM_FIRST_PREFIX)$*.upgrade.sh $(KVM_$($*)_UPGRADE_FLAGS)
+	: only shutdown when upgrade works
+	$(KVMSH) --shutdown $(notdir $@)
+	touch $@
+
+##
+## Create the platform domain by transmogrifying the updated domain.
+##
+## This also makes /source $(KVM_SOURCEDIR) and /testing
+## $(KVM_TESTINGDIR) available to the VM.  Setting these during
+## transmogrify means changing them only requires a re-transmogrify
+## and not a full domain rebuild.
+
 .PHONY: kvm-transmogrify
-kvm-transmogrify:
-	$(MAKE) $(KVM_LOCALDIR)/$(KVM_FIRST_PREFIX)qemudir-ok
-	$(MAKE) kvm-uninstall-local-domains kvm-shutdown-base-domain
-	: to back to the upgrade snapshot - looses transmogrify
-	$(SNAPSHOT_DELETE) transmogrified $(KVM_POOLDIR)/$(KVM_BASE_DOMAIN).qcow2
-	$(SNAPSHOT_REVERT) upgraded $(KVM_POOLDIR)/$(KVM_BASE_DOMAIN).qcow2
-	: force a fresh transmogrify
-	rm -f $(KVM_POOLDIR)/$(KVM_BASE_DOMAIN).transmogrified
-	$(MAKE) $(KVM_POOLDIR)/$(KVM_BASE_DOMAIN).transmogrified
+kvm-transmogrify: $(patsubst %, kvm-%-transmogrify, $(KVM_PLATFORMS))
 
-#
-# Create the local disk images
-#
+$(patsubst %, kvm-%-transmogrify, $(KVM_PLATFORMS)): \
+kvm-%-transmogrify:
+	rm -f $(KVM_POOLDIR_PREFIX)$(*)
+	rm -f $(KVM_POOLDIR_PREFIX)$(*).*
+	$(MAKE) $(KVM_POOLDIR_PREFIX)$(*)
 
-.PRECIOUS: $(foreach domain, $(KVM_LOCAL_DOMAINS), $(KVM_LOCALDIR)/$(domain).qcow2)
-
-# Create the local disk images from clone
-
-define shadow-kvm-disk
-	:
-	: shadow-kvm-disk from=$(1) to=$(2)
-	:
-	: Fix any disk modes - qemu changes them under the hood
-	: If this fails, the steps:
-	:   https://libreswan.org/wiki/Test_Suite_-_KVM#Setting_Users_and_Groups
-	: were probably missed
-	groups | grep $(KVM_GROUP)
-	test -r $(1) || sudo chgrp $(KVM_GROUP) $(1)
-	test -r $(1) || sudo chmod g+r          $(1)
-	test -r $(1)
-	test -w $(dir $(2))
-	: shutdown from
-	$(KVMSH) --shutdown $(basename $(notdir $(1)))
-	: create a shadow - from is used as a backing store
-	rm -f $(2)
-	qemu-img create -f qcow2 -F qcow2 -b $(1) $(2)
-endef
-
-KVM_BASE_DISK_CLONES = $(addsuffix .qcow2, $(addprefix $(KVM_LOCALDIR)/, $(KVM_BASE_DOMAIN_CLONES)))
-$(KVM_BASE_DISK_CLONES): \
+$(patsubst %, $(KVM_POOLDIR_PREFIX)%, $(KVM_PLATFORMS)): \
+$(KVM_POOLDIR_PREFIX)%: $(KVM_POOLDIR_PREFIX)%-upgrade \
 		| \
-		$(KVM_POOLDIR)/$(KVM_BASE_DOMAIN).transmogrified \
-		$(KVM_LOCALDIR)
-	$(MAKE) kvm-shutdown-base-domain
-	: copy-base-disk $@
-	test -r $(KVM_POOLDIR)/$(KVM_BASE_DOMAIN).qcow2 || sudo chgrp $(KVM_GROUP) $(KVM_POOLDIR)/$(KVM_BASE_DOMAIN).qcow2
-	test -r $(KVM_POOLDIR)/$(KVM_BASE_DOMAIN).qcow2 || sudo chmod g+r          $(KVM_POOLDIR)/$(KVM_BASE_DOMAIN).qcow2
-	: if this test fails, the steps:
-	:   https://libreswan.org/wiki/Test_Suite_-_KVM#Setting_Users_and_Groups
-	: were probably missed
-	test -r $(KVM_POOLDIR)/$(KVM_BASE_DOMAIN).qcow2
-	$(call shadow-kvm-disk,$(KVM_POOLDIR)/$(KVM_BASE_DOMAIN).qcow2,$@.tmp)
-	mv $@.tmp $@
+		testing/libvirt/%/transmogrify.sh \
+		$(KVM_HOST_OK)
+	$(call undefine-os-domain, $@)
+	$(call clone-os-disk, $<.qcow2, $@.qcow2)
+	$(VIRT_INSTALL) \
+		$(VIRT_INSTALL_FLAGS) \
+		$(VIRT_SOURCEDIR) \
+		$(VIRT_TESTINGDIR) \
+		--name=$(notdir $@) \
+		--os-variant=$(KVM_$($*)_VIRT_INSTALL_OS_VARIANT) \
+		--disk=cache=writeback,path=$@.qcow2 \
+		--import \
+		--noautoconsole
+	: transmogrify $($*) using transmogrify.sh from srcdir=$(srcdir) and not KVM_SOURCEDIR=$(KVM_SOURCEDIR)
+	cp testing/libvirt/$*/transmogrify.sh $(KVM_POOLDIR)/$(KVM_FIRST_PREFIX)$*.transmogrify.sh
+	$(KVMSH) $(notdir $@) -- \
+		GATEWAY=$(KVM_GATEWAY_ADDRESS) \
+		POOLDIR=$(KVM_POOLDIR) \
+		SOURCEDIR=$(KVM_SOURCEDIR) \
+		TESTINGDIR=$(KVM_TESTINGDIR) \
+		/pool/$(KVM_FIRST_PREFIX)$*.transmogrify.sh
+	: shutdown needed after transmogrify but only shutdown when transmogrify works
+	$(KVMSH) --shutdown $(notdir $@)
+	touch $@
 
-KVM_BUILD_DISK_CLONES = $(addsuffix .qcow2, $(addprefix $(KVM_LOCALDIR)/, $(KVM_BUILD_DOMAIN_CLONES)))
-$(KVM_BUILD_DISK_CLONES): \
-		| \
-		$(KVM_LOCALDIR)/$(KVM_BUILD_DOMAIN).qcow2 \
-		$(KVM_LOCALDIR)
-	: copy-build-disk $@
-	$(call shadow-kvm-disk,$(KVM_LOCALDIR)/$(KVM_BUILD_DOMAIN).qcow2,$@.tmp)
-	mv $@.tmp $@
+##
+## Install libreswan into the build.
+##
 
-KVM_OPENBSD_DISK_CLONES = $(addsuffix .qcow2, $(addprefix $(KVM_LOCALDIR)/, $(KVM_OPENBSD_DOMAIN_CLONES)))
-$(KVM_OPENBSD_DISK_CLONES): \
-		| \
-		$(KVM_POOLDIR)/$(KVM_BSD_BASE_DOMAIN).qcow2 \
-		$(KVM_LOCALDIR)
-	: copy-build-disk $@
-	$(call shadow-kvm-disk,$(KVM_POOLDIR)/$(KVM_BSD_BASE_DOMAIN).qcow2,$@.tmp)
-	mv $@.tmp $@
+$(patsubst %, kvm-%-install, $(KVM_PLATFORMS)): \
+kvm-%-install: $(KVM_POOLDIR_PREFIX)%
+	$(KVMSH) $(KVMSH_FLAGS) \
+		--chdir /source \
+		$(notdir $<) \
+		-- \
+		gmake install-base $(KVM_MAKEFLAGS) $(KVM_$($*)_MAKEFLAGS)
+	$(KVMSH) --shutdown $(notdir $<)
+
 
 #
 # Create the local domains
@@ -911,186 +908,142 @@ $(KVM_OPENBSD_DISK_CLONES): \
 
 # Since running a domain will likely modify its .qcow2 disk image
 # (changing MTIME), the domain's disk isn't a good indicator that a
-# domain needs updating.  Instead use the .xml file to indicate that a
-# domain has been created.
+# domain needs updating.  Instead use the domain-name to indicate that
+# a domain has been created.
 
-.PRECIOUS: $(foreach domain, $(KVM_LOCAL_DOMAINS), $(KVM_LOCALDIR)/$(domain).xml)
+.PRECIOUS: $(foreach domain, $(KVM_LOCAL_DOMAINS), $(KVM_LOCALDIR)/$(domain))
 
-#
-# Create the "build" domain (if unique)
-#
-# Depend on a fully constructed $(KVM_BASE_DOMAIN) (and not just that
-# domain's disk image).  If make creates the $(KVM_BUILD_DOMAIN)
-# before $(KVM_BASE_DOMAIN) then virt-install complains that
-# $(KVM_BASE_DOMAIN)'s disk is already in use.
-#
-
-$(KVM_LOCALDIR)/$(KVM_BUILD_DOMAIN).xml: \
-		$(KVM_LOCALDIR)/$(KVM_FIRST_PREFIX)qemudir-ok \
-		| \
-		$(KVM_BASE_GATEWAY_FILE) \
-		$(KVM_POOLDIR)/$(KVM_BASE_DOMAIN).transmogrified \
-		$(KVM_LOCALDIR)/$(KVM_BUILD_DOMAIN).qcow2
-	: build-domain $@
-	$(call destroy-kvm-domain,$(KVM_BUILD_DOMAIN))
-	$(VIRT_INSTALL_COMMAND) \
-		$(VIRT_INSTALL_BUILD_FLAGS) \
-		--name $(KVM_BUILD_DOMAIN) \
-		--import \
-		--disk cache=writeback,path=$(KVM_LOCALDIR)/$(KVM_BUILD_DOMAIN).qcow2 \
-		--noautoconsole
-	$(VIRSH) dumpxml $(KVM_BUILD_DOMAIN) > $@.tmp
-	mv $@.tmp $@
-.PHONY: install-kvm-domain-$(KVM_BUILD_DOMAIN)
-install-kvm-domain-$(KVM_BUILD_DOMAIN): $(KVM_LOCALDIR)/$(KVM_BUILD_DOMAIN).xml
-
-#
-# Create the test domains
-#
-
-define install-kvm-test-domain
-  #(info install-kvm-test-domain prefix=$(1) host=$(2) domain=$(1)$(2))
-  .PHONY: install-kvm-domain-$(1)$(2)
-  install-kvm-domain-$(1)$(2): $$(KVM_LOCALDIR)/$(1)$(2).xml
-  $$(KVM_LOCALDIR)/$(1)$(2).xml: \
-		$(KVM_LOCALDIR)/$(KVM_FIRST_PREFIX)qemudir-ok \
-		| \
-		$$(foreach subnet,$$(KVM_TEST_SUBNETS), \
-			$$(KVM_POOLDIR)/$(1)$$(subnet).net) \
-		testing/libvirt/vm/$(2) \
-		$(KVM_LOCALDIR)/$(1)$(2).qcow2
-	: install-kvm-test-domain prefix=$(1) host=$(2)
-	$$(call destroy-kvm-domain,$(1)$(2))
+define define-clone-domain
+  $(addprefix $(1), $(2)): $(3) | \
+		$$(foreach subnet, $$(KVM_TEST_SUBNETS), \
+			$(addprefix $(1), $$(subnet).net)) \
+		testing/libvirt/vm/$(strip $(2)).xml
+	: install-kvm-test-domain prefix=$(strip $(1)) host=$(strip $(2)) template=$(strip $(3))
+	$$(call undefine-os-domain, $$@)
+	$(call clone-os-disk, $(addprefix $(3), .qcow2), $$@.qcow2)
 	sed \
-		-e "s:@@NAME@@:$(1)$(2):" \
+		-e "s:@@NAME@@:$$(notdir $$@):" \
 		-e "s:@@TESTINGDIR@@:$$(KVM_TESTINGDIR):" \
 		-e "s:@@SOURCEDIR@@:$$(KVM_SOURCEDIR):" \
-		-e "s:@@POOLSPACE@@:$$(KVM_LOCALDIR):" \
+		-e "s:@@POOLDIR@@:$$(KVM_POOLDIR):" \
+		-e "s:@@LOCALDIR@@:$$(KVM_LOCALDIR):" \
 		-e "s:@@USER@@:$$(KVM_UID):" \
 		-e "s:@@GROUP@@:$$(KVM_GID):" \
-		-e "s:network='192_:network='$(1)192_:" \
-		< 'testing/libvirt/vm/$(2)' \
+		-e "s:network='192_:network='$(addprefix $(notdir $(1)), 192_):" \
+		< testing/libvirt/vm/$(strip $(2)).xml \
 		> '$$@.tmp'
 	$$(VIRSH) define $$@.tmp
 	mv $$@.tmp $$@
 endef
 
-$(foreach prefix, $(KVM_PREFIXES), \
-	$(foreach host,$(KVM_TEST_HOSTS), \
-		$(eval $(call install-kvm-test-domain,$(call strip-prefix,$(prefix)),$(host)))))
+$(foreach prefix, $(KVM_LOCALDIR_PREFIXES), \
+	$(foreach platform, $(KVM_PLATFORMS), \
+		$(foreach host, $(KVM_$($(platform))_HOSTS), \
+			$(eval $(call define-clone-domain, \
+				$(prefix), \
+				$(host), \
+				$(KVM_POOLDIR_PREFIX)$(platform))))))
 
-
-#
-# Rules to uninstall individual domains
-#
-
-define uninstall-kvm-domain-DOMAIN
-  #(info uninstall-kvm-domain-DOMAIN domain=$(1) dir=$(2))
-  .PHONY: uninstall-kvm-domain-$(1)
-  uninstall-kvm-domain-$(1):
-	: uninstall-kvm-domain domain=$(1) dir=$(2)
-	$$(call destroy-kvm-domain,$(1))
-	rm -f $(2)/$(1).xml
-	rm -f $(2)/$(1).upgraded
-	rm -f $(2)/$(1).transmogrified
-	rm -f $(2)/$(1).kickstarted
-	rm -f $(2)/$(1).qcow2
-	rm -f $(2)/$(1).img
-endef
-
-$(foreach domain, $(KVM_BASE_DOMAIN) $(KVM_BSD_BASE_DOMAIN), \
-	$(eval $(call uninstall-kvm-domain-DOMAIN,$(domain),$(KVM_POOLDIR))))
-$(foreach domain, $(KVM_BUILD_DOMAIN) $(KVM_TEST_DOMAINS), \
-	$(eval $(call uninstall-kvm-domain-DOMAIN,$(domain),$(KVM_LOCALDIR))))
-
-# Direct dependencies.  This is so that a primitive like
-# uninstall-kvm-domain-clone isn't run until all its dependencies,
-# such as uninstall-kvm-domain-build, have been run.  Using
-# kvm-uninstall-* rules leads to indirect dependencies and
-# out-of-order destruction.
-
-$(addprefix uninstall-kvm-domain-, $(KVM_BUILD_DOMAIN)): \
-	$(addprefix uninstall-kvm-domain-, $(KVM_BUILD_DOMAIN_CLONES))
-
-$(addprefix uninstall-kvm-domain-, $(KVM_BASE_DOMAIN)): \
-	$(addprefix uninstall-kvm-domain-, $(KVM_BASE_DOMAIN_CLONES))
-
-
-#
-# Generic kvm-* rules, point at the *-kvm-* primitives defined
-# elsewhere.
-#
-
-define kvm-hosts-domains
-  #(info kvm-host-domains rule=$(1)
-
-  .PHONY: kvm-$(1)-base-domain
-  kvm-$(1)-base-domain: $$(addprefix $(1)-kvm-domain-, $$(KVM_BASE_DOMAIN))
-
-  .PHONY: kvm-$(1)-build-domain
-  kvm-$(1)-build-domain: $$(addprefix $(1)-kvm-domain-, $$(KVM_BUILD_DOMAIN))
-
-  .PHONY: kvm-$(1)-basic-domains
-  kvm-$(1)-basic-domains: $$(addprefix $(1)-kvm-domain-, $$(KVM_BASIC_DOMAINS))
-
-  .PHONY: kvm-$(1)-install-domains
-  kvm-$(1)-install-domains: $$(addprefix $(1)-kvm-domain-, $$(KVM_BUILD_DOMAIN_CLONES))
-
-  .PHONY: kvm-$(1)-test-domains
-  kvm-$(1)-test-domains: $$(addprefix $(1)-kvm-domain-, $$(KVM_TEST_DOMAINS))
-
-  .PHONY: kvm-$(1)-local-domains
-  kvm-$(1)-local-domains: $$(addprefix $(1)-kvm-domain-, $$(KVM_LOCAL_DOMAINS))
-
-endef
-
-$(eval $(call kvm-hosts-domains,install))
-
-$(eval $(call kvm-hosts-domains,uninstall))
-
-$(eval $(call kvm-hosts-domains,shutdown))
 
 #
 # Get rid of (almost) everything
 #
-# XXX: don't depend on targets that trigger a KVM build.
+# After running the operation, kvm-install will:
 #
-# After kvm-purge, kvm-install should perform an upgrade and
-# transmogrify.  Force this by deleting the .upgraded file.
-#
-# After kvm-uninstall, kvm-install should rebuild the local domains
-# (but not do anything requiring network access or taking lots of
-# time; hence no upgrade or transmogrify).
-#
-# After kvm-clean, kvm-install should rebuild/install pluto.
+# kvm-uninstall:            transmogrify,              install
+# kvm-clean-keys:                                keys, install
+# kvm-clean:                transmogrify, build, keys, install
+# kvm-purge:       upgrade, transmogrify, build, keys, install
 #
 # For kvm-uninstall, instead of trying to uninstall libreswan from the
-# $(KVM_BUILD_DOMAIN_CLONES), delete both $(KVM_BUILD_DOMAIN_CLONES) and
-# $(KVM_BUILD_DOMAIN) the install domains were cloned from.  This way,
+# build domain, delete both the clones and the build domain and
+# $(KVM_KEYS_DOMAIN) the install domains were cloned from.  This way,
 # in addition to giving kvm-install a 100% fresh start (no dependence
 # on 'make uninstall') the next test run also gets entirely new
 # domains.
 
-.PHONY: kvm-uninstall
-kvm-uninstall: kvm-uninstall-local-domains
+define shutdown-os-domain
+	$(KVMSH) --shutdown $(notdir $(1))
+
+endef
+
+.PHONY: kvm-shutdown
+kvm-shutdown:
+	$(foreach clone, $(KVM_CLONES), $(call shutdown-os-domain, $(clone)))
+	$(foreach platform, $(KVM_PLATFORMS), \
+		$(foreach variant, $(platform)-base $(platform)-upgrade $(platform), \
+			$(call shutdown-os-domain, $(KVM_POOLDIR_PREFIX)$(variant))))
+
+.PHONY: kvm-uninstall kvm-clean-install
+kvm-uninstall kvm-clean-install:
+	$(foreach clone, $(KVM_CLONES), $(call undefine-os-domain, $(clone)))
+	$(foreach platform, $(KVM_PLATFORMS), $(call undefine-os-domain, $(KVM_POOLDIR_PREFIX)$(platform)))
+	: redundant?
+	$(call undefine-os-domain, $(KVM_LOCALDIR)/$(KVM_KEYS_DOMAIN))
 
 .PHONY: kvm-clean
-kvm-clean: kvm-uninstall
-kvm-clean: kvm-keys-clean
-kvm-clean: kvm-test-clean
+kvm-clean: kvm-clean-install
+kvm-clean: kvm-clean-keys
+kvm-clean: kvm-clean-check
 kvm-clean:
-	rm -rf $(KVM_OBJDIR)
+	rm -rf $(patsubst %, OBJ.*.%/, $(KVM_PLATFORMS))
+	rm -rf OBJ.*.swanbase
 
 .PHONY: kvm-purge
 kvm-purge: kvm-clean
-kvm-purge: kvm-uninstall-local-domains
-kvm-purge: kvm-uninstall-test-networks
-	rm -f $(KVM_POOLDIR)/$(KVM_BASE_DOMAIN).upgraded
+kvm-purge: kvm-purge-networks
+kvm-purge:
+	$(foreach platform, $(KVM_PLATFORMS), $(call undefine-os-domain, $(KVM_POOLDIR_PREFIX)$(platform)-upgrade))
+	$(foreach platform, $(KVM_PLATFORMS), $(call undefine-os-domain, $(KVM_POOLDIR_PREFIX)$(platform)))
+	rm -f $(KVM_HOST_OK)
 
 .PHONY: kvm-demolish
 kvm-demolish: kvm-purge
-kvm-demolish: kvm-uninstall-base-domain
-kvm-demolish: kvm-uninstall-base-network
+kvm-demolish:
+	$(foreach platform, $(KVM_PLATFORMS), $(call undefine-os-domain, $(KVM_POOLDIR_PREFIX)$(platform)-base))
+	: force a rebuild of the gateway, but don't delete it
+	rm -f $(KVM_GATEWAY_FILE)
+
+#
+# Create an RPM for the test domains
+#
+
+.PHONY: kvm-rpm
+kvm-rpm: $(KVM_POOLDIR_PREFIX)fedora
+	@echo building rpm for libreswan testing
+	mkdir -p rpmbuild/SPECS/
+	: NOTE: testing/packaging/// and NOT packaging/...
+	sed -e "s/@IPSECBASEVERSION@/$(RPM_VERSION)/g" \
+		-e "s/^Version:.*/Version: $(RPM_VERSION)/g" \
+		-e "s/@INITSYSTEM@/$(INITSYSTEM)/g" \
+		testing/packaging/fedora/libreswan-testing.spec \
+		> rpmbuild/SPECS/libreswan-testing.spec
+	mkdir -p rpmbuild/SOURCES
+	git archive \
+		--format=tar \
+		--prefix=$(RPM_PREFIX)/ \
+		-o rpmbuild/SOURCES/$(RPM_PREFIX).tar \
+		HEAD
+	: add Makefile.in.local?
+	if [ -a Makefile.inc.local ] ; then \
+		tar --transform "s|^|$(RPM_PREFIX)/|" \
+			-rf rpmbuild/SOURCES/$(RPM_PREFIX).tar \
+			Makefile.inc.local ; \
+	fi
+	gzip -f rpmbuild/SOURCES/$(RPM_PREFIX).tar
+	$(KVMSH) --chdir /source $(notdir $<) -- \
+		rpmbuild -D_topdir\\ /source/rpmbuild \
+			-ba $(RPM_BUILD_CLEAN) \
+			rpmbuild/SPECS/libreswan-testing.spec
+
+.PHONY: kvm-rpm-install
+kvm-rpm-install: $(KVM_POOLDIR_PREFIX)fedora
+	rm -fr rpmbuild/*RPMS
+	$(MAKE) kvm-rpm
+	$(KVMSH) $(KVMSH_FLAGS) --chdir . $(notdir $<) 'rpm -aq | grep libreswan && rpm -e $$(rpm -aq | grep libreswan) || true'
+	$(KVMSH) $(KVMSH_FLAGS) --chdir . $(notdir $<) 'rpm -i /source/rpmbuild/RPMS/x86_64/libreswan*rpm'
+	$(KVMSH) $(KVMSH_FLAGS) --chdir . $(notdir $<) 'restorecon /usr/local/sbin /usr/local/libexec/ipsec -Rv'
+	$(KVMSH) --shutdown $(KVM_KEYS_DOMAIN)
 
 #
 # kvm-install target
@@ -1098,60 +1051,24 @@ kvm-demolish: kvm-uninstall-base-network
 # First delete all of the build domain's clones.  The build domain
 # won't boot when its clones are running.
 #
-#
 # So that all the INSTALL domains are deleted before the build domain
 # is booted, this is done using a series of sub-makes (without this,
 # things barf because the build domain things its disk is in use).
 
-.PHONY: kvm-$(KVM_BUILD_DOMAIN)-install
-kvm-$(KVM_BUILD_DOMAIN)-install: \
-		$(KVM_LOCALDIR)/$(KVM_FIRST_PREFIX)qemudir-ok \
-		| \
-		$(KVM_LOCALDIR)/$(KVM_BUILD_DOMAIN).xml
-ifeq ($(KVM_INSTALL_RPM), true)
-	$(KVMSH) $(KVMSH_FLAGS) --chdir . $(KVM_BUILD_DOMAIN) 'rm -fr ~/rpmbuild/*RPMS'
-	$(KVMSH) $(KVMSH_FLAGS) --chdir . $(KVM_BUILD_DOMAIN) 'make kvm-rpm'
-	$(KVMSH) $(KVMSH_FLAGS) --chdir . $(KVM_BUILD_DOMAIN) 'rpm -aq | grep libreswan && rpm -e $$(rpm -aq | grep libreswan) || true'
-	$(KVMSH) $(KVMSH_FLAGS) --chdir . $(KVM_BUILD_DOMAIN) 'rpm -i ~/rpmbuild/RPMS/x86_64/libreswan*rpm'
-	$(KVMSH) $(KVMSH_FLAGS) --chdir . $(KVM_BUILD_DOMAIN) 'cp -f ~/rpmbuild/RPMS/x86_64/libreswan*rpm /source/'
-	$(KVMSH) $(KVMSH_FLAGS) --chdir . $(KVM_BUILD_DOMAIN) 'cp -f ~/rpmbuild/SRPMS/libreswan*rpm /source/'
-else
-	$(KVMSH) $(KVMSH_FLAGS) --chdir . $(KVM_BUILD_DOMAIN) 'export OBJDIR=$(KVM_OBJDIR) ; make OBJDIR=$(KVM_OBJDIR) $(KVM_MAKEFLAGS) install-base'
-ifeq ($(KVM_USE_FIPSCHECK),true)
-	$(KVMSH) $(KVMSH_FLAGS) --chdir . $(KVM_BUILD_DOMAIN) 'make OBJDIR=$(KVM_OBJDIR) $(KVM_MAKEFLAGS) install-fipshmac'
-endif
-endif
-	$(KVMSH) $(KVMSH_FLAGS) --chdir . $(KVM_BUILD_DOMAIN) 'restorecon /usr/local/sbin /usr/local/libexec/ipsec -Rv'
-	$(KVMSH) --shutdown $(KVM_BUILD_DOMAIN)
-
 .PHONY: kvm-install
-kvm-install: $(foreach domain, $(KVM_BUILD_DOMAIN_CLONES), uninstall-kvm-domain-$(domain))
-	$(MAKE) kvm-$(KVM_BUILD_DOMAIN)-install
-	$(MAKE) $(foreach domain, $(KVM_BUILD_DOMAIN_CLONES) $(KVM_BASIC_DOMAINS) $(KVM_OPENBSD_DOMAIN_CLONES), install-kvm-domain-$(domain))
-	$(MAKE) kvm-keys
-
-$(KVM_POOLDIR)/$(KVM_BSD_ISO):| $(KVM_POOLDIR)
-	wget --output-document $@.tmp --no-clobber -- $(KVM_ISO_URL_BSD)
-	mv $@.tmp $@
-
-.PHONY: kvm-uninstall-openbsd
-kvm-uninstall-openbsd: $(foreach domain, $(KVM_BSD_BASE_DOMAIN) $(KVM_OPENBSD_DOMAIN_CLONES), uninstall-kvm-domain-${domain})
-.PHONY: kvm-openbsd
-kvm-openbsd: $(KVM_POOLDIR)/$(KVM_BSD_BASE_DOMAIN).qcow2
-$(KVM_POOLDIR)/$(KVM_BSD_BASE_DOMAIN).qcow2: | $(KVM_TESTINGDIR)/utils/openbsdinstall.py $(KVM_POOLDIR)/$(KVM_BSD_ISO)
-	$(MAKE) kvm-uninstall-openbsd
-	$(call destroy-kvm-domain,$(KVM_BSD_BASE_DOMAIN))
-	sed -e "s:@@TESTINGDIR@@:$(KVM_TESTINGDIR):" $(KVM_TESTINGDIR)/libvirt/BSD/rc.firsttime > $(KVM_POOLDIR)/rc.firsttime
-	sh $(KVM_TESTINGDIR)/libvirt/BSD/nfs.sh
-	cp $(KVM_TESTINGDIR)/libvirt/BSD/*.conf $(KVM_POOLDIR)/
-	sudo env -i growisofs -M "$(KVM_POOLDIR)/install67.iso" -l -R -graft-points /install.conf="$(KVM_POOLDIR)/install.conf" /etc/boot.conf="$(KVM_POOLDIR)/boot.conf" /rc.firsttime="$(KVM_POOLDIR)/rc.firsttime"
-	$(KVM_PYTHON) $(KVM_TESTINGDIR)/utils/openbsdinstall.py $(KVM_BSD_BASE_DOMAIN) \
-		"sudo virt-install --name=$(KVM_BSD_BASE_DOMAIN) --virt-type=kvm --memory=2048,maxmemory=2048 \
-		--vcpus=1,maxvcpus=1 --cpu host --os-variant=$(VIRT_BSD_VARIANT) \
-		--cdrom=$(KVM_POOLDIR)/install67.iso \
-		--disk path=$(KVM_POOLDIR)/$(KVM_BSD_BASE_DOMAIN).qcow2,size=4,bus=virtio,format=qcow2 \
-		--network=network:$(KVM_GATEWAY),model=virtio \
-		--graphics none --serial pty --check path_in_use=off"
+kvm-install:
+	$(foreach clone, $(KVM_CLONES), $(call undefine-os-domain, $(clone)))
+ifeq ($(KVM_INSTALL_RPM), true)
+	$(MAKE) kvm-rpm-install
+else
+	$(MAKE) kvm-fedora-install
+endif
+ifdef KVM_NETBSD
+	$(foreach clone, $(KVM_NETBSD_CLONES), $(call undefine-os-domain, $(clone)))
+	$(MAKE) kvm-netbsd-install
+endif
+	$(MAKE) $(KVM_KEYS)
+	$(MAKE) $(KVM_CLONES)
 
 .PHONY: kvm-bisect
 kvm-bisect:
@@ -1166,85 +1083,47 @@ kvm-bisect:
 # domains can be done by invoking kvmsh.py directly.
 #
 
+define kvm-HOST-DOMAIN
+  #(info kvm-HOST-DOMAIN rule-prefix=$(1) host=$(2)
+  .PHONY: $$(addprefix $(1), $(2))
+  $$(addprefix $(1), $(2)): \
+		$$(addprefix $(1), $$(addprefix $$(KVM_FIRST_PREFIX), $(2)))
+endef
+
+$(foreach host, $(filter-out $(KVM_DOMAINS), $(KVM_HOSTS)), \
+	$(eval $(call kvm-HOST-DOMAIN, kvmsh-, $(host))))
+
+# the base domain only requires the raw image; not upgraded
+
 define kvmsh-DOMAIN
-  #(info kvmsh-DOMAIN domain=$(1) file=$(2))
+  #(info kvmsh-DOMAIN domain=$(1) make-target=$(2))
   .PHONY: kvmsh-$(1)
-  kvmsh-$(1):	$(KVM_LOCALDIR)/$(KVM_FIRST_PREFIX)qemudir-ok \
-		| \
-		$(2)
-	: kvmsh-DOMAIN domain=$(1) file=$(2)
+  kvmsh-$(strip $(1)): $(2) | $(KVM_HOST_OK)
+	: kvmsh-DOMAIN domain=$(1) make-target=$(2)
 	$$(KVMSH) $$(KVMSH_FLAGS) $(1) $(KVMSH_COMMAND)
 endef
 
-# the base domain only requires the raw image; not upgraded
-$(foreach domain, $(KVM_BASE_DOMAIN), \
-	$(eval $(call kvmsh-DOMAIN,$(domain),$$(KVM_POOLDIR)/$$(KVM_BASE_DOMAIN).kickstarted)))
+$(foreach domain, $(KVM_LOCAL_DOMAINS), \
+	$(eval $(call kvmsh-DOMAIN,$(domain),$$(KVM_LOCALDIR)/$(domain))))
 
-$(foreach domain,  $(KVM_LOCAL_DOMAINS), \
-	$(eval $(call kvmsh-DOMAIN,$(domain),$$(KVM_LOCALDIR)/$(domain).xml)))
-
-$(foreach host, $(filter-out $(KVM_DOMAINS), $(KVM_HOSTS)), \
-	$(eval $(call kvm-HOST-DOMAIN,kvmsh-,$(host))))
+$(foreach variant, base upgrade build, \
+	$(foreach platform, $(KVM_PLATFORMS), \
+		$(eval $(call kvmsh-DOMAIN, \
+			$(KVM_FIRST_PREFIX)$(platform)-$(variant), \
+			$(KVM_POOLDIR_PREFIX)$(platform)-$(variant)))))
 
 .PHONY: kvmsh-base
-kvmsh-base: kvmsh-$(KVM_BASE_DOMAIN)
+kvmsh-base: kvmsh-$(KVM_FIRST_PREFIX)fedora-base
 
 .PHONY: kvmsh-build
-kvmsh-build: kvmsh-$(KVM_BUILD_DOMAIN)
+kvmsh-build: kvmsh-$(KVM_FIRST_PREFIX)fedora
 
-
-#
-# Shutdown domains and hosts.
-#
-
-# Generate rules to shut down all the domains (kvm-shutdown) and
-# individual domains (kvm-shutdown-domain).
-#
-# Don't require the domains to exist.
-
-define shutdown-kvm-domain
-  #(info shutdown-kvm-domain domain=$(1))
-  .PHONY: shutdown-kvm-domain-$(1)
-  shutdown-kvm-domain-$(1):
-	: shutdown-kvm-domain domain=$(1)
-	echo ; \
-	if $(VIRSH) dominfo $(1) > /dev/null 2>&1 ; then \
-		$(KVMSH) --shutdown $(1) || exit 1 ; \
-	else \
-		echo Domain $(1) does not exist ; \
-	fi ; \
-	echo
-endef
-
-$(foreach domain, $(KVM_DOMAINS), \
-	$(eval $(call shutdown-kvm-domain,$(domain))))
-
-.PHONY: kvm-shutdown
-kvm-shutdown: $(addprefix shutdown-kvm-domain-,$(KVM_DOMAINS))
-
-.PHONY: kvm-shutdown-install-domains
-kvm-shutdown-install-domains: $(addprefix shutdown-kvm-domain-,$(KVM_BUILD_DOMAIN_CLONES))
-
-.PHONY: kvm-shutdown-test-domains
-kvm-shutdown-test-domains: $(addprefix shutdown-kvm-domain-,$(KVM_TEST_DOMAINS))
-
-.PHONY: kvm-shutdown-local-domains
-kvm-shutdown-local-domains: $(addprefix shutdown-kvm-domain-,$(KVM_LOCAL_DOMAINS))
 
 #
 # Some hints
 #
 # Only what is listed in here is "supported"
 #
-
-empty =
-comma = ,
-sp = $(empty) $(empty)
-# the first blank line is ignored
-define crlf
-
-
-endef
 
 define kvm-var-value
 $(1)=$($(1)) [$(value $(1))]
@@ -1266,47 +1145,55 @@ Configuration:
 
     $(call kvm-var-value,KVM_SOURCEDIR)
     $(call kvm-var-value,KVM_TESTINGDIR)
-    $(call kvm-var-value,KVM_POOLDIR)$(if $(wildcard $(KVM_POOLDIR)),, [MISSING])
+
+    $(call kvm-var-value,KVM_POOLDIR)
 	directory for storing the shared base VM;
 	should be relatively permanent storage
-    $(call kvm-var-value,KVM_LOCALDIR)$(if $(wildcard $(KVM_LOCALDIR)),, [MISSING])
+    $(call kvm-var-value,KVM_LOCALDIR)
 	directory for storing the VMs local to this build tree;
 	can be temporary storage (for instance /tmp)
-    $(call kvm-var-value,KVM_PREFIXES)
+
     $(call kvm-var-value,KVM_WORKERS)
+
+    $(call kvm-var-value,KVM_PREFIX)
+    $(call kvm-var-value,KVM_FIRST_PREFIX)
+    $(call kvm-var-value,KVM_PREFIXES)
+    $(call kvm-var-value,KVM_POOLDIR_PREFIX)
+    $(call kvm-var-value,KVM_LOCALDIR_PREFIXES)
+
     $(call kvm-var-value,KVM_GROUP)
     $(call kvm-var-value,KVM_PIDFILE)
     $(call kvm-var-value,KVM_UID)
     $(call kvm-var-value,KVM_GID)
     $(call kvm-var-value,KVM_CONNECTION)
     $(call kvm-var-value,KVM_VIRSH)
-    $(call kvm-var-value,KVM_MAKEFLAGS)
-    $(call kvm-var-value,KVM_GATEWAY)
 	the shared NATting gateway;
 	used by the base domain along with any local domains
 	when internet access is required
-    $(call kvm-var-value,KVM_GUEST_OS)
-    $(call kvm-var-value,KVM_KICKSTART_FILE)
 
-    $(call kvm-var-value,KVM_LIBVIRT_HOSTS)
+    $(call kvm-var-value,KVM_KEYS_DOMAIN)
+
+    $(call kvm-var-value,KVM_DEBIAN_MAKEFLAGS)
+    $(call kvm-var-value,KVM_FEDORA_MAKEFLAGS)
+    $(call kvm-var-value,KVM_NETBSD_MAKEFLAGS)
+    $(call kvm-var-value,KVM_OPENBSD_MAKEFLAGS)
+
+    $(call kvm-var-value,KVM_DEBIAN_HOSTS)
+    $(call kvm-var-value,KVM_FEDORA_HOSTS)
+    $(call kvm-var-value,KVM_NETBSD_HOSTS)
     $(call kvm-var-value,KVM_OPENBSD_HOSTS)
-    $(call kvm-var-value,KVM_LINUX_HOSTS)
-    $(call kvm-var-value,KVM_BASIC_HOSTS)
 
-    $(call kvm-var-value,KVM_BASE_HOST)
-    $(call kvm-var-value,KVM_BASE_DOMAIN)
-    $(call kvm-var-value,KVM_BASE_DOMAIN_CLONES)
+    $(call kvm-var-value,KVM_DEBIAN_CLONES)
+    $(call kvm-var-value,KVM_FEDORA_CLONES)
+    $(call kvm-var-value,KVM_NETBSD_CLONES)
+    $(call kvm-var-value,KVM_OPENBSD_CLONES)
+    $(call kvm-var-value,KVM_CLONES)
 
-    $(call kvm-var-value,KVM_BUILD_HOST)
-    $(call kvm-var-value,KVM_BUILD_HOST_CLONES)
-    $(call kvm-var-value,KVM_BUILD_DOMAIN)
-    $(call kvm-var-value,KVM_BUILD_DOMAIN_CLONES)
-
-    $(call kvm-var-value,KVM_OPENBSD_DOMAIN_CLONES)
-
+    $(call kvm-var-value,KVM_GATEWAY)
+    $(call kvm-var-value,KVM_GATEWAY_FILE)
     $(call kvm-var-value,KVM_TEST_SUBNETS)
     $(call kvm-var-value,KVM_TEST_NETWORKS)
-    $(call kvm-var-value,KVM_TEST_NETWORK_FILES)
+
     $(call kvm-var-value,KVM_TEST_HOSTS)
     $(call kvm-var-value,KVM_TEST_DOMAINS)
 
@@ -1316,18 +1203,15 @@ Configuration:
     | gateway: $(KVM_GATEWAY)
     | directory: $(KVM_POOLDIR)
     |
-    +- $(KVM_BUILD_DOMAIN)
+    +- $(KVM_KEYS_DOMAIN)
     |  | gateway: $(KVM_GATEWAY)
-    |  | directory: $(KVM_LOCALDIR)
+    |  | directory: $(KVM_POOLDIR)
     |  |  \
 $(foreach prefix,$(KVM_PREFIXES), \
   \
   $(crlf)$(sp)$(sp)$(sp)$(sp)|$(sp)$(sp)| test group $(prefix) \
-  $(crlf)$(sp)$(sp)$(sp) +----- \
-  $(foreach basic,$(KVM_BASIC_HOSTS),$(call strip-prefix,$(prefix))$(basic)) \
-  \
   $(crlf)$(sp)$(sp)$(sp)$(sp)|$(sp) +-- \
-  $(foreach install,$(KVM_BUILD_HOST_CLONES),$(call strip-prefix,$(prefix))$(install)) \
+  $(foreach install,$(KVM_FEDORA_HOSTS),$(call strip-prefix,$(prefix))$(install)) \
   \
   $(crlf)$(sp)$(sp)$(sp)$(sp)|$(sp)$(sp)|$(sp$)$(sp)$(sp) networks: \
   $(foreach network, $(KVM_TEST_SUBNETS),$(call strip-prefix,$(prefix))$(network)) \
@@ -1337,31 +1221,6 @@ $(foreach prefix,$(KVM_PREFIXES), \
 endef
 
 define kvm-help
-
-Domains and networks:
-
-  These directly manipulate the underling domains and networks and are
-  not not generally recommended.  For the most part kvm-install and
-  kvm-unsintall are sufficient.
-
-  Domains:
-
-    kvm-install-build-domain (kvm-uninstall-build-domain)
-        - (un)install this directory's build domain
-        - install dependencies: local gateway; test networks
-    kvm-install-test-domains (kvm-uninstall-test-domains)
-        - (un)install this directory's test domains
-        - install dependencies: build domain; test networks
-    kvm-install-local-domains (kvm-uninstall-local-domains)
-        - (un)install this directory's  build and test domains
-        - install dependencies: see above
-
-  Networks:
-
-    kvm-install-test-networks (kvm-uninstall-test-networks)
-        - (un)install the test networks used by this
-          directory's test domains
-        - uninstall dependencies: test domains
 
 Manually building and modifying the base domain and network:
 
@@ -1403,11 +1262,6 @@ Manually building and modifying the base domain and network:
 
   also:
 
-    kvm-install-base-domain
-    kvm-uninstall-base-domain
-
-      all the above
-
     kvm-install-gateway
     kvm-uninstall-gateway
 
@@ -1442,45 +1296,6 @@ Running 'git bisect' to find a regression:
   where <<exit 125>> is git magic for result unknown; and (unlike
   kvm-test) kvm-diffs exits with a non-zero status code when things
   fail.
-
-
-Working on a specific test:
-
-  There are two ways to select a single or group of tests.  First, by
-  specifying KVM_TESTS vis:
-
-    make kvm-test KVM_TESTS=testing/pluto/basic-pluto-*
-
-  Second with the following targets which will only modify tests that
-  have been modified / added but not committed:
-
-    kvm-modified
-
-      list the tests that have been modified or added; all the below
-      commands will operate on this list
-
-    kvm-modified-check
-
-       run the modified tests
-
-    kvm-modified-recheck
-
-       re-run the modified tests (skipping tests that have passed)
-
-    kvm-modified-results
-
-       list the results for just the modified tests
-
-    kvm-modified-diffs
-
-       show the test result diffs for the modified tests
-
-Misc
-
-  To print make variables:
-
-    print-kvm-prefixes    print prefixes being used
-
 
 Standard targets and operations:
 

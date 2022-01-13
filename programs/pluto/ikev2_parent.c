@@ -82,7 +82,6 @@
 #include "ikev2_notify.h"
 #include "ikev2_ts.h"
 #include "ikev2_msgid.h"
-#include "state_db.h"
 #ifdef USE_XFRM_INTERFACE
 # include "kernel_xfrm_interface.h"
 #endif
@@ -137,7 +136,7 @@ bool accept_v2_nonce(struct logger *logger, struct msg_digest *md,
 bool negotiate_hash_algo_from_notification(const struct pbs_in *payload_pbs,
 					   struct ike_sa *ike)
 {
-	lset_t sighash_policy = ike->sa.st_connection->sighash_policy;
+	lset_t sighash_policy = ike->sa.st_connection->config->sighash_policy;
 
 	struct pbs_in pbs = *payload_pbs;
 	while (pbs_left(&pbs) > 0) {
@@ -186,31 +185,9 @@ bool negotiate_hash_algo_from_notification(const struct pbs_in *payload_pbs,
 	return true;
 }
 
-void ikev2_ike_sa_established(struct ike_sa *ike,
-			      const struct v2_state_transition *svm,
-			      enum state_kind new_state)
+void v2_ike_sa_established(struct ike_sa *ike)
 {
 	struct connection *c = ike->sa.st_connection;
-	/*
-	 * Taking it (what???) current from current state I2/R1.
-	 * The parent has advanced but not the svm???
-	 * Ideally this should be timeout of I3/R2 state svm.
-	 * How to find that svm???
-	 * I wonder what this comment means?  Needs rewording.
-	 *
-	 * XXX: .timeout_event is tied to a state transition.  Does
-	 * that mean it applies to the transition or to the final
-	 * state?  It is kind of treated as all three (the third case
-	 * is where a transition gets shared between the parent and
-	 * child).
-	 */
-	pexpect(svm->timeout_event == EVENT_SA_REPLACE);
-
-	/*
-	 * update the parent state to make sure that it knows we have
-	 * authenticated properly.
-	 */
-	change_state(&ike->sa, new_state);
 	c->newest_ike_sa = ike->sa.st_serialno;
 	ike->sa.st_viable_parent = true;
 	linux_audit_conn(&ike->sa, LAK_PARENT_START);
@@ -233,11 +210,11 @@ bool v2_accept_ke_for_proposal(struct ike_sa *ike,
 		return true;
 	}
 
-	esb_buf ke_esb;
+	enum_buf ke_esb;
 	llog(RC_LOG, st->st_logger,
-		    "initiator guessed wrong keying material group (%s); responding with INVALID_KE_PAYLOAD requesting %s",
-		    enum_show_short(&oakley_group_names, ke_group, &ke_esb),
-		    accepted_dh->common.fqn);
+	     "initiator guessed wrong keying material group (%s); responding with INVALID_KE_PAYLOAD requesting %s",
+	     str_enum_short(&oakley_group_names, ke_group, &ke_esb),
+	     accepted_dh->common.fqn);
 	pstats(invalidke_sent_u, ke_group);
 	pstats(invalidke_sent_s, accepted_dh->common.id[IKEv2_ALG_ID]);
 	/* convert group to a raw buffer */
@@ -257,7 +234,7 @@ bool id_ipseckey_allowed(struct ike_sa *ike, enum ikev2_auth_method atype)
 	if (!c->spd.that.key_from_DNS_on_demand)
 		return false;
 
-	if (c->spd.that.authby == AUTHBY_RSASIG &&
+	if (c->spd.that.host->config->authby == AUTHBY_RSASIG &&
 	    (id.kind == ID_FQDN || id_is_ipaddr(&id)))
 {
 		switch (atype) {
@@ -393,33 +370,38 @@ struct crypt_mac v2_id_hash(struct ike_sa *ike, const char *why,
 
 void ikev2_rekey_expire_predecessor(const struct child_sa *larval_sa, so_serial_t pred)
 {
-	struct state *rst = state_with_serialno(pred);
+	struct state *rst = state_by_serialno(pred);
 	if (rst == NULL) {
 		llog_sa(RC_LOG, larval_sa,
 			"rekeyed #%lu; the state is already is gone", pred);
 		return;
 	}
 
-	deltatime_t lifetime = deltatime(0); /* .lt. EXPIRE_OLD_SA_DELAY */
-	if (IS_IKE_SA_ESTABLISHED(rst) || IS_CHILD_SA_ESTABLISHED(rst)) {
-		/* on initiator, delete st_ipsec_pred. The responder should not */
-		monotime_t now = mononow();
-		const struct state_event *ev = rst->st_event;
-		if (ev != NULL)
-			lifetime = monotimediff(ev->ev_time, now);
+	/*
+	 * Only established states have a lifetime scheduled.
+	 */
+
+	deltatime_t lifetime = deltatime(0);
+	if (rst->st_v2_lifetime_event != NULL) {
+		lifetime = monotimediff(rst->st_v2_lifetime_event->ev_time, mononow());
 	}
 
 	deltatime_buf lb;
 	llog_sa(RC_LOG, larval_sa,
 		"rekeyed #%lu %s and expire it remaining life %ss",
 		pred, larval_sa->sa.st_state->name,
-		str_deltatime(lifetime, &lb));
+		(rst->st_v2_lifetime_event == NULL ? "<never>" : str_deltatime(lifetime, &lb)));
 
 	if (deltatime_cmp(lifetime, >, EXPIRE_OLD_SA_DELAY)) {
-		delete_event(rst);
+		/* replace the REPLACE/EXPIRE event */
+		delete_state_event(&rst->st_v2_lifetime_event, HERE);
 		event_schedule(EVENT_SA_EXPIRE, EXPIRE_OLD_SA_DELAY, rst);
+		pexpect(rst->st_v2_lifetime_event->ev_type == EVENT_SA_EXPIRE);
 	}
-	/* else it should be on its way to expire no need to kick dead state */
+	/*
+	 * else it should be on its way to expire, no need to kick
+	 * dead state when it is down
+	 */
 }
 
 /*
@@ -460,7 +442,7 @@ static bool expire_ike_because_child_not_used(struct state *st)
 	struct ike_sa *ike;
 	if (IS_IKE_SA(st)) {
 		ike = pexpect_ike_sa(st);
-		cst = state_with_serialno(c->newest_ipsec_sa);
+		cst = state_by_serialno(c->newest_ipsec_sa);
 		if (cst == NULL) {
 			pexpect_fail(st->st_logger, HERE,
 				     "can't check usage as IKE SA #%lu has no newest child",
@@ -489,6 +471,13 @@ static bool expire_ike_because_child_not_used(struct state *st)
 
 void schedule_v2_replace_event(struct state *st)
 {
+	/*
+	 * Time to rekey/reauth/replace/discard; scheduled only once
+	 * during a state's lifetime.
+	 */
+	pexpect(st->st_v2_refresh_event == NULL);
+	pexpect(st->st_v2_lifetime_event == NULL);
+
 	struct connection *c = st->st_connection;
 
 	/* unwrapped deltatime_t in seconds */
@@ -533,9 +522,14 @@ void schedule_v2_replace_event(struct state *st)
 		intmax_t rekey_delay = delay - marg;
 
 		if (rekey_delay > 0) {
+			/*
+			 * Time to rekey/reauth; scheduled once during
+			 * a state's lifetime.
+			 */
 			dbg("#%lu will start re-keying in %jd seconds (replace in %jd seconds)",
 			    st->st_serialno, rekey_delay, delay);
 			event_schedule(EVENT_v2_REKEY, deltatime(rekey_delay), st);
+			pexpect(st->st_v2_refresh_event->ev_type == EVENT_v2_REKEY);
 			story = "attempting re-key";
 		} else {
 			story = "margin to small for re-key";
@@ -553,8 +547,12 @@ void schedule_v2_replace_event(struct state *st)
 	    kind == EVENT_SA_EXPIRE ? "expire" : "be replaced",
 	    delay, story);
 
-	delete_event(st);
+	/*
+	 * Schedule the lifetime (death) event.  Only happens once
+	 * when the state is established.
+	 */
 	event_schedule(kind, deltatime(delay), st);
+	pexpect(st->st_v2_lifetime_event->ev_type == kind);
 }
 
 static bool state_is_expired(struct state *st, const char *what)
@@ -655,118 +653,96 @@ void v2_event_sa_reauth(struct state *st)
 }
 
 /*
- * an ISAKMP SA has been established.
- * Note the serial number, and release any connections with
- * the same peer ID but different peer IP address.
+ * An IKE SA has been established.  Check if the freshly established
+ * connection is replacing an established version of itself.
  *
- * Called by IKEv1 and IKEv2 when the IKE SA is established.
- * It checks if the freshly established connection needs is
- * replacing an established version of itself.
- *
+ * Note the serial number, and release any connections with the same
+ * peer ID but different peer IP address.
+ * *
  * The use of uniqueIDs is mostly historic and might be removed
  * in a future version. It is ignored for PSK based connections,
  * which only act based on being a "server using PSK".
- *
- * IKEv1 code does not send or process INITIAL_CONTACT
- * IKEv2 codes does so we take it into account.
  */
 
-void IKE_SA_established(const struct ike_sa *ike)
+void wipe_old_v2_connections(const struct ike_sa *ike)
 {
 	struct connection *c = ike->sa.st_connection;
-	bool authnull = (LIN(POLICY_AUTH_NULL, c->policy) || c->spd.that.authby == AUTHBY_NULL);
+	bool authnull = (LIN(POLICY_AUTH_NULL, c->policy) ||
+			 c->spd.that.host->config->authby == AUTHBY_NULL);
 
-	if (c->spd.this.xauth_server && LIN(POLICY_PSK, c->policy)) {
+	if (c->spd.this.host->config->xauth.server && LIN(POLICY_PSK, c->policy)) {
 		/*
 		 * If we are a server and use PSK, all clients use the same group ID
 		 * Note that "xauth_server" also refers to IKEv2 CP
 		 */
-		dbg("We are a server using PSK and clients are using a group ID");
-	} else if (!uniqueIDs) {
-		dbg("uniqueIDs disabled, not contemplating releasing older self");
-	} else {
-		/*
-		 * for all existing connections: if the same Phase 1 IDs are used,
-		 * unorient the (old) connection (if different from current connection)
-		 * Only do this for connections with the same name (can be shared ike sa)
-		 */
-		struct connection_query cq = { .where = HERE, .c = NULL, };
-		while (new2old_connection(&cq)) {
-			struct connection *d = cq.c;
-
-			/* if old IKE SA is same as new IKE sa and non-auth isn't overwrting auth */
-			if (c != d && c->kind == d->kind && streq(c->name, d->name) &&
-			    same_id(&c->spd.this.id, &d->spd.this.id) &&
-			    same_id(&c->spd.that.id, &d->spd.that.id))
-			{
-				bool old_is_nullauth = (LIN(POLICY_AUTH_NULL, d->policy) || d->spd.that.authby == AUTHBY_NULL);
-				bool same_remote_ip = sameaddr(&c->spd.that.host_addr, &d->spd.that.host_addr);
-
-				if (same_remote_ip && (!old_is_nullauth && authnull)) {
-					log_state(RC_LOG, &ike->sa, "cannot replace old authenticated connection with authnull connection");
-				} else if (!same_remote_ip && old_is_nullauth && authnull) {
-					log_state(RC_LOG, &ike->sa, "NULL auth ID for different IP's cannot replace each other");
-				} else {
-					dbg("unorienting old connection with same IDs");
-					/*
-					 * When replacing an old
-					 * existing connection,
-					 * suppress sending delete
-					 * notify
-					 */
-					suppress_delete_notify(ike, "ISAKMP", d->newest_ike_sa);
-					suppress_delete_notify(ike, "IKE", d->newest_ipsec_sa);
-					/*
-					 * XXX: Assume this call
-					 * doesn't want to log to
-					 * whack?  Even though the IKE
-					 * SA may have whack attached,
-					 * don't transfer it to the
-					 * old connection.
-					 */
-					if (d->kind == CK_INSTANCE) {
-						delete_connection(&d, /*relations?*/false);
-					} else {
-						release_connection(d, /*relations?*/false); /* this deletes the states */
-					}
-				}
-			}
-		}
-
-		/*
-		 * This only affects IKEv2, since we don't store any
-		 * received INITIAL_CONTACT for IKEv1.
-		 * We don't do this on IKEv1, because it seems to
-		 * confuse various third parties (Windows, Cisco VPN 300,
-		 * and juniper
-		 * likely because this would be called before the IPsec SA
-		 * of QuickMode is installed, so the remote endpoints view
-		 * this IKE SA still as the active one?
-		 */
-		if (ike->sa.st_ike_seen_v2n_initial_contact) {
-			if (c->newest_ike_sa != SOS_NOBODY &&
-			    c->newest_ike_sa != ike->sa.st_serialno) {
-				struct state *old_p1 = state_by_serialno(c->newest_ike_sa);
-
-				dbg("deleting replaced IKE state for %s",
-				    old_p1->st_connection->name);
-				old_p1->st_send_delete = DONT_SEND_DELETE;
-				event_force(EVENT_SA_EXPIRE, old_p1);
-			}
-
-			if (c->newest_ipsec_sa != SOS_NOBODY) {
-				struct state *old_p2 = state_by_serialno(c->newest_ipsec_sa);
-				struct connection *d = old_p2 == NULL ? NULL : old_p2->st_connection;
-
-				if (c == d && same_id(&c->spd.that.id, &d->spd.that.id)) {
-					dbg("Initial Contact received, deleting old state #%lu from connection '%s' due to new IKE SA #%lu",
-					    c->newest_ipsec_sa, c->name, ike->sa.st_serialno);
-					old_p2->st_send_delete = DONT_SEND_DELETE;
-					event_force(EVENT_SA_DISCARD, old_p2);
-				}
-			}
-		}
+		dbg("%s() skipped, we are a server using PSK and clients are using a group ID", __func__);
+		return;
 	}
 
-	c->newest_ike_sa = ike->sa.st_serialno;
+	if (!uniqueIDs) {
+		dbg("%s() skipped, uniqueIDs disabled", __func__);
+		return;
+	}
+
+	dbg("%s() contemplating releasing older self", __func__);
+
+	/*
+	 * For all existing connections: if the same Phase 1 IDs are
+	 * used, unorient the (old) connection (if different from
+	 * current connection).
+	 *
+	 * Only do this for connections with the same name (can be
+	 * shared ike sa).
+	 */
+	struct connection_filter cf = {
+		.name = c->name,
+		.kind = c->kind,
+		.this_id_eq = &c->spd.this.id,
+		.that_id_eq = &c->spd.that.id,
+		.where = HERE,
+	};
+	while (next_connection_new2old(&cf)) {
+		struct connection *d = cf.c;
+
+		/*
+		 * If old IKE SA is same as new IKE sa and non-auth
+		 * isn't overwrting auth?
+		 */
+		if (c == d) {
+			continue;
+		}
+
+		bool old_is_nullauth = (LIN(POLICY_AUTH_NULL, d->policy) ||
+					d->spd.that.host->config->authby == AUTHBY_NULL);
+		if (!old_is_nullauth && authnull) {
+			llog_sa(RC_LOG, ike, "cannot replace old authenticated connection with authnull connection");
+			continue;
+		}
+
+		bool same_remote_ip = sameaddr(&c->spd.that.host_addr, &d->spd.that.host_addr);
+		if (!same_remote_ip && old_is_nullauth && authnull) {
+			llog_sa(RC_LOG, ike, "NULL auth ID for different IP's cannot replace each other");
+			continue;
+		}
+
+		dbg("unorienting old connection with same IDs");
+		/*
+		 * When replacing an old existing connection, suppress
+		 * sending delete notify.
+		 */
+		suppress_delete_notify(ike, "ISAKMP", d->newest_ike_sa);
+		suppress_delete_notify(ike, "IKE", d->newest_ipsec_sa);
+		/*
+		 * XXX: Assume this call doesn't want to log to whack?
+		 * Even though the IKE SA may have whack attached,
+		 * don't transfer it to the old connection.
+		 */
+		if (d->kind == CK_INSTANCE) {
+			/* this also deletes the states */
+			delete_connection(&d);
+		} else {
+			/* this only deletes the states */
+			release_connection(d);
+		}
+	}
 }

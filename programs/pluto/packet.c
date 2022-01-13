@@ -1300,7 +1300,7 @@ static field_desc ikev2_notify_fields[] = {
 	/* names used are v1 names may be we should use 4306 3.3.1 names */
 	{ ft_nat,  8 / BITS_PER_BYTE, "SPI size", NULL },
 	{ ft_loose_enum, 16 / BITS_PER_BYTE, "Notify Message Type",
-	  &ikev2_notify_names },
+	  &v2_notification_names },
 	{ ft_end,  0, NULL, NULL }
 };
 
@@ -1918,8 +1918,8 @@ static void DBG_print_struct(const char *label, const void *struct_ptr,
 
 			case ft_loose_enum_enum:
 			{
-				esb_buf buf;
-				const char *name = enum_enum_show(fp->desc, last_enum, n, &buf);
+				enum_buf buf;
+				const char *name = str_enum_enum(fp->desc, last_enum, n, &buf);
 				DBG_log("   %s: %s (0x%jx)",
 					fp->name, name, n);
 				break;

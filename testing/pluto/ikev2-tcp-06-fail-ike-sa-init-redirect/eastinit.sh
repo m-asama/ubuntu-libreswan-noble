@@ -1,9 +1,7 @@
-/testing/guestbin/swan-prep --x509
-certutil -D -n west -d sql:/etc/ipsec.d
+/testing/guestbin/swan-prep
+ip route del 192.0.1.0/24
 ipsec start
 ../../guestbin/wait-until-pluto-started
-ipsec auto --add ikev2-westnet-eastnet
-# block IKE and ESP over UDP
-iptables -I INPUT -p udp --dport 500 -j DROP
-iptables -I INPUT -p udp --dport 4500 -j DROP
+ipsec auto --add westnet-eastnet-ipv4-psk-ikev2
+ipsec status |grep redirect
 echo "initdone"

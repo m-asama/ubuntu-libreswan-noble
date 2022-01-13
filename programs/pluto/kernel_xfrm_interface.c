@@ -14,8 +14,8 @@
  * for more details.
  */
 
-#if !defined(linux) || !defined(USE_XFRM_INTERFACE) || !defined(XFRM_SUPPORT)
-# error this file should only compile on Linux when XFRM_SUPPORT & USE_XFRM_INTERFACE are defined
+#if !defined(linux) || !defined(USE_XFRM_INTERFACE) || !defined(KERNEL_XFRM)
+# error this file should only compile on Linux when KERNEL_XFRM & USE_XFRM_INTERFACE are defined
 #endif
 
 #include <errno.h>
@@ -169,7 +169,7 @@ static bool link_add_nl_msg(const char *if_name /*non-NULL*/,
 	 * IFLA_XFRM_IF_ID was added to mainline kernel 4.19 linux/if_link.h
 	 * with older kernel headers 'make USE_XFRM_INTERFACE_IFLA_HEADER=true'
 	 */
-	nl_addattr32(&req->n, sizeof(req->data), IFLA_XFRM_IF_ID, if_id);
+	nl_addattr32(&req->n, sizeof(req->data), IFLA_XFRM_IF_ID, if_id);	/* see USE_XFRM_INTERFACE_IFLA_HEADER */
 
 	if (dev_name != NULL) {
 		/* e.g link id of the interface, eth0 */

@@ -59,13 +59,13 @@
 #include "enum_names.h"
 #include "virtual_ip.h"
 #include "state_db.h"		/* for init_state_db() */
-#include "revival.h"		/* for init_revival() */
-#include "connection_db.h"	/* for connection_state_db() */
+#include "revival.h"		/* for init_revival_timer() */
+#include "connection_db.h"	/* for init_connection_db() */
 #include "nat_traversal.h"
 #include "ike_alg.h"
 #include "ikev2_redirect.h"
 #include "root_certs.h"		/* for init_root_certs() */
-#include "host_pair.h"		/* for init_host_pair() */
+#include "host_pair.h"		/* for init_host_pair_db() */
 #include "ikev1.h"		/* for init_ikev1() */
 #include "ikev2.h"		/* for init_ikev2() */
 #include "crypt_symkey.h"	/* for init_crypt_symkey() */
@@ -78,7 +78,7 @@
 #endif
 
 #ifdef HAVE_LIBCAP_NG
-# include <cap-ng.h>	/* from libcap-ng devel */
+# include <cap-ng.h>	/* rpm:libcap-ng-devel deb:libcap-ng-dev */
 #endif
 
 #include "labeled_ipsec.h"		/* for init_labeled_ipsec() */
@@ -160,7 +160,10 @@ static const char compile_time_interop_options[] = ""
 #ifdef USE_IKEv1
 	" IKEv1"
 #endif
-#ifdef XFRM_SUPPORT
+#ifdef KERNEL_BSDKAME
+	" BSDKAME"
+#endif
+#ifdef KERNEL_XFRM
 	" XFRM"
 #endif
 #ifdef USE_XFRM_INTERFACE
@@ -654,6 +657,9 @@ int main(int argc, char **argv)
 {
 	struct log_param log_param = default_log_param;
 
+	kernel_ops = kernel_stacks[0];
+	passert(kernel_ops != NULL);
+
 	/*
 	 * Some options should to be processed before the first
 	 * malloc() call, so scan for them here.
@@ -917,7 +923,7 @@ int main(int argc, char **argv)
 		}
 
 		case 'F':	/* --use-bsdkame */
-#ifdef BSDKAME_SUPPORT
+#ifdef KERNEL_BSDKAME
 			kernel_ops = &bsdkame_kernel_ops;
 #else
 			llog(RC_LOG, logger, "--use-bsdkame not supported");
@@ -925,7 +931,7 @@ int main(int argc, char **argv)
 			continue;
 
 		case 'K':	/* --use-netkey */
-#ifdef XFRM_SUPPORT
+#ifdef KERNEL_XFRM
 			kernel_ops = &xfrm_kernel_ops;
 #else
 			llog(RC_LOG, logger, "--use-xfrm not supported");
@@ -1195,8 +1201,8 @@ int main(int argc, char **argv)
 			pluto_ddos_mode = cfg->setup.options[KBF_DDOS_MODE];
 			pluto_ikev1_pol = cfg->setup.options[KBF_GLOBAL_IKEv1];
 #ifndef USE_IKEv1
-			if (pluto_ikev1_pol != GLOBAL_IKEv1_ACCEPT) {
-				llog(RC_LOG, logger, "ignoring ikev1-policy= as IKEv1 support is not compiled in. Incoming IKEv1 packets are silently dropped");
+			if (pluto_ikev1_pol != GLOBAL_IKEv1_DROP) {
+				llog(RC_LOG_SERIOUS, logger, "ignoring ikev1-policy= as IKEv1 support is not compiled in. Incoming IKEv1 packets will be dropped");
 				pluto_ikev1_pol = GLOBAL_IKEv1_DROP;
 			}
 #endif
@@ -1242,8 +1248,7 @@ int main(int argc, char **argv)
 				llog(RC_LOG, logger, "unknown argument for global-redirect option");
 			}
 
-			crl_check_interval = deltatime(
-				cfg->setup.options[KBF_CRL_CHECKINTERVAL]);
+			crl_check_interval = deltatime(cfg->setup.options[KBF_CRL_CHECKINTERVAL]);
 			uniqueIDs = cfg->setup.options[KBF_UNIQUEIDS];
 #ifdef USE_DNSSEC
 			do_dnssec = cfg->setup.options[KBF_DO_DNSSEC];
@@ -1339,31 +1344,37 @@ int main(int argc, char **argv)
 			cur_debugging = cfg->setup.options[KBF_PLUTODEBUG];
 
 			char *protostack = cfg->setup.strings[KSF_PROTOSTACK];
-			passert(kernel_ops != NULL);
+			passert(kernel_ops != NULL); /*default*/
 
-			if (!(protostack == NULL || *protostack == '\0')) {
-				if (streq(protostack, "auto") || streq(protostack, "native") ||
+			if (protostack != NULL && protostack[0] != '\0') {
+				if (streq(protostack, "auto") ||
+				    streq(protostack, "native") ||
 				    streq(protostack, "nokernel")) {
-
+					kernel_ops = kernel_stacks[0];
 					llog(RC_LOG, logger, "the option protostack=%s is obsoleted, falling back to protostack=%s",
 						    protostack, kernel_ops->kern_name);
-				} else if (streq(protostack, "klips")) {
-					fatal(PLUTO_EXIT_KERNEL_FAIL, logger,
-					      "protostack=klips is obsoleted, please migrate to protostack=xfrm");
-#ifdef XFRM_SUPPORT
-				} else if (streq(protostack, "xfrm") ||
-					   streq(protostack, "netkey")) {
-					kernel_ops = &xfrm_kernel_ops;
-#endif
-#ifdef BSD_KAME
-				} else if (streq(protostack, "bsd") ||
-					   streq(protostack, "kame") ||
-					   streq(protostack, "bsdkame")) {
-					kernel_ops = &bsdkame_kernel_ops;
-#endif
 				} else {
-					llog(RC_LOG, logger, "protostack=%s ignored, using default protostack=%s",
-						    protostack, kernel_ops->kern_name);
+					kernel_ops = NULL;
+					for (const struct kernel_ops *const *stack = kernel_stacks;
+					     *stack != NULL; stack++) {
+						const struct kernel_ops *ops = *stack;
+						if (strcaseeq(ops->kern_name, protostack)) {
+							kernel_ops = ops;
+							break;
+						}
+						for (const char **alias =ops->aliases;
+						     *alias != NULL; alias++) {
+							if (strcaseeq((*alias), protostack)) {
+								kernel_ops = ops;
+								break;
+							}
+						}
+					}
+					if (kernel_ops == NULL) {
+						kernel_ops = kernel_stacks[0];
+						llog(RC_LOG, logger, "protostack=%s ignored, using default protostack=%s",
+						     protostack, kernel_ops->kern_name);
+					}
 				}
 			}
 
@@ -1440,10 +1451,12 @@ int main(int argc, char **argv)
 
 	oco = lsw_init_options();
 
-	if (!selftest_only)
-		lockfd = create_lock(logger);
-	else
+	if (selftest_only) {
+		llog(RC_LOG, logger, "selftest: skipping lock");
 		lockfd = 0;
+	} else {
+		lockfd = create_lock(logger);
+	}
 
 	/* select between logging methods */
 
@@ -1458,7 +1471,9 @@ int main(int argc, char **argv)
 	 * there will be no race condition in using it.  The easiest
 	 * place to do this is before the daemon fork.
 	 */
-	if (!selftest_only) {
+	if (selftest_only) {
+		llog(RC_LOG, logger, "selftest: skipping control socket");
+	} else {
 		diag_t d = init_ctl_socket(logger);
 		if (d != NULL) {
 			fatal_diag(PLUTO_EXIT_SOCKET_FAIL, logger, &d, "%s", "");
@@ -1466,9 +1481,11 @@ int main(int argc, char **argv)
 	}
 
 	/* If not suppressed, do daemon fork */
-	if (fork_desired) {
+	if (selftest_only) {
+		llog(RC_LOG, logger, "selftest: skipping fork");
+	} else if (fork_desired) {
 #if USE_DAEMON
-		if (daemon(TRUE, true) < 0) {
+		if (daemon(true, true) < 0) {
 			fatal_errno(PLUTO_EXIT_FORK_FAIL, logger, "daemon failed");
 		}
 		/*
@@ -1564,17 +1581,27 @@ int main(int argc, char **argv)
 	 * Initialize logging then switch to the real logger.
 	 */
 	pluto_init_log(log_param);
-	struct logger global_logger = GLOBAL_LOGGER(null_fd);
 	/*
 	 * The string_logger() dbg_alloc() message went down a rabit
 	 * hole (aka the console) so fake one up here.
 	 */
 	dbg_alloc("logger", logger, HERE);
 	free_logger(&logger, HERE);
-	logger = &global_logger;
+	struct logger local_logger = global_logger;
+	logger = &local_logger;
 
 	init_constants();
 	init_pluto_constants();
+
+#ifdef USE_IKEv1
+	init_ikev1(logger);
+#endif
+	init_ikev2();
+	init_states();
+	init_state_db(logger);
+	init_connection_db(logger);
+	init_spd_route_db(logger);
+	init_host_pair_db(logger);
 
 	pluto_init_nss(oco->nssdir, logger);
 	if (libreswan_fipsmode()) {
@@ -1726,35 +1753,31 @@ int main(int argc, char **argv)
 
 /* Initialize all of the various features */
 
-	init_state_db();
-	init_connection_db();
-	init_server_fork();
+	init_server_fork(logger);
 	init_server(logger);
 
-	init_rate_log();
-	init_nat_traversal(keep_alive, logger);
+	/* server initialized; timers can follow */
+	init_rate_log_timer();
+	init_nat_traversal_timer(keep_alive, logger);
+	init_revival_timer();
+	init_connections_timer();
 
 	init_virtual_ip(virtual_private, logger);
-	/* obsoleted by nss code: init_rnd_pool(); */
+
+	/* require NSS */
 	init_root_certs();
-	init_secret(logger);
-#ifdef USE_IKEv1
-	init_ikev1(logger);
-#endif
-	init_ikev2();
-	init_states();
-	init_revival();
-	init_connections();
-	init_host_pair();
+	init_secret_timer(logger);
 	init_ike_alg(logger);
 	test_ike_alg(logger);
 
 	if (selftest_only) {
 		/*
 		 * skip pluto_exit()
-		 * Not all components were initialized and
-		 * no lock files were created.
+		 *
+		 * Not all components were initialized and no lock
+		 * files were created.
 		 */
+		llog(RC_LOG, logger, "selftest: exiting pluto");
 		exit(PLUTO_EXIT_OK);
 	}
 

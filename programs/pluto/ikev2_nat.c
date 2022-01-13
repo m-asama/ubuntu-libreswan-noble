@@ -57,7 +57,6 @@ bool ikev2_out_nat_v2n(pb_stream *outs, struct state *st,
 	};
 
 	/* if encapsulation=yes, force NAT-T detection by using wrong port for hash calc */
-	pexpect_st_local_endpoint(st);
 	uint16_t lport = endpoint_hport(st->st_interface->local_endpoint);
 	if (st->st_connection->encaps == yna_yes) {
 		dbg("NAT-T: encapsulation=yes, so mangling hash to force NAT-T detection");
@@ -194,7 +193,8 @@ bool v2_natify_initiator_endpoints(struct ike_sa *ike, where_t where)
 		    str_endpoint(&ike->sa.st_interface->local_endpoint, &b1),
 		    str_endpoint(&new_local_endpoint, &b2),
 		    pri_where(where));
-		ike->sa.st_interface = i;
+		iface_endpoint_delref(&ike->sa.st_interface);
+		ike->sa.st_interface = iface_endpoint_addref(i);
 	} else {
 		endpoint_buf b1;
 		log_state(RC_LOG/*fatal!*/, &ike->sa,

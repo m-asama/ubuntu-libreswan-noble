@@ -69,7 +69,7 @@
 #include "ikev1.h"
 #include "ikev1_quick.h"
 #include "ikev1_continuations.h"
-
+#include "host_pair.h"
 #include "ikev1_xauth.h"
 
 #include "vendor.h"
@@ -93,6 +93,10 @@
 #ifdef USE_XFRM_INTERFACE
 # include "kernel_xfrm_interface.h"
 #endif
+
+struct connection *find_v1_client_connection(struct connection *c,
+					     const ip_selector *local_client,
+					     const ip_selector *remote_client);
 
 const struct dh_desc *ikev1_quick_pfs(const struct child_proposals proposals)
 {
@@ -650,7 +654,7 @@ void quick_outI1(struct fd *whack_sock,
 		 * use that group.
 		 * if not, fallback to old use-same-as-P1 behaviour
 		 */
-		st->st_pfs_group = ikev1_quick_pfs(c->child_proposals);
+		st->st_pfs_group = ikev1_quick_pfs(c->config->child_proposals);
 		/* otherwise, use the same group as during Phase 1:
 		 * since no negotiation is possible, we pick one that is
 		 * very likely supported.
@@ -670,8 +674,8 @@ void quick_outI1(struct fd *whack_sock,
 		}
 		jam(buf, " {using isakmp#%lu msgid:%08" PRIx32 " proposal=",
 			isakmp_sa->st_serialno, st->st_v1_msgid.id);
-		if (st->st_connection->child_proposals.p != NULL) {
-			jam_proposals(buf, st->st_connection->child_proposals.p);
+		if (st->st_connection->config->child_proposals.p != NULL) {
+			jam_proposals(buf, st->st_connection->config->child_proposals.p);
 		} else {
 			jam(buf, "defaults");
 		}
@@ -747,12 +751,15 @@ static stf_status quick_outI1_continue_tail(struct state *st,
 	pexpect(unused_md == NULL); /* no packet */
 	passert(st != NULL);
 
-	struct state *isakmp_sa = state_with_serialno(st->st_clonedfrom);
+	struct state *isakmp_sa = state_by_serialno(st->st_clonedfrom);
 	struct connection *c = st->st_connection;
 	pb_stream rbody;
-	bool has_client = c->spd.this.has_client || c->spd.that.has_client ||
-			  c->spd.this.protocol != 0 || c->spd.that.protocol != 0 ||
-			  c->spd.this.port != 0 || c->spd.that.port != 0;
+	bool has_client = (c->spd.this.has_client ||
+			   c->spd.that.has_client ||
+			   c->spd.this.client.ipproto != 0 ||
+			   c->spd.that.client.ipproto != 0 ||
+			   c->spd.this.client.hport != 0 ||
+			   c->spd.that.client.hport != 0);
 
 	if (isakmp_sa == NULL) {
 		/* phase1 state got deleted while cryptohelper was working */
@@ -840,11 +847,11 @@ static stf_status quick_outI1_continue_tail(struct state *st,
 	if (has_client) {
 		/* IDci (we are initiator), then IDcr (peer is responder) */
 		if (!emit_subnet_id(selector_subnet(c->spd.this.client),
-				    c->spd.this.protocol,
-				    c->spd.this.port, &rbody) ||
+				    c->spd.this.client.ipproto,
+				    c->spd.this.client.hport, &rbody) ||
 		    !emit_subnet_id(selector_subnet(c->spd.that.client),
-				    c->spd.that.protocol,
-				    c->spd.that.port, &rbody)) {
+				    c->spd.that.client.ipproto,
+				    c->spd.that.client.hport, &rbody)) {
 			return STF_INTERNAL_ERROR;
 		}
 	}
@@ -1007,7 +1014,7 @@ stf_status quick_inI1_outR1(struct state *p1st, struct msg_digest *md)
 					jam(buf, "IDci was FQDN: ");
 					jam_sanitized_hunk(buf, idfqdn);
 					jam(buf, ", using NAT_OA=");
-					jam_selector(buf, &remote_client);
+					jam_selector_subnet_port(buf, &remote_client);
 					jam(buf, " as IDci");
 				}
 			}
@@ -1082,18 +1089,14 @@ static stf_status quick_inI1_outR1_tail(struct state *p1st, struct msg_digest *m
 				struct end local = c->spd.this;
 				local.client = *local_client;
 				local.has_client = !selector_eq_address(*local_client, local.host_addr);
-				local.protocol = selector_protocol(*local_client)->ipproto;
-				local.port = selector_port(*local_client).hport;
-				jam_end(buf, &local, NULL, /*left?*/true, LEMPTY, oriented(c));
+				jam_end(buf, &local, NULL, LEFT_END, LEMPTY, oriented(c));
 
 				jam(buf, "...");
 
 				struct end remote = c->spd.that;
 				remote.client = *remote_client;
 				remote.has_client = !selector_eq_address(*remote_client, remote.host_addr);
-				remote.protocol = selector_protocol(*remote_client)->ipproto;
-				remote.port = selector_port(*remote_client).hport;
-				jam_end(buf, &remote, NULL, /*left?*/false, LEMPTY, oriented(c));
+				jam_end(buf, &remote, NULL, RIGHT_END, LEMPTY, oriented(c));
 			}
 			return STF_FAIL + INVALID_ID_INFORMATION;
 		}
@@ -1129,20 +1132,19 @@ static stf_status quick_inI1_outR1_tail(struct state *p1st, struct msg_digest *m
 		/* fill in the client's true ip address/subnet */
 		dbg("client: %s  port wildcard: %s  virtual: %s",
 		    bool_str(c->spd.that.has_client),
-		    bool_str(c->spd.that.has_port_wildcard),
+		    bool_str(c->spd.that.config->protoport.has_port_wildcard),
 		    bool_str(is_virtual_connection(c)));
 
 		/* fill in the client's true port */
-		if (c->spd.that.has_port_wildcard) {
+		if (c->spd.that.config->protoport.has_port_wildcard) {
 			int port = selector_port(*remote_client).hport;
 			update_selector_hport(&c->spd.that.client, port);
-			c->spd.that.port = port;
-			c->spd.that.has_port_wildcard = false;
 		}
 
 		if (is_virtual_connection(c)) {
 
 			c->spd.that.client = *remote_client;
+			rehash_db_spd_route_remote_client(&c->spd);
 			c->spd.that.has_client = true;
 			virtual_ip_delref(&c->spd.that.virt, HERE);
 
@@ -1152,7 +1154,7 @@ static stf_status quick_inI1_outR1_tail(struct state *p1st, struct msg_digest *m
 
 			LSWDBGP(DBG_BASE, buf) {
 				jam(buf, "setting phase 2 virtual values to ");
-				jam_end(buf, &c->spd.that, NULL, /*left?*/true, LEMPTY, oriented(c));
+				jam_end(buf, &c->spd.that, NULL, LEFT_END, LEMPTY, oriented(c));
 			}
 		}
 	}
@@ -1276,7 +1278,7 @@ static stf_status quick_inI1_outR1_continue1(struct state *st,
 	if (st->st_pfs_group != NULL) {
 		/* PFS is on: do a new DH */
 		unpack_KE_from_helper(st, local_secret, &st->st_gr);
-		submit_dh_shared_secret(st, st->st_gi,
+		submit_dh_shared_secret(st, st, st->st_gi,
 					quick_inI1_outR1_continue2,
 					HERE);
 		/*
@@ -1394,9 +1396,9 @@ static stf_status quick_inI1_outR1_continue12_tail(struct state *st, struct msg_
 		jam(buf, "    us: ");
 		const struct connection *c = st->st_connection;
 		const struct spd_route *sr = &c->spd;
-		jam_end(buf, &sr->this, &sr->that, /*left?*/true, LEMPTY, oriented(c));
+		jam_end(buf, &sr->this, &sr->that, LEFT_END, LEMPTY, oriented(c));
 		jam(buf, "  them: ");
-		jam_end(buf, &sr->that, &sr->this, /*left?*/false, LEMPTY, oriented(c));
+		jam_end(buf, &sr->that, &sr->this, RIGHT_END, LEMPTY, oriented(c));
 	}
 
 	/**** finish reply packet: Nr [, KE ] [, IDci, IDcr ] ****/
@@ -1520,7 +1522,7 @@ stf_status quick_inR1_outI2(struct state *st, struct msg_digest *md)
 
 	if (st->st_pfs_group != NULL) {
 		/* set up DH calculation */
-		submit_dh_shared_secret(st, st->st_gr,
+		submit_dh_shared_secret(st, st, st->st_gr,
 					quick_inR1_outI2_continue,
 					HERE);
 		return STF_SUSPEND;
@@ -1565,7 +1567,8 @@ stf_status quick_inR1_outI2_tail(struct state *st, struct msg_digest *md)
 
 			/* IDci (we are initiator) */
 			if (!check_net_id(&IDci->payload.ipsec_id, &IDci->pbs,
-					  c->spd.this.protocol, c->spd.this.port,
+					  c->spd.this.client.ipproto,
+					  c->spd.this.client.hport,
 					  selector_subnet(st->st_connection->spd.this.client),
 					  "our client", st->st_logger))
 				return STF_FAIL + INVALID_ID_INFORMATION;
@@ -1577,7 +1580,8 @@ stf_status quick_inR1_outI2_tail(struct state *st, struct msg_digest *md)
 			/* IDcr (responder is peer) */
 
 			if (!check_net_id(&IDcr->payload.ipsec_id, &IDcr->pbs,
-					  c->spd.that.protocol, c->spd.that.port,
+					  c->spd.that.client.ipproto,
+					  c->spd.that.client.hport,
 					  selector_subnet(st->st_connection->spd.that.client),
 					  "peer client", st->st_logger))
 				return STF_FAIL + INVALID_ID_INFORMATION;
@@ -1743,4 +1747,513 @@ stf_status quick_inI2(struct state *st, struct msg_digest *md UNUSED)
 	}
 
 	return STF_OK;
+}
+
+/*
+ * With virtual addressing, we must not allow someone to use an already
+ * used (by another id) addr/net.
+ */
+static bool is_virtual_net_used(struct connection *c,
+				const ip_selector *peer_net,
+				const struct id *peer_id)
+{
+	struct connection_filter cq = { .where = HERE, };
+	while (next_connection_new2old(&cq)) {
+		struct connection *d = cq.c;
+		switch (d->kind) {
+		case CK_PERMANENT:
+		case CK_TEMPLATE:
+		case CK_INSTANCE:
+			if ((selector_range_in_selector_range(*peer_net, d->spd.that.client) ||
+			     selector_range_in_selector_range(d->spd.that.client, *peer_net)) &&
+			    !same_id(&d->spd.that.id, peer_id))
+			{
+				id_buf idb;
+				connection_buf cbuf;
+				subnet_buf client;
+				llog(RC_LOG, c->logger,
+				     "Virtual IP %s overlaps with connection "PRI_CONNECTION" (kind=%s) '%s'",
+				     str_selector_subnet(peer_net, &client),
+				     pri_connection(d, &cbuf),
+				     enum_name(&connection_kind_names, d->kind),
+				     str_id(&d->spd.that.id, &idb));
+
+				if (!kernel_ops->overlap_supported) {
+					llog(RC_LOG, c->logger,
+					     "Kernel method '%s' does not support overlapping IP ranges",
+					     kernel_ops->kern_name);
+					return true;
+				}
+
+				if (LIN(POLICY_OVERLAPIP, c->policy & d->policy)) {
+					llog(RC_LOG, c->logger,
+					     "overlap is okay by mutual consent");
+
+					/*
+					 * Look for another overlap to report
+					 * on.
+					 */
+					break;
+				}
+
+				/* We're not allowed to overlap.  Carefully report. */
+
+				const struct connection *x =
+					LIN(POLICY_OVERLAPIP, c->policy) ? d :
+					LIN(POLICY_OVERLAPIP, d->policy) ? c :
+					NULL;
+
+				if (x == NULL) {
+					llog(RC_LOG, c->logger,
+					     "overlap is forbidden (neither agrees to overlap)");
+				} else {
+					llog(RC_LOG, c->logger,
+					     "overlap is forbidden ("PRI_CONNECTION" does not agree to overlap)",
+					     pri_connection(x, &cbuf));
+				}
+
+				/* ??? why is this a separate log line? */
+				llog(RC_LOG, c->logger,
+				     "Your ID is '%s'", str_id(peer_id, &idb));
+
+				return true; /* already used by another one */
+			}
+			break;
+
+		case CK_GOING_AWAY:
+		default:
+			break;
+		}
+	}
+	return false; /* you can safely use it */
+}
+
+/*
+ * find_client_connection: given a connection suitable for ISAKMP
+ * (i.e. the hosts match), find a one suitable for IPSEC
+ * (i.e. with matching clients).
+ *
+ * If we don't find an exact match (not even our current connection),
+ * we try for one that still needs instantiation.  Try Road Warrior
+ * abstract connections and the Opportunistic abstract connections.
+ * This requires inverse instantiation: abstraction.
+ *
+ * After failing to find an exact match, we abstract the peer
+ * to be NO_IP (the wildcard value).  This enables matches with
+ * Road Warrior and Opportunistic abstract connections.
+ *
+ * After failing that search, we also abstract the Phase 1 peer ID
+ * if possible.  If the peer's ID was the peer's IP address, we make
+ * it NO_ID; instantiation will make it the peer's IP address again.
+ *
+ * If searching for a Road Warrior abstract connection fails,
+ * and conditions are suitable, we search for the best Opportunistic
+ * abstract connection.
+ *
+ * Note: in the end, both Phase 1 IDs must be preserved, after any
+ * instantiation.  They are the IDs that have been authenticated.
+ */
+
+#define PATH_WEIGHT 1
+#define WILD_WEIGHT (MAX_CA_PATH_LEN + 1)
+#define PRIO_WEIGHT ((MAX_WILDCARDS + 1) * WILD_WEIGHT)
+
+/* fc_try: a helper function for find_client_connection */
+static struct connection *fc_try(const struct connection *c,
+				 const ip_address local_address,
+				 const ip_address remote_address,
+				 const ip_selector *local_client,
+				 const ip_selector *remote_client)
+{
+	struct connection *best = NULL;
+	policy_prio_t best_prio = BOTTOM_PRIO;
+	const bool remote_is_host = selector_eq_address(*remote_client,
+							c->spd.that.host_addr);
+
+	err_t virtualwhy = NULL;
+	FOR_EACH_HOST_PAIR_CONNECTION(local_address, remote_address, d) {
+
+		if (d->config->ike_version != IKEv1) {
+			continue;
+		}
+
+		if (d->kind == CK_INSTANCE && d->spd.that.id.kind == ID_NULL) {
+			connection_buf cb;
+			dbg("skipping unauthenticated "PRI_CONNECTION" with ID_NULL",
+			    pri_connection(d, &cb));
+			continue;
+		}
+
+		if (d->policy & POLICY_GROUP)
+			continue;
+
+		selectors_buf sb;
+		dbg("  fc_try: looking at %s",
+		    str_selectors(&d->spd.this.client, &d->spd.that.client, &sb));
+
+		int wildcards, pathlen;
+
+		if (!(c->connalias != NULL && d->connalias != NULL && streq(c->connalias, d->connalias))) {
+			if (!(same_id(&c->spd.this.id, &d->spd.this.id) &&
+			      match_id("", &c->spd.that.id, &d->spd.that.id, &wildcards) &&
+			      trusted_ca_nss(c->remote->host.ca, d->remote->host.ca, &pathlen))) {
+				continue;
+			}
+		}
+
+		/* compare protocol and ports */
+		unsigned local_protocol = local_client->ipproto;
+		unsigned remote_protocol = remote_client->ipproto;
+		int local_port = local_client->hport;
+		int remote_port = remote_client->hport;
+		if (!(d->spd.this.client.ipproto == local_protocol &&
+		      d->spd.that.client.ipproto == remote_protocol &&
+		      (d->spd.this.client.hport == 0 ||
+		       d->spd.this.client.hport == local_port) &&
+		      (d->spd.that.config->protoport.has_port_wildcard ||
+		       d->spd.that.client.hport == remote_port))) {
+			continue;
+		}
+
+		/*
+		 * non-Opportunistic case:
+		 * local_client must match.
+		 *
+		 * So must remote_client, but the testing is complicated
+		 * by the fact that the peer might be a wildcard
+		 * and if so, the default value of that.client
+		 * won't match the default remote_net. The appropriate test:
+		 *
+		 * If d has a peer client, it must match remote_net.
+		 * If d has no peer client, remote_net must just have peer itself.
+		 */
+
+		for (const struct spd_route *sr = &d->spd;
+		     best != d && sr != NULL; sr = sr->spd_next) {
+
+			if (DBGP(DBG_BASE)) {
+				selector_buf s1, d1;
+				selector_buf s3, d3;
+				DBG_log("  fc_try trying %s:%s:%d/%d -> %s:%d/%d%s vs %s:%s:%d/%d -> %s:%d/%d%s",
+					c->name,
+					str_selector_subnet_port(local_client, &s1),
+					c->spd.this.client.ipproto,
+					c->spd.this.client.hport,
+					str_selector_subnet_port(remote_client, &d1),
+					c->spd.that.client.ipproto,
+					c->spd.that.client.hport,
+					is_virtual_connection(c) ?
+					"(virt)" : "", d->name,
+					str_selector_subnet_port(&sr->this.client, &s3),
+					sr->this.client.ipproto,
+					sr->this.client.hport,
+					str_selector_subnet_port(&sr->that.client, &d3),
+					sr->that.client.ipproto,
+					sr->that.client.hport,
+					is_virtual_sr(sr) ? "(virt)" : "");
+			}
+
+			if (!selector_range_eq_selector_range(sr->this.client, *local_client)) {
+				if (DBGP(DBG_BASE)) {
+					selector_buf s1, s3;
+					DBG_log("   our client (%s) not in local_net (%s)",
+						str_selector_subnet_port(&sr->this.client, &s3),
+						str_selector_subnet_port(local_client, &s1));
+				}
+				continue;
+			}
+
+			if (sr->that.has_client) {
+
+				if (!selector_range_eq_selector_range(sr->that.client, *remote_client) &&
+				    !is_virtual_sr(sr)) {
+					if (DBGP(DBG_BASE)) {
+						selector_buf d1, d3;
+						DBG_log("   their client (%s) not in same remote_net (%s)",
+							str_selector_subnet_port(&sr->that.client, &d3),
+							str_selector_subnet_port(remote_client, &d1));
+					}
+					continue;
+				}
+
+				virtualwhy = check_virtual_net_allowed(d,
+								       selector_subnet(*remote_client),
+								       sr->that.host_addr);
+
+				if (is_virtual_sr(sr) &&
+				    (virtualwhy != NULL ||
+				     is_virtual_net_used(d, remote_client,
+							 &sr->that.id))) {
+					dbg("   virtual net not allowed");
+					continue;
+				}
+			} else if (!remote_is_host) {
+				continue;
+			}
+
+			/*
+			 * We've run the gauntlet -- success:
+			 * We've got an exact match of subnets.
+			 * The connection is feasible, but we continue looking
+			 * for the best.
+			 * The highest priority wins, implementing eroute-like
+			 * rule.
+			 * - a routed connection is preferrred
+			 * - given that, the smallest number of ID wildcards
+			 *   are preferred
+			 * - given that, the shortest CA pathlength is preferred
+			 * - given that, not switching is preferred
+			 */
+			policy_prio_t prio =
+				PRIO_WEIGHT * routed(sr->routing) +
+				WILD_WEIGHT * (MAX_WILDCARDS - wildcards) +
+				PATH_WEIGHT * (MAX_CA_PATH_LEN - pathlen) +
+				(c == d ? 1 : 0) +
+				1;
+			if (prio > best_prio) {
+				best = d;
+				best_prio = prio;
+			}
+		}
+	}
+
+	if (best != NULL && NEVER_NEGOTIATE(best->policy))
+		best = NULL;
+
+	dbg("  fc_try concluding with %s [%" PRIu32 "]",
+	    (best ? best->name : "none"), best_prio);
+
+	if (best == NULL && virtualwhy != NULL) {
+		llog(RC_LOG, c->logger,
+		     "peer proposal was rejected in a virtual connection policy: %s",
+		     virtualwhy);
+	}
+
+	return best;
+}
+
+static struct connection *fc_try_oppo(const struct connection *c,
+				      ip_address local_address,
+				      const ip_selector *local_client,
+				      const ip_selector *remote_client)
+{
+	struct connection *best = NULL;
+	policy_prio_t best_prio = BOTTOM_PRIO;
+
+	FOR_EACH_HOST_PAIR_CONNECTION(local_address, unset_address, d) {
+
+		if (d->config->ike_version != IKEv1) {
+			continue;
+		}
+
+		if (d->kind == CK_INSTANCE && d->spd.that.id.kind == ID_NULL) {
+			connection_buf cb;
+			dbg("skipping unauthenticated "PRI_CONNECTION" with ID_NULL",
+			    pri_connection(d, &cb));
+			continue;
+		}
+
+		if (d->policy & POLICY_GROUP)
+			continue;
+
+		int wildcards, pathlen;
+		if (!(same_id(&c->spd.this.id, &d->spd.this.id) &&
+		      match_id("", &c->spd.that.id, &d->spd.that.id, &wildcards) &&
+		      trusted_ca_nss(c->remote->host.ca, d->remote->host.ca, &pathlen))) {
+			continue;
+		}
+
+		/* compare protocol and ports */
+		unsigned local_protocol = selector_protocol(*local_client)->ipproto;
+		unsigned remote_protocol = selector_protocol(*remote_client)->ipproto;
+		int local_port = hport(selector_port(*local_client));
+		int remote_port = hport(selector_port(*remote_client));
+		if (d->spd.this.client.ipproto != local_protocol ||
+			(d->spd.this.client.hport &&
+			 d->spd.this.client.hport != local_port) ||
+			d->spd.that.client.ipproto != remote_protocol ||
+			(d->spd.that.client.hport != remote_port &&
+			 !d->spd.that.config->protoport.has_port_wildcard))
+			continue;
+
+		/*
+		 * Opportunistic case:
+		 * local_net must be inside d->spd.this.client
+		 * and remote_net must be inside d->spd.that.client
+		 * Note: this host_pair chain also has shunt
+		 * eroute conns (clear, drop), but they won't
+		 * be marked as opportunistic.
+		 */
+
+		for (const struct spd_route *sr = &d->spd;
+		     sr != NULL; sr = sr->spd_next) {
+
+			if (DBGP(DBG_BASE)) {
+				selector_buf s1;
+				selector_buf d1;
+				selector_buf s3;
+				selector_buf d3;
+				DBG_log("  fc_try_oppo trying %s:%s -> %s vs %s:%s -> %s",
+					c->name, str_selector_subnet_port(local_client, &s1),
+					str_selector_subnet_port(remote_client, &d1),
+					d->name, str_selector_subnet_port(&sr->this.client, &s3),
+					str_selector_subnet_port(&sr->that.client, &d3));
+			}
+
+			if (!selector_range_in_selector_range(*local_client, sr->this.client) ||
+			    !selector_range_in_selector_range(*remote_client, sr->that.client))
+				continue;
+
+			/*
+			 * The connection is feasible, but we continue looking
+			 * for the best.
+			 * The highest priority wins, implementing eroute-like
+			 * rule.
+			 * - our smallest client subnet is preferred (longest
+			 *   mask)
+			 * - given that, peers smallest client subnet is preferred
+			 * - given that, a routed connection is preferrred
+			 * - given that, the smallest number of ID wildcards
+			 *   are preferred
+			 * - given that, the shortest CA pathlength is preferred
+			 */
+			policy_prio_t prio =
+				PRIO_WEIGHT * (d->policy_prio + routed(sr->routing)) +
+				WILD_WEIGHT * (MAX_WILDCARDS - wildcards) +
+				PATH_WEIGHT * (MAX_CA_PATH_LEN - pathlen);
+
+			if (prio > best_prio) {
+				best = d;
+				best_prio = prio;
+			}
+		}
+	}
+
+	/* if the best wasn't opportunistic, we fail: it must be a shunt */
+	if (best != NULL &&
+	    (NEVER_NEGOTIATE(best->policy) ||
+	     (best->policy & POLICY_OPPORTUNISTIC) == LEMPTY))
+		best = NULL;
+
+	dbg("  fc_try_oppo concluding with %s [%" PRIu32 "]",
+	    (best ? best->name : "none"), best_prio);
+	return best;
+}
+
+struct connection *find_v1_client_connection(struct connection *const c,
+					     const ip_selector *local_client,
+					     const ip_selector *remote_client)
+{
+	struct connection *d;
+
+	/* weird things can happen to our interfaces */
+	if (!oriented(c)) {
+		return NULL;
+	}
+
+	if (DBGP(DBG_BASE)) {
+		selectors_buf sb;
+		DBG_log("find_v1_client_connection starting with %s", c->name);
+		DBG_log("  looking for %s",
+			str_selectors(local_client, remote_client, &sb));
+	}
+
+	/*
+	 * Give priority to current connection
+	 * but even greater priority to a routed concrete connection.
+	 */
+	{
+		struct connection *unrouted = NULL;
+		int srnum = -1;
+
+		for (const struct spd_route *sr = &c->spd; unrouted == NULL && sr != NULL;
+			sr = sr->spd_next) {
+			srnum++;
+
+			if (DBGP(DBG_BASE)) {
+				selector_buf s2;
+				selector_buf d2;
+				DBG_log("  concrete checking against sr#%d %s -> %s", srnum,
+					str_selector_subnet_port(&sr->this.client, &s2),
+					str_selector_subnet_port(&sr->that.client, &d2));
+			}
+
+			unsigned local_protocol = selector_protocol(*local_client)->ipproto;
+			int local_port = selector_port(*local_client).hport;
+			unsigned remote_protocol = selector_protocol(*remote_client)->ipproto;
+			int remote_port = selector_port(*remote_client).hport;
+			if (selector_range_eq_selector_range(sr->this.client, *local_client) &&
+			    selector_range_eq_selector_range(sr->that.client, *remote_client) &&
+			    sr->this.client.ipproto == local_protocol &&
+			    (!sr->this.client.hport ||
+			     sr->this.client.hport == local_port) &&
+			    (sr->that.client.ipproto == remote_protocol) &&
+			    (!sr->that.client.hport ||
+			     sr->that.client.hport == remote_port)) {
+				if (routed(sr->routing))
+					return c;
+
+				unrouted = c;
+			}
+		}
+
+		/* exact match? */
+		/*
+		 * clang 3.4 says: warning: Access to field
+		 * 'host_pair' results in a dereference of a null
+		 * pointer (loaded from variable 'c')
+		 *
+		 * If so, the caller must have passed NULL for it
+		 * and earlier references would be wrong (segfault).
+		 */
+		d = fc_try(c, c->spd.this.host_addr, c->spd.that.host_addr,
+			   local_client, remote_client);
+
+		dbg("  fc_try %s gives %s", c->name, (d ? d->name : "none"));
+
+		if (d == NULL)
+			d = unrouted;
+	}
+
+	if (d == NULL) {
+		/*
+		 * look for an abstract connection to match
+		 */
+		ip_address local_address = unset_address;
+		for (const struct spd_route *sra = &c->spd;
+		     sra != NULL && !address_is_specified(local_address);
+		     sra = sra->spd_next) {
+			FOR_EACH_HOST_PAIR_CONNECTION(sra->this.host_addr,
+						      unset_address, ignore) {
+				local_address = sra->this.host_addr;
+				selector_buf s2;
+				selector_buf d2;
+				DBG_log("  checking hostpair %s -> %s",
+					str_selector_subnet_port(&sra->this.client, &s2),
+					str_selector_subnet_port(&sra->that.client, &d2));
+				break;
+			}
+		}
+
+		if (address_is_specified(local_address)) {
+			/* RW match with actual remote_id or abstract remote_id? */
+			d = fc_try(c, local_address, unset_address,
+				   local_client, remote_client);
+
+			if (d == NULL &&
+			    selector_contains_one_address(*local_client) &&
+			    selector_contains_one_address(*remote_client)) {
+				/*
+				 * Opportunistic match?
+				 * Always use abstract remote_id.
+				 * Note that later instantiation will result
+				 * in the same remote_id.
+				 */
+				d = fc_try_oppo(c, local_address, local_client, remote_client);
+			}
+		}
+	}
+
+	dbg("  concluding with d = %s", (d ? d->name : "none"));
+	return d;
 }

@@ -126,7 +126,7 @@ struct crypt_mac v2_calculate_sighash(const struct ike_sa *ike,
 enum keyword_authby v2_auth_by(struct ike_sa *ike)
 {
 	const struct connection *c = ike->sa.st_connection;
-	enum keyword_authby authby = c->spd.this.authby;
+	enum keyword_authby authby = c->spd.this.host->config->authby;
 	if (ike->sa.st_peer_wants_null) {
 		/* we allow authby=null and IDr payload told us to use it */
 		authby = AUTHBY_NULL;
@@ -135,7 +135,8 @@ enum keyword_authby v2_auth_by(struct ike_sa *ike)
 		 * Asymmetric policy unset.
 		 * Pick up from symmetric policy, in order of preference!
 		 */
-		if ((c->policy & POLICY_ECDSA) && (c->sighash_policy != LEMPTY)) {
+		if ((c->policy & POLICY_ECDSA) &&
+		    (c->config->sighash_policy != LEMPTY)) {
 			authby = AUTHBY_ECDSA;
 		} else if (c->policy & POLICY_RSASIG) {
 			authby = AUTHBY_RSASIG;
@@ -169,7 +170,7 @@ enum ikev2_auth_method v2_auth_method(struct ike_sa *ike, enum keyword_authby au
 				auth_method = IKEv2_AUTH_RESERVED;
 			}
 		} else {
-			if (c->sighash_policy != LEMPTY) {
+			if (c->config->sighash_policy != LEMPTY) {
 				auth_method = IKEv2_AUTH_DIGSIG;
 			} else {
 				if (allow_legacy) {

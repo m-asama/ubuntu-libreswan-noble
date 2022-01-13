@@ -91,22 +91,6 @@ enum {
 #define PMIN(x,y) ((x) <= (y) ? (x) : (y))
 #define PMAX(x,y) ((x) >= (y) ? (x) : (y))
 
-/*
- * Libreswan was written before <stdbool.h> was standardized.
- * We continue to use TRUE and FALSE because we think that they are clearer
- * than true or false.
- */
-
-#include <stdbool.h> /* for 'bool' */
-
-#ifndef TRUE
-#  define TRUE true
-#endif
-
-#ifndef FALSE
-#  define FALSE false
-#endif
-
 #define NULL_FD (-1)	/* NULL file descriptor */
 
 #include <inttypes.h>
@@ -122,7 +106,7 @@ enum {
 #define streq(a, b) (strcmp((a), (b)) == 0)
 #define strneq(a, b, c) (strncmp((a), (b), (c)) == 0)
 #define startswith(a, b) strneq((a), (b), strlen(b))
-#define eat(a, b) (startswith((a), (b))? ((a) += sizeof(b) - 1), TRUE : FALSE)
+#define eat(a, b) (startswith((a), (b))? ((a) += sizeof(b) - 1), true : false)
 #define strcaseeq(a, b) (strcasecmp((a), (b)) == 0)
 #define strncaseeq(a, b, n) (strncasecmp((a), (b), (n)) == 0)
 #define memeq(a, b, n) (memcmp((a), (b), (n)) == 0)
@@ -140,6 +124,11 @@ enum {
 		     *thingp_ = things_, THING;				\
 	     thingp_ < things_ + elemsof(things_) ? (THING = *thingp_, true) : false; \
 	     thingp_++)
+
+#define FOR_EACH_ELEMENT(ARRAY, THING)			\
+	for (typeof(&(ARRAY)[0]) THING = (ARRAY);	\
+	     THING < (ARRAY) + elemsof(ARRAY);		\
+	     THING++)
 
 /*
  * Fill a string field, ensuring that it is padded and terminated with NUL
@@ -211,13 +200,18 @@ extern char *add_str(char *buf, size_t size, char *hint, const char *src);
  * An enum_names table describes an enumeration (a correspondence
  * between integer values and names).
  *
- * enum_name() returns the name of an enum value, or NULL if unnamed.
+ * Recommended for determining an enum's validity:
  *
- * enum_show() is like enum_name, except it formats a numeric
- * representation for any unnamed value in a caller-supplied buffer.
+ *   enum_name*() returns the name of an enum value, or NULL if
+ *   unnamed.
  *
- * jam_enum() appends the name of an enum value; if unnamed, append a
- * mashup of the standard prefix and the numeric value.
+ * Recommended for logging:
+ *
+ *   str_enum*() is similar to enum_name, except it formats a numeric
+ *   representation for any unnamed value in a caller-supplied buffer.
+ *
+ *   jam_enum() appends the name of an enum value; if unnamed, append
+ *   a mashup of the standard prefix and the numeric value.
  *
  * {*}_short() same as for root, but with any standard prefix removed.
  */
@@ -227,14 +221,13 @@ typedef const struct enum_names enum_names;
 extern const char *enum_name(enum_names *ed, unsigned long val);
 extern const char *enum_name_short(enum_names *ed, unsigned long val);
 
-/* old names */
 size_t jam_enum(struct jambuf *, enum_names *en, unsigned long val);
 size_t jam_enum_short(struct jambuf *, enum_names *en, unsigned long val);
 
 /*
- * caller-allocated E[num] S[how] B[uffer] for enum_show*().
+ * caller-allocated buffer for str_enum*().
  *
- * enough space for decimal rep of any unsigned long + "??"  sizeof
+ * Enough space for decimal rep of any unsigned long + "??"  sizeof
  * yields log-base-256 of maximum value.  Multiplying by 241/100
  * converts this to the number of decimal digits (the common log),
  * rounded up a little (instead of 2.40654...).  The addition of 99
@@ -243,10 +236,13 @@ size_t jam_enum_short(struct jambuf *, enum_names *en, unsigned long val);
  */
 typedef struct {
 	char buf[(sizeof(unsigned long) * 241 + 99) / 100 + sizeof("??")];
-} esb_buf;
+} enum_buf;
+typedef enum_buf esb_buf; /* XXX: TBD */
 
-extern const char *enum_show(enum_names *ed, unsigned long val, esb_buf *);
-extern const char *enum_show_short(enum_names *ed, unsigned long val, esb_buf *);
+extern const char *str_enum(enum_names *ed, unsigned long val, enum_buf *);
+extern const char *str_enum_short(enum_names *ed, unsigned long val, enum_buf *);
+
+#define enum_show str_enum /* XXX: TBD */
 
 /*
  * iterator
@@ -288,7 +284,6 @@ const char *enum_range_name(enum_names *range, unsigned long val, const char *pr
  *
  * enum_enum_table() returns TABLE's enum_names, or NULL.
  * enum_enum_name() returns TABLE VAL's enum, or NULL.
- * enum_enum_showb() returns TABLE VAL's enum or %ld using BUF.
  *
  * jam_enum_enum() appends TABLE VAL's enum name; if unnamed, append a
  * mashup of the standard prefix and the numeric value.
@@ -303,10 +298,11 @@ typedef const struct enum_enum_names enum_enum_names;
 enum_names *enum_enum_table(enum_enum_names *e, unsigned long table);
 const char *enum_enum_name(enum_enum_names *e, unsigned long table,
 			   unsigned long val);
-const char *enum_enum_show(enum_enum_names *e, unsigned long table,
-			   unsigned long val, esb_buf *buf);
-const char *enum_enum_show_short(enum_enum_names *e, unsigned long table,
-				 unsigned long val, esb_buf *buf);
+
+const char *str_enum_enum(enum_enum_names *e, unsigned long table,
+			  unsigned long val, enum_buf *buf);
+const char *str_enum_enum_short(enum_enum_names *e, unsigned long table,
+				unsigned long val, enum_buf *buf);
 
 size_t jam_enum_enum(struct jambuf *log, enum_enum_names *een,
 		     unsigned long table, unsigned long val);

@@ -30,9 +30,9 @@
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
+#include <poll.h>       /* only used for forensic poll call */
 #include <sys/types.h>
 #include <sys/time.h>   /* only used for belt-and-suspenders select call */
-#include <sys/poll.h>   /* only used for forensic poll call */
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -72,61 +72,7 @@
 #include "iface.h"
 #include "impair_message.h"
 
-/*
- * read the message.
- *
- * Since we don't know its size, we read it into an overly large
- * buffer and then copy it to a new, properly sized buffer.
- */
-
-static enum iface_read_status read_message(struct iface_endpoint *ifp,
-					   struct msg_digest **mdp,
-					   struct logger *logger)
-{
-	pexpect(*mdp == NULL);
-
-	/* ??? this buffer seems *way* too big */
-	uint8_t bigbuffer[MAX_INPUT_UDP_SIZE];
-	struct iface_packet packet = {
-		.ptr = bigbuffer,
-		.len = sizeof(bigbuffer),
-		.logger = logger,
-	};
-
-	enum iface_read_status status = ifp->io->read_packet(ifp, &packet, logger);
-	if (status != IFACE_READ_OK) {
-		/* already logged */
-		return status;
-	}
-
-	/*
-	 * Create the real message digest; and set up md->packet_pbs
-	 * to describe it.
-	 */
-	struct msg_digest *md = alloc_md(ifp, &packet.sender, HERE);
-	init_pbs(&md->packet_pbs,
-		 clone_bytes(packet.ptr, packet.len,
-			     "message buffer in read_packet()"),
-		 packet.len, "packet");
-
-	endpoint_buf sb;
-	endpoint_buf lb;
-	dbg("*received %d bytes from %s on %s %s using %s",
-	    (int) pbs_room(&md->packet_pbs),
-	    str_endpoint(&md->sender, &sb),
-	    ifp->ip_dev->id_rname,
-	    str_endpoint(&ifp->local_endpoint, &lb),
-	    ifp->protocol->name);
-
-	if (DBGP(DBG_BASE)) {
-		DBG_dump(NULL, md->packet_pbs.start, pbs_room(&md->packet_pbs));
-	}
-
-	pstats_ike_in_bytes += pbs_room(&md->packet_pbs);
-
-	*mdp = md;
-	return IFACE_READ_OK;
-}
+static callback_cb handle_md_event;		/* type assertion */
 
 /*
  * process an input packet, possibly generating a reply.
@@ -134,7 +80,7 @@ static enum iface_read_status read_message(struct iface_endpoint *ifp,
  * If all goes well, this routine eventually calls a state-specific
  * transition function.
  *
- * This routine will not release_any_md(mdp).  It is expected that its
+ * This routine will not md_delref(mdp).  It is expected that its
  * caller will do this.  In fact, it will zap *mdp to NULL if it
  * thinks **mdp should not be freed.  So the caller should be prepared
  * for *mdp being set to NULL.
@@ -222,8 +168,9 @@ void process_packet(struct msg_digest **mdp)
 		    enum_name(&isakmp_xchg_type_names, md->hdr.isa_xchg),
 		    md->hdr.isa_xchg);
 		process_v1_packet(md);
-		/* our caller will release_any_md(mdp) */
+		/* our caller will md_delref(mdp) */
 #endif
+		dbg("IKEv1 packet dropped"); /* dbg to prevent DoS */
 		break;
 
 	case IKEv2_MAJOR_VERSION: /* IKEv2 */
@@ -296,16 +243,12 @@ static void process_md(struct msg_digest **mdp)
 }
 
 /*
- * wrapper for read_packet and process_packet
+ * wrapper for read_message() and process_md()
  *
  * The main purpose of this wrapper is to factor out teardown code
- * from the many return points in process_packet.  This amounts to
- * releasing the msg_digest and resetting global variables.
- *
- * When processing of a packet is suspended (STF_SUSPEND),
- * process_packet sets md to NULL to prevent the msg_digest being
- * freed.  Someone else must ensure that msg_digest is freed
- * eventually.
+ * from the many return points in process_md().  This amounts to
+ * releasing the msg_digest (if MD needs to be kept around the code
+ * requiring it will have taken a reference).
  *
  * read_packet is broken out to minimize the lifetime of the enormous
  * input packet buffer, an auto.
@@ -313,55 +256,55 @@ static void process_md(struct msg_digest **mdp)
 
 static bool impair_incoming(struct msg_digest *md);
 
-void process_iface_packet(evutil_socket_t fd, const short event UNUSED, void *ifp_arg)
+void process_iface_packet(int fd, void *ifp_arg, struct logger *logger)
 {
-	struct logger logger[1] = { GLOBAL_LOGGER(null_fd), }; /* event-handler */
 	struct iface_endpoint *ifp = ifp_arg;
+	ifp_arg = NULL; /* can no longer be trusted */
 
 	/* on the same page^D^D^D fd? */
 	pexpect(ifp->fd == fd);
 
 	threadtime_t md_start = threadtime_start();
-	struct msg_digest *md = NULL;
-	enum iface_read_status status = read_message(ifp, &md, logger);
-	switch (status) {
-	case IFACE_READ_OK:
-		/*
-		 * XXX: Danger
-		 *
-		 * process_md() passes the message along to the state
-		 * machine and the state machine can then pass the
-		 * message along to the state processor.
-		 *
-		 * Unfortunately, part way through all this, the state
-		 * processor may decide to delete the state, and
-		 * deleting the state can delete IFP.
-		 *
-		 * To play it safe, KILL IFP.
-		 *
-		 * Can we please just stop calling delete_state() mid
-		 * transition?
-		 */
-		ifp = ifp_arg = NULL;
+
+	/*
+	 *
+	 * Read the message into a message digest.
+	 *
+	 * XXX: Danger
+	 *
+	 * The read_message() call can invalidate (*IFP).  For
+	 * instance when there's a non-recoverable error IFP may be
+	 * zapped.
+	 */
+	struct msg_digest *md = ifp->io->read_packet(&ifp, logger);
+
+	if (md != NULL) {
+
+		if (DBGP(DBG_BASE)) {
+			endpoint_buf sb;
+			endpoint_buf lb;
+			DBG_log("*received %d bytes from %s on %s %s using %s",
+				(int) pbs_room(&md->packet_pbs),
+				str_endpoint(&md->sender, &sb),
+				md->iface->ip_dev->id_rname,
+				str_endpoint(&md->iface->local_endpoint, &lb),
+				md->iface->io->protocol->name);
+			DBG_dump(NULL, md->packet_pbs.start, pbs_room(&md->packet_pbs));
+		}
+
+		pstats_ike_in_bytes += pbs_room(&md->packet_pbs);
+
 		md->md_inception = md_start;
 		if (!impair_incoming(md)) {
+			/*
+			 * If this needs to hang onto MD it will save
+			 * a reference (aka addref), and the below
+			 * won't delete MD.
+			 */
 			process_md(&md);
 		}
-		md_delref(&md, HERE);
+		md_delref(&md);
 		pexpect(md == NULL);
-		break;
-	case IFACE_READ_IGNORE:
-	case IFACE_READ_EOF:
-	case IFACE_READ_ERROR:
-		pexpect(md == NULL);
-		break;
-	case IFACE_READ_ABORT:
-		/*
-		 * XXX: this assumes that IFP is not being shared.
-		 */
-		pexpect(md == NULL);
-		free_any_iface_endpoint(&ifp);
-		break;
 	}
 
 	threadtime_stop(&md_start, SOS_NOBODY,
@@ -407,7 +350,7 @@ static void process_md_clone(struct msg_digest *orig, const char *fmt, ...)
 		va_end(ap);
 	}
 
-	md_delref(&md, HERE);
+	md_delref(&md);
 	pexpect(md == NULL);
 }
 
@@ -419,16 +362,12 @@ struct replay_entry {
 	unsigned long nr;
 };
 
-static void jam_replay_entry(struct jambuf *buf, const void *data)
+static void jam_replay_entry(struct jambuf *buf, const struct replay_entry *r)
 {
-	const struct replay_entry *r = data;
 	jam(buf, "replay packet %lu", r == NULL ? 0L : r->nr);
 }
 
-static const struct list_info replay_info = {
-	.name = "replay list",
-	.jam = jam_replay_entry,
-};
+LIST_INFO(replay_entry, entry, replay_info, jam_replay_entry);
 
 static struct list_head replay_packets = INIT_LIST_HEAD(&replay_packets, &replay_info);
 
@@ -438,7 +377,7 @@ static void save_md_for_replay(bool already_impaired, struct msg_digest *md)
 		struct replay_entry *e = alloc_thing(struct replay_entry, "replay");
 		e->md = clone_raw_md(md, HERE);
 		e->nr = ++replay_count; /* yes; pre-increment */
-		e->entry = list_entry(&replay_info, e); /* back-link */
+		init_list_entry(&replay_info, e, &e->entry); /* back-link */
 		insert_list_entry(&replay_packets, &e->entry);
 	}
 }
@@ -481,29 +420,18 @@ static bool impair_incoming(struct msg_digest *md)
 	return impaired;
 }
 
-void free_demux(void)
-{
-	struct replay_entry *e = NULL;
-	FOR_EACH_LIST_ENTRY_NEW2OLD(&replay_packets, e) {
-		md_delref(&e->md, HERE);
-		remove_list_entry(&e->entry);
-		pfreeany(e);
-	}
-}
-
-static callback_cb handle_md_event; /* type assertion */
-static void handle_md_event(struct state *st, void *context)
+static void handle_md_event(const char *story UNUSED, struct state *st, void *context)
 {
 	pexpect(st == NULL);
 	struct msg_digest *md = context;
 	process_md(&md);
-	md_delref(&md, HERE);
+	md_delref(&md);
 	pexpect(md == NULL);
 }
 
-void schedule_md_event(const char *name, struct msg_digest *md)
+void schedule_md_event(const char *story, struct msg_digest *md)
 {
-	schedule_callback(name, SOS_NOBODY, handle_md_event, md);
+	schedule_callback(story, SOS_NOBODY, handle_md_event, md);
 }
 
 enum ike_version hdr_ike_version(const struct isakmp_hdr *hdr)
@@ -628,9 +556,9 @@ char *cisco_stringify(pb_stream *input_pbs, const char *attr_name,
 /*
  * list all the payload types
  */
-void lswlog_msg_digest(struct jambuf *buf, const struct msg_digest *md)
+void jam_msg_digest(struct jambuf *buf, const struct msg_digest *md)
 {
-	enum ike_version ike_version = hdr_ike_version(&md->hdr);
+	const enum ike_version ike_version = hdr_ike_version(&md->hdr);
 	jam_enum_enum_short(buf, &exchange_type_names, ike_version,
 			    md->hdr.isa_xchg);
 	if (ike_version == IKEv2) {
@@ -662,4 +590,14 @@ void lswlog_msg_digest(struct jambuf *buf, const struct msg_digest *md)
 				    pd->payload_type);
 	}
 	jam_string(buf, term);
+}
+
+void shutdown_demux(void)
+{
+	struct replay_entry *e = NULL;
+	FOR_EACH_LIST_ENTRY_NEW2OLD(&replay_packets, e) {
+		md_delref(&e->md);
+		remove_list_entry(&e->entry);
+		pfreeany(e);
+	}
 }

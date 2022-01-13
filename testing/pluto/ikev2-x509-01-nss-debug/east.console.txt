@@ -3,8 +3,6 @@ Preparing X.509 files
 east #
  certutil -D -n west -d sql:/etc/ipsec.d
 east #
- ipsec _stackmanager start
-east #
  mkdir /tmp/tmpnss-east
 east #
  export NSS_DISABLE_UNLOAD=no
@@ -42,7 +40,7 @@ east NOW
 XFRM state:
 XFRM policy:
 src 192.0.2.0/24 dst 192.0.1.0/24
-	dir out priority 2084814 ptype main
+	dir out priority PRIORITY ptype main
 	tmpl src 0.0.0.0 dst 0.0.0.0
 		proto esp reqid REQID mode transport
 XFRM done

@@ -10,7 +10,7 @@
  * Copyright (C) 2010 Tuomo Soini <tis@foobar.fi>
  * Copyright (C) 2012-2017 Paul Wouters <pwouters@redhat.com>
  * Copyright (C) 2013 Wolfgang Nothdurft <wolfgang@linogate.de>
- * Copyright (C) 2016-2019 Andrew Cagney <cagney@gnu.org>
+ * Copyright (C) 2016-2021 Andrew Cagney
  * Copyright (C) 2017 D. Hugh Redelmeier <hugh@mimosa.com>
  * Copyright (C) 2017 Mayank Totale <mtotale@gmail.com>
  *
@@ -73,7 +73,6 @@
 #include "monotime.h"
 #include "ikev1.h"		/* for complete_v1_state_transition() */
 #include "ikev2.h"		/* for complete_v2_state_transition() */
-#include "state_db.h"
 #include "iface.h"
 #include "server_fork.h"
 #include "pluto_shutdown.h"
@@ -105,7 +104,7 @@ char *pluto_vendorid;
 /* pluto's main Libevent event_base */
 static struct event_base *pluto_eb =  NULL;
 
-static struct state_event *pluto_events_head = NULL;
+static struct fd_read_listener *pluto_events_head = NULL;
 
 /* control (whack) socket */
 int ctl_fd = NULL_FD;   /* file descriptor of control (whack) socket */
@@ -207,23 +206,46 @@ unsigned int pluto_sock_bufsize = IKE_BUF_AUTO; /* use system values */
 bool pluto_sock_errqueue = true; /* Enable MSG_ERRQUEUE on IKE socket */
 
 /*
- * Static events.
+ * Embedded events.
+ *
+ * Adding:
+ *
+ * Because this code can run on the non-main thread, the EV must be
+ * saved in its final destination before the event is enabled.
+ *
+ * Otherwise the event on the main thread will try to use EV before it
+ * has been saved by the helper thread.
+ *
+ * For instance, a timer with delay 0 will likely start running in the
+ * main thread before this macro has finished.
+ *
+ * Deleting:
+ *
+ * "If the event has already executed or has never been added the
+ * [event_del()] call will have no effect."
+ *
+ * "When debugging mode is enabled, [event_debug_unasign()] informs
+ * Libevent that an event should no longer be considered as assigned."
  */
 
-static void free_static_event(struct event *ev)
-{
-	/*
-	 * "If the event has already executed or has never been added
-	 * the [event_del()] call will have no effect.
-	 */
-	passert(event_del(ev) >= 0);
-	/*
-	 * "When debugging mode is enabled, informs Libevent that an
-	 * event should no longer be considered as assigned."
-	 */
-	event_debug_unassign(ev);
-	zero(ev);
-}
+#define EVENT_ADD(EVP, EVENTS, FD, TIME, CB)				\
+	{								\
+		struct event *ev = &(EVP)->ev;				\
+		short events = EVENTS;					\
+		passert(!event_initialized(ev));			\
+		event_assign(ev, pluto_eb, FD, events, CB, EVP);	\
+		passert(event_get_events(ev) == events);		\
+		passert(event_add(ev, TIME) >= 0);			\
+	}
+
+#define EVENT_DEL(EVP)							\
+	{								\
+		struct event *ev = &(EVP)->ev;				\
+		passert(event_initialized(ev));				\
+		passert(event_del(ev) >= 0);				\
+		event_debug_unassign(ev);				\
+		zero(ev);						\
+	}
 
 /*
  * Global timer events.
@@ -254,7 +276,7 @@ static struct global_timer_desc global_timers[] = {
 static void global_timer_event_cb(evutil_socket_t fd UNUSED,
 				  const short event, void *arg)
 {
-	struct logger logger[1] = { GLOBAL_LOGGER(null_fd), }; /* event-handler */
+	struct logger logger[1] = { global_logger, }; /* event-handler */
 	passert(in_main_thread());
 	struct global_timer_desc *gt = arg;
 	passert(event & EV_TIMEOUT);
@@ -294,17 +316,12 @@ void enable_periodic_timer(enum global_timer type, global_timer_cb *cb,
 	passert(in_main_thread());
 	passert(type < elemsof(global_timers));
 	struct global_timer_desc *gt = &global_timers[type];
-	/* initialize */
 	passert(gt->name != NULL);
-	passert(!event_initialized(&gt->ev));
-	event_assign(&gt->ev, pluto_eb, (evutil_socket_t)-1,
-		     EV_TIMEOUT|EV_PERSIST,
-		     global_timer_event_cb, gt/*arg*/);
 	gt->cb = cb;
-	passert(event_get_events(&gt->ev) == (EV_TIMEOUT|EV_PERSIST));
-	/* enable */
 	struct timeval t = timeval_from_deltatime(period);
-	passert(event_add(&gt->ev, &t) >= 0);
+	EVENT_ADD(gt, EV_TIMEOUT|EV_PERSIST,
+		  (evutil_socket_t)-1, &t,
+		  global_timer_event_cb);
 	/* log */
 	deltatime_buf buf;
 	dbg("global periodic timer %s enabled with interval of %s seconds",
@@ -355,7 +372,7 @@ static void free_global_timers(void)
 	for (unsigned u = 0; u < elemsof(global_timers); u++) {
 		struct global_timer_desc *gt = &global_timers[u];
 		if (event_initialized(&gt->ev)) {
-			free_static_event(&gt->ev);
+			EVENT_DEL(gt);
 			dbg("global timer %s uninitialized", gt->name);
 		}
 	}
@@ -418,7 +435,7 @@ static void signal_handler_handler(evutil_socket_t fd UNUSED,
 {
 	passert(in_main_thread());
 	passert(event & EV_SIGNAL);
-	struct logger logger[1] = { GLOBAL_LOGGER(null_fd), }; /* event-handler */
+	struct logger logger[1] = { global_logger, }; /* event-handler */
 	struct signal_handler *se = arg;
 	dbg("processing signal %s", se->name);
 	threadtime_t start = threadtime_start();
@@ -430,11 +447,10 @@ static void install_signal_handlers(void)
 {
 	for (unsigned i = 0; i < elemsof(signal_handlers); i++) {
 		struct signal_handler *se = &signal_handlers[i];
-		passert(!event_initialized(&se->ev));
-		event_assign(&se->ev, pluto_eb, (evutil_socket_t)se->signal,
-			     EV_SIGNAL | (se->persist ? EV_PERSIST : 0),
-			     signal_handler_handler, se);
-		passert(event_add(&se->ev, NULL) >= 0);
+		EVENT_ADD(se, EV_SIGNAL | (se->persist ? EV_PERSIST : 0),
+			  (evutil_socket_t)se->signal,
+			  (struct timeval*)NULL,
+			  signal_handler_handler);
 		dbg("signal event handler %s installed", se->name);
 	}
 }
@@ -443,8 +459,7 @@ static void free_signal_handlers(void)
 {
 	for (unsigned i = 0; i < elemsof(signal_handlers); i++) {
 		struct signal_handler *se = &signal_handlers[i];
-		passert(event_initialized(&se->ev));
-		free_static_event(&se->ev);
+		EVENT_DEL(se);
 		dbg("signal event handler %s uninstalled", se->name);
 	}
 }
@@ -461,25 +476,16 @@ static void list_signal_handlers(struct show *s)
 }
 
 /*
- * Pluto events.
+ * Global FD events.
  */
 
-static struct state_event *free_event_entry(struct state_event **evp)
-{
-	struct state_event *e = *evp;
-	struct state_event *next = e->next;
-
-	/* unlink this pluto_event from the list */
-	if (e->ev != NULL) {
-		event_free(e->ev);
-		e->ev = NULL;
-	}
-
-	dbg_free("pe", e, HERE);
-	pfree(e);
-	*evp = NULL;
-	return next;
-}
+struct fd_read_listener {
+	fd_read_listener_cb *cb;
+	void *arg;
+	const char *name;
+	struct event ev;		/* libevent data structure */
+	struct fd_read_listener *next;
+};
 
 void free_server(void)
 {
@@ -493,9 +499,12 @@ void free_server(void)
 		return;
 	}
 
-	struct state_event **head = &pluto_events_head;
-	while (*head != NULL)
-		*head = free_event_entry(head);
+	while (pluto_events_head != NULL) {
+		struct fd_read_listener *tbd = pluto_events_head;
+		pluto_events_head = tbd->next;
+		tbd->next = NULL;
+		detach_fd_read_listener(&tbd);
+	}
 	free_global_timers();
 	free_signal_handlers();
 
@@ -523,34 +532,9 @@ void free_server(void)
 #endif
 }
 
-void link_pluto_event_list(struct state_event *e) {
+static void link_pluto_event_list(struct fd_read_listener *e) {
 	e->next = pluto_events_head;
 	pluto_events_head = e;
-}
-
-/* delete pluto event (if any); leave *evp == NULL */
-void delete_pluto_event(struct state_event **evp)
-{
-	if (*evp != NULL) {
-		if ((*evp)->ev_state != NULL) {
-			pexpect((*evp)->next == NULL);
-			free_event_entry(evp);
-		} else {
-			for (struct state_event **pp = &pluto_events_head; ; ) {
-				struct state_event *p = *pp;
-
-				passert(p != NULL);
-
-				if (p == *evp) {
-					/* found it; unlink this from the list */
-					*pp = free_event_entry(evp);
-					break;
-				}
-				pp = &p->next;
-			}
-			*evp = NULL;
-		}
-	}
 }
 
 /*
@@ -560,24 +544,48 @@ void delete_pluto_event(struct state_event **evp)
  * can fire before setting it up has finished.
  */
 
-void fire_timer_photon_torpedo(struct event **evp,
-			       event_callback_fn cb, void *arg,
-			       const deltatime_t delay)
+struct timeout {
+	const char *name;
+	timeout_cb *cb;
+	void *arg;
+	struct event ev;
+};
+
+static void timeout(evutil_socket_t fd UNUSED,
+		    const short event UNUSED, void *arg)
 {
-	struct event *ev = event_new(pluto_eb, (evutil_socket_t)-1,
-				     EV_TIMEOUT, cb, arg);
-	passert(ev != NULL);
+	struct logger logger[1] = { global_logger, }; /* event-handler */
+	struct timeout *tt = arg;
+	tt->cb(tt->arg, logger);
+}
+
+void schedule_timeout(const char *name,
+		      struct timeout **tt, const deltatime_t delay,
+		      timeout_cb *cb, void *arg)
+{
+	*tt = alloc_thing(struct timeout, name);
+	dbg_alloc("tt", *tt, HERE);
+	(*tt)->name = name;
+	(*tt)->cb = cb;
+	(*tt)->arg = arg;
 	/*
-	 * Because this code can run on the non-main thread, the EV
-	 * timer-event must be saved in its final destination before
-	 * the event is enabled.
-	 *
-	 * Otherwise the event on the main thread will try to use EV
-	 * before it has been saved by the helper thread.
+	 * When DELAY is zero, the photon torpedo may have hit its
+	 * target before this function even returns.  Hence TT is a
+	 * parameter and is stored before the timer.
 	 */
-	*evp = ev;
 	struct timeval t = timeval_from_deltatime(delay);
-	passert(event_add(ev, &t) >= 0);
+	EVENT_ADD(*tt, EV_TIMEOUT, (evutil_socket_t)-1, &t, timeout);
+}
+
+void destroy_timeout(struct timeout **tt)
+{
+	passert(in_main_thread());
+	if (*tt != NULL) {
+		EVENT_DEL(*tt);
+		dbg_free("tt", *tt, HERE);
+		pfree(*tt);
+		*tt = NULL;
+	}
 }
 
 /*
@@ -596,7 +604,7 @@ struct resume_event {
 	resume_cb *callback;
 	void *context;
 	const char *name;
-	struct event *event;
+	struct timeout *timer;
 };
 
 void complete_state_transition(struct state *st, struct msg_digest *md, stf_status status)
@@ -615,8 +623,7 @@ void complete_state_transition(struct state *st, struct msg_digest *md, stf_stat
 	}
 }
 
-static void resume_handler(evutil_socket_t fd UNUSED,
-			   short events UNUSED, void *arg)
+static void resume_handler(void *arg, struct logger *logger)
 {
 	struct resume_event *e = (struct resume_event *)arg;
 	/*
@@ -626,13 +633,13 @@ static void resume_handler(evutil_socket_t fd UNUSED,
 	 * pexpect() followed by the passert() demonstrated this - the
 	 * pexpect() failed yet the passert() passed.
 	 */
-	pexpect(e->event != NULL);
-	dbg("processing resume %s for #%lu", e->name, e->serialno);
+	pexpect(e->timer != NULL);
+	ldbg(logger, "processing resume %s for #%lu", e->name, e->serialno);
 	/*
 	 * XXX: Don't confuse this and the "callback") code path.
 	 * This unsuspends MD, "callback" does not.
 	 */
-	struct state *st = state_with_serialno(e->serialno);
+	struct state *st = state_by_serialno(e->serialno);
 	if (st == NULL) {
 		threadtime_t start = threadtime_start();
 		stf_status status = e->callback(NULL, NULL, e->context);
@@ -641,12 +648,12 @@ static void resume_handler(evutil_socket_t fd UNUSED,
 	} else {
 		/* no previous state */
 		statetime_t start = statetime_start(st);
-		struct msg_digest *md = unsuspend_md(st);
+		struct msg_digest *md = unsuspend_any_md(st);
 
 		/* trust nothing; so save everything */
 		so_serial_t old_st = st->st_serialno;
 		so_serial_t old_md_st = md != NULL && md->v1_st != NULL ? md->v1_st->st_serialno : SOS_NOBODY;
-		enum ike_version ike_version = st->st_ike_version;
+		const enum ike_version ike_version = st->st_ike_version;
 		/* when MD.ST it matches ST */
 		pexpect(old_md_st == SOS_NOBODY || old_md_st == old_st);
 
@@ -656,11 +663,11 @@ static void resume_handler(evutil_socket_t fd UNUSED,
 
 		if (status == STF_SKIP_COMPLETE_STATE_TRANSITION) {
 			/* MD.ST may have been freed! */
-			dbg("resume %s for #%lu suppresed complete_v%d_state_transition()%s",
-			    e->name, e->serialno, ike_version,
-			    (old_md_st != SOS_NOBODY && md->v1_st == NULL ? "; MD.ST disappeared" :
-			     old_md_st != SOS_NOBODY && md->v1_st != st ? "; MD.ST was switched" :
-			     ""));
+			ldbg(logger, "resume %s for #%lu suppresed complete_v%d_state_transition()%s",
+			     e->name, e->serialno, ike_version,
+			     (old_md_st != SOS_NOBODY && md->v1_st == NULL ? "; MD.ST disappeared" :
+			      old_md_st != SOS_NOBODY && md->v1_st != st ? "; MD.ST was switched" :
+			      ""));
 		} else {
 			/* XXX: mumble something about struct ike_version */
 			switch (ike_version) {
@@ -686,11 +693,11 @@ static void resume_handler(evutil_socket_t fd UNUSED,
 			}
 			complete_state_transition(st, md, status);
 		}
-		release_any_md(&md);
+		md_delref(&md);
 		statetime_stop(&start, "resume %s", e->name);
 	}
-	passert(e->event != NULL);
-	event_free(e->event);
+	passert(e->timer != NULL);
+	destroy_timeout(&e->timer);
 	pfree(e);
 }
 
@@ -713,8 +720,7 @@ void schedule_resume(const char *name, so_serial_t serialno,
 	 * Event may have even run on another thread before the below
 	 * call returns.
 	 */
-	fire_timer_photon_torpedo(&e->event, resume_handler, e,
-				  deltatime(0)/*now*/);
+	schedule_timeout(name, &e->timer, deltatime(0), resume_handler, e);
 }
 
 /*
@@ -725,111 +731,157 @@ struct callback_event {
 	so_serial_t serialno;
 	callback_cb *callback;
 	void *context;
-	const char *name;
-	struct event *event;
+	const char *story;
+	struct timeout *timer;
 };
 
-static void callback_handler(evutil_socket_t fd UNUSED,
-			     short events UNUSED, void *arg)
+static void callback_handler(void *arg, struct logger *logger)
 {
 	/*
-	 * Extract all needed fields so that all event-loop memory can
-	 * be freed _before_ making callback.
+	 * Save all fields so that all event-loop memory can be freed
+	 * _before_ making callback (the callback might run
+	 * leak-detective and exit).
 	 *
-	 * At one point, the .event field was only being set after the
-	 * event was enabled.  With multiple threads this resulted in
-	 * a race where the event ran before .event was set.
+	 * Danger!
+	 *
+	 * At one point, the code scheduling the event was only
+	 * setting the .event field after the event was enabled.  With
+	 * multiple threads this resulted in a race where the event
+	 * ran and was deleted .event was valid.  Oops!
 	 */
-	callback_cb *callback;
-	void *context;
-	so_serial_t serialno;
-	const char *name;
-	struct state *st;
-	{
-		struct callback_event *e = (struct callback_event *)arg;
-		passert(e->event != NULL);
-		callback = e->callback;
-		name = e->name;
-		serialno = e->serialno;
-		context = e->context;
-		event_free(e->event);
-		pfree(e);
-	}
+	struct callback_event e = *(struct callback_event *)arg;
+	passert(e.timer != NULL);
+	destroy_timeout(&e.timer);
+	pfree(arg);
 
-	if (serialno == SOS_NOBODY) {
-		dbg("processing callback %s", name);
+	struct state *st;
+	if (e.serialno == SOS_NOBODY) {
+		ldbg(logger, "processing callback %s", e.story);
 		st = NULL;
 	} else {
 		/*
 		 * XXX: Don't confuse this and the "resume" code paths
 		 * - this does not unsuspend MD, "resume" does.
 		 */
-		dbg("processing callback %s for #%lu", name, serialno);
-		st = state_with_serialno(serialno);
+		ldbg(logger, "processing callback %s for #%lu", e.story, e.serialno);
+		st = state_by_serialno(e.serialno);
 	}
 
 	threadtime_t start = threadtime_start();
-	if (st != NULL) {
-	}
-	callback(st, context);
-	if (st != NULL) {
-	}
-	threadtime_stop(&start, SOS_NOBODY, "callback %s", name);
+	e.callback(e.story, st, e.context);
+	threadtime_stop(&start, SOS_NOBODY, "callback %s", e.story);
 }
 
-extern void schedule_callback(const char *name, so_serial_t serialno,
-			      callback_cb *callback, void *context)
+void schedule_callback(const char *story, so_serial_t serialno,
+		       callback_cb *callback, void *context)
 {
 	struct callback_event tmp = {
 		.serialno = serialno,
 		.callback = callback,
 		.context = context,
-		.name = name,
+		.story = story,
 	};
-	struct callback_event *e = clone_thing(tmp, name);
-	dbg("scheduling callback %s (#%lu)", e->name, e->serialno);
+	struct callback_event *e = clone_thing(tmp, story);
+	dbg("scheduling callback %s (#%lu)", e->story, e->serialno);
 	/*
 	 * Everything set up; arm and fire the timer's photon torpedo.
 	 * Event may have even run on another thread before the below
 	 * call returns.
 	 */
-	fire_timer_photon_torpedo(&e->event, callback_handler, e,
-				  deltatime(0)/*now*/);
+	schedule_timeout(story, &e->timer, deltatime(0), callback_handler, e);
 }
 
-void attach_fd_read_sensor(struct event **ev, evutil_socket_t fd,
-			   event_callback_fn cb, void *arg)
+static void fd_read_listener_event_handler(evutil_socket_t fd,
+					   short events UNUSED,
+					   void *arg)
 {
-	passert(*ev == NULL);
-	*ev = event_new(get_pluto_event_base(), fd,
-			EV_READ|EV_PERSIST, cb, arg);
-	passert(*ev != NULL);
-	/* note call */
-	passert(event_add(*ev, NULL) >= 0);
+	struct logger logger[1] = { global_logger, }; /* event-handler */
+	struct fd_read_listener *fdl = arg;
+	fdl->cb(fd, fdl->arg, logger);
 }
 
-/*
- * XXX: Some of the callers save the struct state_event reference but
- * some do not.
- */
-struct state_event *add_fd_read_event_handler(evutil_socket_t fd,
-					      event_callback_fn cb, void *arg,
-					      const char *name)
+void attach_fd_read_listener(struct fd_read_listener **fdl,
+			     int fd, const char *name,
+			     fd_read_listener_cb *cb, void *arg)
+{
+	passert(*fdl == NULL);
+	passert(fd >= 0);
+	/* create the listener */
+	*fdl = alloc_thing(struct fd_read_listener, name);
+	dbg_alloc("fdl", *fdl, HERE);
+	(*fdl)->name = name;
+	(*fdl)->arg = arg;
+	(*fdl)->cb = cb;
+	EVENT_ADD(*fdl, EV_READ|EV_PERSIST,
+		  (evutil_socket_t)fd,
+		  (struct timeval*)NULL,
+		  fd_read_listener_event_handler);
+}
+
+void detach_fd_read_listener(struct fd_read_listener **fdl)
+{
+	if (*fdl != NULL) {
+		EVENT_DEL(*fdl);
+		dbg_free("fdl", *fdl, HERE);
+		pfree(*fdl);
+		*fdl = NULL;
+	}
+}
+
+void add_fd_read_listener(int fd, const char *name,
+			  fd_read_listener_cb *cb, void *arg)
 {
 	passert(in_main_thread());
-	pexpect(fd >= 0);
-	struct state_event *e = alloc_thing(struct state_event, name);
-	dbg_alloc("pe", e, HERE);
-	e->ev_type = EVENT_NULL;
-	e->ev_name = name;
-	link_pluto_event_list(e);
-	/*
-	 * Since this is on the main thread, and the event loop isn't
-	 * running, there can't be a race between the event being
-	 * added and the event firing.
-	 */
-	attach_fd_read_sensor(&e->ev, fd, cb, arg);
-	return e; /* compatible with pluto_event_new for the time being */
+	struct fd_read_listener *fdl = NULL;
+	attach_fd_read_listener(&fdl, fd, name, cb, arg);
+	link_pluto_event_list(fdl);
+}
+
+struct fd_accept_listener {
+	fd_accept_listener_cb *cb;
+	void *arg;
+	const char *name;
+	struct evconnlistener *ev;
+};
+
+static void fd_accept_listener(struct evconnlistener *efc UNUSED,
+			       evutil_socket_t fd, struct sockaddr *sockaddr, int sockaddr_len,
+			       void *arg)
+{
+	struct logger logger[1] = { global_logger, }; /* event-handler */
+	struct fd_accept_listener *fdl = arg;
+	ip_sockaddr sa = {
+		.len = sockaddr_len,
+		.sa.sa = *sockaddr,
+	};
+	fdl->cb(fd, &sa, fdl->arg, logger);
+}
+
+void attach_fd_accept_listener(const char *name,
+			       struct fd_accept_listener **fdl,
+			       int fd, fd_accept_listener_cb *cb, void *arg)
+{
+	passert(*fdl == NULL);
+	passert(fd >= 0);
+	*fdl = alloc_thing(struct fd_accept_listener, name);
+	dbg_alloc("fdl", *fdl, HERE);
+	(*fdl)->cb = cb;
+	(*fdl)->arg = arg;
+	(*fdl)->name = name;
+	(*fdl)->ev = evconnlistener_new(pluto_eb, fd_accept_listener, *fdl,
+					LEV_OPT_CLOSE_ON_FREE|LEV_OPT_CLOSE_ON_EXEC,
+					/*backlog*/-1, fd);
+}
+
+void detach_fd_accept_listener(struct fd_accept_listener **fdl)
+{
+	if (*fdl != NULL) {
+		evconnlistener_free((*fdl)->ev);
+		(*fdl)->ev = NULL;
+		dbg_free("fdl", *fdl, HERE);
+		pfree(*fdl);
+		*fdl = NULL;
+	}
 }
 
 /*
@@ -843,18 +895,10 @@ void list_timers(struct show *s, monotime_t now)
 	list_global_timers(s, now);
 	list_signal_handlers(s);
 
-	for (struct state_event *ev = pluto_events_head;
+	for (struct fd_read_listener *ev = pluto_events_head;
 	     ev != NULL; ev = ev->next) {
-		pexpect(ev->ev_state == NULL);
 		SHOW_JAMBUF(RC_COMMENT, s, buf) {
-			show_comment(s, "event %s is ", ev->ev_name);
-			if (ev->ev_type != EVENT_NULL) {
-				jam(buf, "schd: %jd (in %jds)",
-				    monosecs(ev->ev_time),
-				    deltasecs(monotimediff(ev->ev_time, now)));
-			} else {
-				jam(buf, "not timer based");
-			}
+			show_comment(s, "event %s is not timer based", ev->name);
 		}
 	}
 }
@@ -990,7 +1034,7 @@ void run_server(char *conffile, struct logger *logger)
 
 	dbg("Setting up events, loop start");
 
-	add_fd_read_event_handler(ctl_fd, whack_handle_cb, NULL, "PLUTO_CTL_FD");
+	add_fd_read_listener(ctl_fd, "PLUTO_CTL_FD", whack_handle_cb, NULL);
 
 	install_signal_handlers();
 
@@ -1082,15 +1126,6 @@ void stop_server(server_stopped_cb cb)
 {
 	server_stopped = cb;
 	event_base_loopbreak(pluto_eb);
-}
-
-bool ev_before(struct state_event *pev, deltatime_t delay)
-{
-	struct timeval timeout;
-	if (!(event_pending(pev->ev, EV_TIMEOUT, &timeout) & EV_TIMEOUT)) {
-		return false;
-	}
-	return deltatime_cmp(deltatime_from_timeval(timeout), <, delay);
 }
 
 void set_whack_pluto_ddos(enum ddos_mode mode, struct logger *logger)
