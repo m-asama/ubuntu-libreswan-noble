@@ -153,7 +153,7 @@
 #include "retransmit.h"
 #include "nat_traversal.h"
 #include "ikev1_nat.h"
-#include "vendor.h"
+#include "ikev1_vendorid.h"
 #include "ikev1_dpd.h"
 #include "host_pair.h"
 #include "ip_address.h"
@@ -832,7 +832,7 @@ void init_ikev1(struct logger *logger)
 		from->nr_transitions++;
 
 		if (t->message == NULL) {
-			pexpect_fail(logger, HERE, "transition %s -> %s missing .message",
+			llog_pexpect(logger, HERE, "transition %s -> %s missing .message",
 				     from->short_name, to->short_name);
 		}
 
@@ -875,13 +875,13 @@ void init_ikev1(struct logger *logger)
 			 * require integrity via the HASH payload.
 			 */
 			if (!(t->req_payloads & LELEM(ISAKMP_NEXT_HASH))) {
-				pexpect_fail(logger, HERE,
+				llog_pexpect(logger, HERE,
 					     "transition %s -> %s (%s) missing HASH payload",
 					     from->short_name, to->short_name,
 					     t->message);
 			}
 			if (t->hash_type == V1_HASH_NONE) {
-				pexpect_fail(logger, HERE,
+				llog_pexpect(logger, HERE,
 					     "transition %s -> %s (%s) missing HASH protection",
 					     from->short_name, to->short_name,
 					     t->message);
@@ -924,8 +924,9 @@ static stf_status informational(struct state *st, struct msg_digest *md)
 		 * once we are at least in R3/I4.
 		 * and that the handler is expected to treat them suspiciously.
 		 */
+		enum_buf eb;
 		dbg("processing informational %s (%d)",
-		    enum_name(&ikev1_notify_names, n->isan_type),
+		    str_enum_short(&v1_notification_names, n->isan_type, &eb),
 		    n->isan_type);
 
 		pstats(ikev1_recv_notifies_e, n->isan_type);
@@ -938,7 +939,7 @@ static stf_status informational(struct state *st, struct msg_digest *md)
 		 * a retransmit, so rather then send an error, we might as
 		 * well just send a DPD reply
 		 */
-		case R_U_THERE:
+		case v1N_R_U_THERE:
 			if (st == NULL) {
 				llog(RC_LOG, md->md_logger,
 				     "received bogus R_U_THERE informational message");
@@ -946,7 +947,7 @@ static stf_status informational(struct state *st, struct msg_digest *md)
 			}
 			return dpd_inI_outR(st, n, n_pbs);
 
-		case R_U_THERE_ACK:
+		case v1N_R_U_THERE_ACK:
 			if (st == NULL) {
 				llog(RC_LOG, md->md_logger,
 				     "received bogus R_U_THERE_ACK informational message");
@@ -954,7 +955,7 @@ static stf_status informational(struct state *st, struct msg_digest *md)
 			}
 			return dpd_inR(st, n, n_pbs);
 
-		case PAYLOAD_MALFORMED:
+		case v1N_PAYLOAD_MALFORMED:
 			if (st != NULL) {
 				st->hidden_variables.st_malformed_received++;
 
@@ -981,9 +982,10 @@ static stf_status informational(struct state *st, struct msg_digest *md)
 		{
 			struct logger *logger = st != NULL ? st->st_logger :
 							     md->md_logger;
+			enum_buf eb;
 			llog(RC_LOG_SERIOUS, logger,
-				    "received and ignored notification payload: %s",
-				    enum_name(&ikev1_notify_names, n->isan_type));
+			     "received and ignored notification payload: %s",
+			     str_enum_short(&v1_notification_names, n->isan_type, &eb));
 			return STF_IGNORE;
 		}
 		}
@@ -1102,9 +1104,9 @@ void process_v1_packet(struct msg_digest *md)
 	{								\
 		pstats(ikev1_sent_notifies_e, t);			\
 		if (st != NULL)						\
-			send_notification_from_state(st, from_state, t); \
+			send_v1_notification_from_state(st, from_state, t); \
 		else							\
-			send_notification_from_md(md, t);		\
+			send_v1_notification_from_md(md, t);		\
 	}
 
 #define LOGGER (st != NULL ? st->st_logger : md->md_logger)
@@ -1118,13 +1120,13 @@ void process_v1_packet(struct msg_digest *md)
 		if (md->hdr.isa_msgid != v1_MAINMODE_MSGID) {
 			LOG_PACKET(RC_LOG, "Message ID was 0x%08" PRIx32 " but should be zero in phase 1",
 				   md->hdr.isa_msgid);
-			SEND_NOTIFICATION(INVALID_MESSAGE_ID);
+			SEND_NOTIFICATION(v1N_INVALID_MESSAGE_ID);
 			return;
 		}
 
 		if (ike_spi_is_zero(&md->hdr.isa_ike_initiator_spi)) {
 			LOG_PACKET(RC_LOG, "Initiator Cookie must not be zero in phase 1 message");
-			SEND_NOTIFICATION(INVALID_COOKIE);
+			SEND_NOTIFICATION(v1N_INVALID_COOKIE);
 			return;
 		}
 
@@ -1134,7 +1136,7 @@ void process_v1_packet(struct msg_digest *md)
 			 */
 			if (md->hdr.isa_flags & ISAKMP_FLAGS_v1_ENCRYPTION) {
 				LOG_PACKET(RC_LOG, "initial phase 1 message is invalid: its Encrypted Flag is on");
-				SEND_NOTIFICATION(INVALID_FLAGS);
+				SEND_NOTIFICATION(v1N_INVALID_FLAGS);
 				return;
 			}
 
@@ -1271,19 +1273,19 @@ void process_v1_packet(struct msg_digest *md)
 
 		if (ike_spi_is_zero(&md->hdr.isa_ike_initiator_spi)) {
 			dbg("Quick Mode message is invalid because it has an Initiator Cookie of 0");
-			SEND_NOTIFICATION(INVALID_COOKIE);
+			SEND_NOTIFICATION(v1N_INVALID_COOKIE);
 			return;
 		}
 
 		if (ike_spi_is_zero(&md->hdr.isa_ike_responder_spi)) {
 			dbg("Quick Mode message is invalid because it has a Responder Cookie of 0");
-			SEND_NOTIFICATION(INVALID_COOKIE);
+			SEND_NOTIFICATION(v1N_INVALID_COOKIE);
 			return;
 		}
 
 		if (md->hdr.isa_msgid == v1_MAINMODE_MSGID) {
 			dbg("Quick Mode message is invalid because it has a Message ID of 0");
-			SEND_NOTIFICATION(INVALID_MESSAGE_ID);
+			SEND_NOTIFICATION(v1N_INVALID_MESSAGE_ID);
 			return;
 		}
 
@@ -1312,7 +1314,7 @@ void process_v1_packet(struct msg_digest *md)
 			/* Have we just given an IP address to peer? */
 			if (st->st_state->kind == STATE_MODE_CFG_R2) {
 				/* ISAKMP is up... */
-				change_state(st, STATE_MAIN_R3);
+				change_v1_state(st, STATE_MAIN_R3);
 			}
 
 #ifdef SOFTREMOTE_CLIENT_WORKAROUND
@@ -1328,7 +1330,7 @@ void process_v1_packet(struct msg_digest *md)
 			if (!IS_V1_ISAKMP_SA_ESTABLISHED(st)) {
 				log_state(RC_LOG_SERIOUS, st,
 					  "Quick Mode message is unacceptable because it is for an incomplete ISAKMP SA");
-				SEND_NOTIFICATION(PAYLOAD_MALFORMED /* XXX ? */);
+				SEND_NOTIFICATION(v1N_PAYLOAD_MALFORMED /* XXX ? */);
 				return;
 			}
 
@@ -1336,7 +1338,7 @@ void process_v1_packet(struct msg_digest *md)
 				log_state(RC_LOG_SERIOUS, st,
 					  "Quick Mode I1 message is unacceptable because it uses a previously used Message ID 0x%08" PRIx32 " (perhaps this is a duplicated packet)",
 					  md->hdr.isa_msgid);
-				SEND_NOTIFICATION(INVALID_MESSAGE_ID);
+				SEND_NOTIFICATION(v1N_INVALID_MESSAGE_ID);
 				return;
 			}
 			st->st_v1_msgid.reserved = false;
@@ -1398,8 +1400,8 @@ void process_v1_packet(struct msg_digest *md)
 			esb_buf b;
 			dbg(" processing received isakmp_xchg_type %s; this is a%s%s%s%s",
 			    enum_show(&ikev1_exchange_names, md->hdr.isa_xchg, &b),
-			    this->host->config->xauth.server ? " xauthserver" : "",
-			    this->host->config->xauth.client ? " xauthclient" : "",
+			    this->config->host.xauth.server ? " xauthserver" : "",
+			    this->config->host.xauth.client ? " xauthclient" : "",
 			    this->modecfg_server ? " modecfgserver" : "",
 			    this->modecfg_client ? " modecfgclient" : "");
 
@@ -1433,18 +1435,18 @@ void process_v1_packet(struct msg_digest *md)
 			 *
 			 */
 
-			if (this->host->config->xauth.server &&
+			if (this->config->host.xauth.server &&
 			    st->st_state->kind == STATE_XAUTH_R1 &&
 			    st->quirks.xauth_ack_msgid) {
 				from_state = STATE_XAUTH_R1;
 				dbg(" set from_state to %s state is STATE_XAUTH_R1 and quirks.xauth_ack_msgid is TRUE",
 				    st->st_state->name);
-			} else if (this->host->config->xauth.client &&
+			} else if (this->config->host.xauth.client &&
 				   IS_V1_PHASE1(st->st_state->kind)) {
 				from_state = STATE_XAUTH_I0;
 				dbg(" set from_state to %s this is xauthclient and IS_PHASE1() is TRUE",
 				    st->st_state->name);
-			} else if (this->host->config->xauth.client &&
+			} else if (this->config->host.xauth.client &&
 				   st->st_state->kind == STATE_XAUTH_I1) {
 				/*
 				 * in this case, we got a new MODECFG message after I0, maybe
@@ -1467,19 +1469,19 @@ void process_v1_packet(struct msg_digest *md)
 				esb_buf b;
 				dbg("received isakmp_xchg_type %s; this is a%s%s%s%s in state %s. Reply with UNSUPPORTED_EXCHANGE_TYPE",
 				    enum_show(&ikev1_exchange_names, md->hdr.isa_xchg, &b),
-				    st->st_connection ->spd.this.host->config->xauth.server ? " xauthserver" : "",
-				    st->st_connection->spd.this.host->config->xauth.client ? " xauthclient" : "",
+				    st->st_connection ->local->config->host.xauth.server ? " xauthserver" : "",
+				    st->st_connection->local->config->host.xauth.client ? " xauthclient" : "",
 				    st->st_connection->spd.this.modecfg_server ? " modecfgserver" : "",
 				    st->st_connection->spd.this.modecfg_client ? " modecfgclient" : "",
 				    st->st_state->name);
 				return;
 			}
 		} else {
-			if (st->st_connection->spd.this.host->config->xauth.server &&
+			if (st->st_connection->local->config->host.xauth.server &&
 			    IS_V1_PHASE1(st->st_state->kind)) {
 				/* Switch from Phase1 to Mode Config */
 				dbg("We were in phase 1, with no state, so we went to XAUTH_R0");
-				change_state(st, STATE_XAUTH_R0);
+				change_v1_state(st, STATE_XAUTH_R0);
 			}
 
 			/* otherwise, this is fine, we continue in the state we are in */
@@ -1497,7 +1499,7 @@ void process_v1_packet(struct msg_digest *md)
 		esb_buf b;
 		dbg("unsupported exchange type %s in message",
 		    enum_show(&ikev1_exchange_names, md->hdr.isa_xchg, &b));
-		SEND_NOTIFICATION(UNSUPPORTED_EXCHANGE_TYPE);
+		SEND_NOTIFICATION(v1N_UNSUPPORTED_EXCHANGE_TYPE);
 		return;
 	}
 	}
@@ -1535,14 +1537,14 @@ void process_v1_packet(struct msg_digest *md)
 					 &fraghdr, sizeof(fraghdr), &frag_pbs);
 		if (d != NULL) {
 			llog_diag(RC_LOG, LOGGER, &d, "%s", "");
-			SEND_NOTIFICATION(PAYLOAD_MALFORMED);
+			SEND_NOTIFICATION(v1N_PAYLOAD_MALFORMED);
 			return;
 		}
 		if (pbs_room(&frag_pbs) != fraghdr.isafrag_length ||
 		    fraghdr.isafrag_np != ISAKMP_NEXT_NONE ||
 		    fraghdr.isafrag_number == 0 ||
 		    fraghdr.isafrag_number > 16) {
-			SEND_NOTIFICATION(PAYLOAD_MALFORMED);
+			SEND_NOTIFICATION(v1N_PAYLOAD_MALFORMED);
 			return;
 		}
 
@@ -1833,7 +1835,7 @@ void process_packet_tail(struct msg_digest *md)
 		if (smc->flags & SMF_INPUT_ENCRYPTED) {
 			LOG_PACKET(RC_LOG_SERIOUS,
 				   "packet rejected: should have been encrypted");
-			SEND_NOTIFICATION(INVALID_FLAGS);
+			SEND_NOTIFICATION(v1N_INVALID_FLAGS);
 			return;
 		}
 	}
@@ -1862,7 +1864,7 @@ void process_packet_tail(struct msg_digest *md)
 					   "more than %zu payloads in message; ignored",
 					   elemsof(md->digest));
 				if (!md->encrypted) {
-					SEND_NOTIFICATION(PAYLOAD_MALFORMED);
+					SEND_NOTIFICATION(v1N_PAYLOAD_MALFORMED);
 				}
 				return;
 			}
@@ -1951,7 +1953,7 @@ void process_packet_tail(struct msg_digest *md)
 							   "%smalformed payload in packet",
 							   excuse);
 						if (!md->encrypted) {
-							SEND_NOTIFICATION(PAYLOAD_MALFORMED);
+							SEND_NOTIFICATION(v1N_PAYLOAD_MALFORMED);
 						}
 						return;
 					}
@@ -1967,7 +1969,7 @@ void process_packet_tail(struct msg_digest *md)
 						   excuse,
 						   enum_show(&ikev1_payload_names, np, &b));
 					if (!md->encrypted) {
-						SEND_NOTIFICATION(INVALID_PAYLOAD_TYPE);
+						SEND_NOTIFICATION(v1N_INVALID_PAYLOAD_TYPE);
 					}
 					return;
 				}
@@ -1994,7 +1996,7 @@ void process_packet_tail(struct msg_digest *md)
 						   enum_show(&ikev1_payload_names, np, &b),
 						   finite_states[smc->state]->name);
 					if (!md->encrypted) {
-						SEND_NOTIFICATION(INVALID_PAYLOAD_TYPE);
+						SEND_NOTIFICATION(v1N_INVALID_PAYLOAD_TYPE);
 					}
 					return;
 				}
@@ -2020,7 +2022,7 @@ void process_packet_tail(struct msg_digest *md)
 					   "%smalformed payload in packet",
 					   excuse);
 				if (!md->encrypted) {
-					SEND_NOTIFICATION(PAYLOAD_MALFORMED);
+					SEND_NOTIFICATION(v1N_PAYLOAD_MALFORMED);
 				}
 				return;
 			}
@@ -2083,7 +2085,7 @@ void process_packet_tail(struct msg_digest *md)
 				jam_lset_short(buf, &ikev1_payload_names, "+", needed);
 			}
 			if (!md->encrypted) {
-				SEND_NOTIFICATION(PAYLOAD_MALFORMED);
+				SEND_NOTIFICATION(v1N_PAYLOAD_MALFORMED);
 			}
 			return;
 		}
@@ -2105,7 +2107,7 @@ void process_packet_tail(struct msg_digest *md)
 			LOG_PACKET(RC_LOG_SERIOUS,
 				   "malformed Phase 1 message: does not start with an SA payload");
 			if (!md->encrypted) {
-				SEND_NOTIFICATION(PAYLOAD_MALFORMED);
+				SEND_NOTIFICATION(v1N_PAYLOAD_MALFORMED);
 			}
 			return;
 		}
@@ -2129,7 +2131,7 @@ void process_packet_tail(struct msg_digest *md)
 			LOG_PACKET(RC_LOG_SERIOUS,
 				   "malformed Quick Mode message: does not start with a HASH payload");
 			if (!md->encrypted) {
-				SEND_NOTIFICATION(PAYLOAD_MALFORMED);
+				SEND_NOTIFICATION(v1N_PAYLOAD_MALFORMED);
 			}
 			return;
 		}
@@ -2145,7 +2147,7 @@ void process_packet_tail(struct msg_digest *md)
 					LOG_PACKET(RC_LOG_SERIOUS,
 						   "malformed Quick Mode message: SA payload is in wrong position");
 					if (!md->encrypted) {
-						SEND_NOTIFICATION(PAYLOAD_MALFORMED);
+						SEND_NOTIFICATION(v1N_PAYLOAD_MALFORMED);
 					}
 					return;
 				}
@@ -2167,13 +2169,13 @@ void process_packet_tail(struct msg_digest *md)
 				    id->next->next != NULL) {
 					LOG_PACKET(RC_LOG_SERIOUS,
 						   "malformed Quick Mode message: if any ID payload is present, there must be exactly two");
-					SEND_NOTIFICATION(PAYLOAD_MALFORMED);
+					SEND_NOTIFICATION(v1N_PAYLOAD_MALFORMED);
 					return;
 				}
 				if (id + 1 != id->next) {
 					LOG_PACKET(RC_LOG_SERIOUS,
 						   "malformed Quick Mode message: the ID payloads are not adjacent");
-					SEND_NOTIFICATION(PAYLOAD_MALFORMED);
+					SEND_NOTIFICATION(v1N_PAYLOAD_MALFORMED);
 					return;
 				}
 			}
@@ -2184,71 +2186,61 @@ void process_packet_tail(struct msg_digest *md)
 	 * Ignore payloads that we don't handle:
 	 */
 	/* XXX Handle Notifications */
-	{
-		struct payload_digest *p = md->chain[ISAKMP_NEXT_N];
+	for (struct payload_digest *p = md->chain[ISAKMP_NEXT_N];
+	     p != NULL; p = p->next) {
 
-		while (p != NULL) {
-			switch (p->payload.notification.isan_type) {
-			case R_U_THERE:
-			case R_U_THERE_ACK:
-			case PAYLOAD_MALFORMED:
-			case INVALID_MESSAGE_ID:
-			case IPSEC_RESPONDER_LIFETIME:
-				if (md->hdr.isa_xchg == ISAKMP_XCHG_INFO) {
-					/* these are handled later on in informational() */
-					break;
+		enum_buf nb; /*same scope as nname*/
+		const char *nname = str_enum_short(&v1_notification_names,
+						   p->payload.notification.isan_type,
+						   &nb);
+		switch (p->payload.notification.isan_type) {
+		case v1N_R_U_THERE:
+		case v1N_R_U_THERE_ACK:
+		case v1N_PAYLOAD_MALFORMED:
+		case v1N_INVALID_MESSAGE_ID:
+		case v1N_IPSEC_RESPONDER_LIFETIME:
+			if (md->hdr.isa_xchg == ISAKMP_XCHG_INFO) {
+				/* these are handled later on in informational() */
+				if (DBGP(DBG_BASE)) {
+					DBG_log("%s:", nname);
+					DBG_dump_pbs(&p->pbs);
 				}
-				/* FALL THROUGH */
-			default:
-				if (st == NULL) {
-					enum_buf b;
-					dbg("ignoring informational payload %s, no corresponding state",
-					    str_enum(& ikev1_notify_names,
-						     p->payload.notification.isan_type, &b));
-				} else {
-					enum_buf b;
-					LOG_PACKET(RC_LOG_SERIOUS,
-						   "ignoring informational payload %s, msgid=%08" PRIx32 ", length=%d",
-						   str_enum(&ikev1_notify_names,
-							    p->payload.notification.isan_type,
-							    &b),
-						   st->st_v1_msgid.id,
-						   p->payload.notification.isan_length);
-					if (DBGP(DBG_BASE)) {
-						DBG_dump_pbs(&p->pbs);
-					}
-				}
+				continue;
 			}
-			if (DBGP(DBG_BASE)) {
-				DBG_dump("info:", p->pbs.cur,
-					 pbs_left(&p->pbs));
-			}
-
-			p = p->next;
 		}
 
-		p = md->chain[ISAKMP_NEXT_D];
-		while (p != NULL) {
-			self_delete |= accept_delete(md, p);
-			if (DBGP(DBG_BASE)) {
-				DBG_dump("del:", p->pbs.cur,
-					 pbs_left(&p->pbs));
-			}
-			if (md->v1_st != st) {
-				pexpect(md->v1_st == NULL);
-				dbg("zapping ST as accept_delete() zapped MD.ST");
-				st = md->v1_st;
-			}
-			p = p->next;
+		if (st == NULL) {
+			dbg("ignoring informational payload %s, no corresponding state",
+			    nname);
+		} else {
+			LOG_PACKET(RC_LOG_SERIOUS,
+				   "ignoring informational payload %s, msgid=%08" PRIx32 ", length=%d",
+				   nname, st->st_v1_msgid.id,
+				   p->payload.notification.isan_length);
 		}
+		if (DBGP(DBG_BASE)) {
+			DBG_dump_pbs(&p->pbs);
+		}
+	}
 
-		p = md->chain[ISAKMP_NEXT_VID];
-		while (p != NULL) {
-			handle_vendorid(md, (char *)p->pbs.cur,
-					pbs_left(&p->pbs), false,
-					st != NULL ? st->st_logger : md->md_logger);
-			p = p->next;
+	for (struct payload_digest *p = md->chain[ISAKMP_NEXT_D];
+	     p != NULL; p = p->next) {
+		self_delete |= accept_delete(md, p);
+		if (DBGP(DBG_BASE)) {
+			DBG_dump("del:", p->pbs.cur,
+				 pbs_left(&p->pbs));
 		}
+		if (md->v1_st != st) {
+			pexpect(md->v1_st == NULL);
+			dbg("zapping ST as accept_delete() zapped MD.ST");
+			st = md->v1_st;
+		}
+	}
+
+	for (struct payload_digest *p = md->chain[ISAKMP_NEXT_VID];
+	     p != NULL; p = p->next) {
+		handle_v1_vendorid(md, pbs_in_left_as_shunk(&p->pbs),
+				   (st != NULL ? st->st_logger : md->md_logger));
 	}
 
 	if (self_delete) {
@@ -2318,7 +2310,7 @@ static void jam_v1_isakmp_details(struct jambuf *buf, struct state *st)
  * md is used to:
  * - find st
  * - find from_state (st might be gone)
- * - find note for STF_FAIL (might not be part of result (STF_FAIL+note))
+ * - find note for STF_FAIL_v1N (might not be part of result (STF_FAIL_v1N+note))
  * - find note for STF_INTERNAL_ERROR
  * - record md->event_already_set
  * - remember_received_packet(st, md);
@@ -2336,16 +2328,14 @@ void complete_v1_state_transition(struct state *st, struct msg_digest *md, stf_s
 	/* handle oddball/meta results now */
 
 	/*
-	 * statistics; lump all FAILs together
-	 *
-	 * Fun fact: using min() stupidly fails (at least in GCC 8.1.1 with -Werror=sign-compare)
-	 * error: comparison of integer expressions of different signedness: `stf_status' {aka `enum <anonymous>'} and `int'
+	 * statistics; all STF_FAIL_v1N+v1N are lumped togeter
 	 */
-	pstats(ike_stf, PMIN(result, STF_FAIL));
+	pstat(stf_status, result);
 
+	enum_buf neb;
 	dbg("complete v1 state transition with %s",
-	    result > STF_FAIL ?
-	    enum_name(&ikev1_notify_names, result - STF_FAIL) :
+	    result > STF_FAIL_v1N ?
+	    str_enum_short(&v1_notification_names, result - STF_FAIL_v1N, &neb) :
 	    enum_name(&stf_status_names, result));
 
 	switch (result) {
@@ -2420,15 +2410,9 @@ void complete_v1_state_transition(struct state *st, struct msg_digest *md, stf_s
 		if (md->dpd) {
 			dbg("peer supports DPD");
 			st->hidden_variables.st_peer_supports_dpd = true;
-			if (dpd_active_locally(st)) {
+			if (dpd_active_locally(st->st_connection)) {
 				dbg("DPD is configured locally");
 			}
-		}
-
-		/* If state has VID_NORTEL, import it to activate workaround */
-		if (md->nortel) {
-			dbg("peer requires Nortel Contivity workaround");
-			st->st_seen_nortel_vid = true;
 		}
 
 		if (!st->st_v1_msgid.reserved &&
@@ -2448,7 +2432,7 @@ void complete_v1_state_transition(struct state *st, struct msg_digest *md, stf_s
 		    finite_states[from_state]->name,
 		    finite_states[smc->next_state]->name);
 
-		change_state(st, smc->next_state);
+		change_v1_state(st, smc->next_state);
 
 		/*
 		 * XAUTH negotiation without ModeCFG cannot follow the regular
@@ -2459,7 +2443,7 @@ void complete_v1_state_transition(struct state *st, struct msg_digest *md, stf_s
 		 * we have XAUTH but not ModeCFG. We move it to the established
 		 * state, so the regular state machine picks up the Quick Mode.
 		 */
-		if (st->st_connection->spd.this.host->config->xauth.client &&
+		if (st->st_connection->local->config->host.xauth.client &&
 		    st->hidden_variables.st_xauth_client_done &&
 		    !st->st_connection->spd.this.modecfg_client &&
 		    st->st_state->kind == STATE_XAUTH_I1)
@@ -2467,7 +2451,7 @@ void complete_v1_state_transition(struct state *st, struct msg_digest *md, stf_s
 			bool aggrmode = LHAS(st->st_connection->policy, POLICY_AGGRESSIVE_IX);
 
 			log_state(RC_LOG, st, "XAUTH completed; ModeCFG skipped as per configuration");
-			change_state(st, aggrmode ? STATE_AGGR_I2 : STATE_MAIN_I4);
+			change_v1_state(st, aggrmode ? STATE_AGGR_I2 : STATE_MAIN_I4);
 			st->st_v1_msgid.phase15 = v1_MAINMODE_MSGID;
 		}
 
@@ -2539,7 +2523,7 @@ void complete_v1_state_transition(struct state *st, struct msg_digest *md, stf_s
 		struct connection *c = st->st_connection;
 
 		/* fixup in case of state machine jump for xauth without modecfg */
-		if (c->spd.this.host->config->xauth.client &&
+		if (c->local->config->host.xauth.client &&
 		    st->hidden_variables.st_xauth_client_done &&
 		    !c->spd.this.modecfg_client &&
 		    (st->st_state->kind == STATE_MAIN_I4 || st->st_state->kind == STATE_AGGR_I2)) {
@@ -2705,7 +2689,7 @@ void complete_v1_state_transition(struct state *st, struct msg_digest *md, stf_s
 		}
 
 		/* Special case for XAUTH server */
-		if (st->st_connection->spd.this.host->config->xauth.server) {
+		if (st->st_connection->local->config->host.xauth.server) {
 			if (st->st_oakley.doing_xauth &&
 			    IS_V1_ISAKMP_SA_ESTABLISHED(st)) {
 				dbg("XAUTH: Sending XAUTH Login/Password Request");
@@ -2721,7 +2705,7 @@ void complete_v1_state_transition(struct state *st, struct msg_digest *md, stf_s
 		 * stay in this state, and let the server query us
 		 */
 		if (!IS_V1_QUICK(st->st_state->kind) &&
-		    st->st_connection->spd.this.host->config->xauth.client &&
+		    st->st_connection->local->config->host.xauth.client &&
 		    !st->hidden_variables.st_xauth_client_done) {
 			dbg("XAUTH client is not yet authenticated");
 			break;
@@ -2757,7 +2741,7 @@ void complete_v1_state_transition(struct state *st, struct msg_digest *md, stf_s
 		    IS_V1_ISAKMP_SA_ESTABLISHED(st) &&
 		    !st->hidden_variables.st_modecfg_vars_set &&
 		    !(st->st_connection->policy & POLICY_MODECFG_PULL)) {
-			change_state(st, STATE_MODE_CFG_R1);
+			change_v1_state(st, STATE_MODE_CFG_R1);
 			log_state(RC_LOG, st, "Sending MODE CONFIG set");
 			/*
 			 * ??? we ignore the result of modecfg.
@@ -2765,20 +2749,6 @@ void complete_v1_state_transition(struct state *st, struct msg_digest *md, stf_s
 			 * What do the RFCs say?
 			 */
 			modecfg_start_set(st);
-			break;
-		}
-
-		/*
-		 * If we are the responder and the client is in "Contivity mode",
-		 * we need to initiate Quick mode
-		 */
-		if (!(smc->flags & SMF_INITIATOR) &&
-		    IS_V1_MODE_CFG_ESTABLISHED(st->st_state) &&
-		    (st->st_seen_nortel_vid)) {
-			log_state(RC_LOG, st, "Nortel 'Contivity Mode' detected, starting Quick Mode");
-			change_state(st, STATE_MAIN_R3); /* ISAKMP is up... */
-			quick_outI1(st->st_logger->object_whackfd, st, st->st_connection,
-				    st->st_connection->policy, 1, SOS_NOBODY, null_shunk);
 			break;
 		}
 
@@ -2813,7 +2783,7 @@ void complete_v1_state_transition(struct state *st, struct msg_digest *md, stf_s
 
 		if (IS_V1_ISAKMP_SA_ESTABLISHED(st) ||
 		    IS_IPSEC_SA_ESTABLISHED(st))
-			release_any_whack(st, HERE, "IKEv1 transitions finished");
+			release_whack(st->st_logger, HERE);
 
 		if (IS_V1_QUICK(st->st_state->kind))
 			break;
@@ -2851,12 +2821,11 @@ void complete_v1_state_transition(struct state *st, struct msg_digest *md, stf_s
 		md->v1_st = st = NULL;
 		break;
 
-	default:        /* a shortcut to STF_FAIL, setting md->note */
-		passert(result > STF_FAIL);
-		md->v1_note = result - STF_FAIL;
-		/* FALL THROUGH */
-	case STF_FAIL:
+	case STF_FAIL_v1N:
+	default:
 	{
+		passert(result >= STF_FAIL_v1N);
+		md->v1_note = result - STF_FAIL_v1N;
 		/* As it is, we act as if this message never happened:
 		 * whatever retrying was in place, remains in place.
 		 */
@@ -2867,8 +2836,9 @@ void complete_v1_state_transition(struct state *st, struct msg_digest *md, stf_s
 		 * NOTHING_WRONG, and even if it did "nothing wrong"
 		 * wouldn't exactly help here :-).
 		 */
-		const char *notify_name = (md->v1_note == NOTHING_WRONG ? "failed" :
-					   enum_name(&ikev1_notify_names, md->v1_note));
+		enum_buf neb; /* same scope as notify_name */
+		const char *notify_name = (md->v1_note == v1N_NOTHING_WRONG ? "failed" :
+					   str_enum_short(&v1_notification_names, md->v1_note, &neb));
 		if (notify_name == NULL) {
 			notify_name = "internal error";
 		}
@@ -2878,7 +2848,7 @@ void complete_v1_state_transition(struct state *st, struct msg_digest *md, stf_s
 		 * But then then any duplicate would lose too, I would think.
 		 */
 
-		if (md->v1_note != NOTHING_WRONG) {
+		if (md->v1_note != v1N_NOTHING_WRONG) {
 			/* this will log */
 			SEND_NOTIFICATION(md->v1_note);
 		} else {
@@ -2965,28 +2935,33 @@ void doi_log_cert_thinking(uint16_t auth,
  * Note the serial number, and release any connections with
  * the same peer ID but different peer IP address.
  *
- * Called by IKEv1 and IKEv2 when the IKE SA is established.
- * It checks if the freshly established connection needs is
- * replacing an established version of itself.
+ * Called by IKEv1 when the ISAKMP SA is established.  It checks if
+ * the freshly established connection needs is replacing an
+ * established version of itself.
  *
  * The use of uniqueIDs is mostly historic and might be removed
  * in a future version. It is ignored for PSK based connections,
  * which only act based on being a "server using PSK".
  *
- * IKEv1 code does not send or process INITIAL_CONTACT
- * IKEv2 codes does so we take it into account.
+ * IKEv1 code does not send or process INITIAL_CONTACT.
  */
 
 void ISAKMP_SA_established(const struct ike_sa *ike)
 {
 	struct connection *c = ike->sa.st_connection;
-	bool authnull = (LIN(POLICY_AUTH_NULL, c->policy) ||
-			 c->spd.that.host->config->authby == AUTHBY_NULL);
+	/*
+	 * Since IKEv1 connections can have only one AUTH type, having
+	 * AUTH_NULL here, for the remote end means that the remote
+	 * end used AUTH NULL.
+	 */
+	bool new_uses_authnull = c->remote->config->host.auth == AUTH_NULL;
 
-	if (c->spd.this.host->config->xauth.server && LIN(POLICY_PSK, c->policy)) {
+	if (c->local->config->host.xauth.server &&
+	    c->remote->config->host.auth == AUTH_PSK) {
 		/*
-		 * If we are a server and use PSK, all clients use the same group ID
-		 * Note that "xauth_server" also refers to IKEv2 CP
+		 * If we are a server and require the peer to use PSK,
+		 * all clients use the same group ID Note that
+		 * "xauth_server" also refers to IKEv2 CP.
 		 */
 		dbg("We are a server using PSK and clients are using a group ID");
 	} else if (!uniqueIDs) {
@@ -3005,18 +2980,20 @@ void ISAKMP_SA_established(const struct ike_sa *ike)
 			struct connection *d = cf.c;
 
 			/* if old IKE SA is same as new IKE sa and non-auth isn't overwrting auth */
-			if (c != d && c->kind == d->kind && streq(c->name, d->name) &&
-			    same_id(&c->spd.this.id, &d->spd.this.id) &&
-			    same_id(&c->spd.that.id, &d->spd.that.id))
-			{
-				bool old_is_nullauth = (LIN(POLICY_AUTH_NULL, d->policy) ||
-							d->spd.that.host->config->authby == AUTHBY_NULL);
-				bool same_remote_ip = sameaddr(&c->spd.that.host_addr, &d->spd.that.host_addr);
+			if (c != d &&
+			    c->kind == d->kind &&
+			    streq(c->name, d->name) &&
+			    same_id(&c->local->host.id, &d->local->host.id) &&
+			    same_id(&c->remote->host.id, &d->remote->host.id)) {
+				bool old_uses_nullauth = d->remote->config->host.auth == AUTH_NULL;
+				bool same_remote_ip = sameaddr(&c->remote->host.addr, &d->remote->host.addr);
 
-				if (same_remote_ip && (!old_is_nullauth && authnull)) {
-					log_state(RC_LOG, &ike->sa, "cannot replace old authenticated connection with authnull connection");
-				} else if (!same_remote_ip && old_is_nullauth && authnull) {
-					log_state(RC_LOG, &ike->sa, "NULL auth ID for different IP's cannot replace each other");
+				if (same_remote_ip &&
+				    !old_uses_nullauth && new_uses_authnull) {
+					llog_sa(RC_LOG, ike, "cannot replace old authenticated connection with authnull connection");
+				} else if (!same_remote_ip &&
+					   old_uses_nullauth && new_uses_authnull) {
+					llog_sa(RC_LOG, ike, "NULL auth ID for different IP's cannot replace each other");
 				} else {
 					dbg("unorienting old connection with same IDs");
 					/*
@@ -3044,40 +3021,11 @@ void ISAKMP_SA_established(const struct ike_sa *ike)
 				}
 			}
 		}
+	}
 
-		/*
-		 * This only affects IKEv2, since we don't store any
-		 * received INITIAL_CONTACT for IKEv1.
-		 * We don't do this on IKEv1, because it seems to
-		 * confuse various third parties (Windows, Cisco VPN 300,
-		 * and juniper
-		 * likely because this would be called before the IPsec SA
-		 * of QuickMode is installed, so the remote endpoints view
-		 * this IKE SA still as the active one?
-		 */
-		if (ike->sa.st_ike_seen_v2n_initial_contact) {
-			if (c->newest_ike_sa != SOS_NOBODY &&
-			    c->newest_ike_sa != ike->sa.st_serialno) {
-				struct state *old_p1 = state_by_serialno(c->newest_ike_sa);
-
-				dbg("deleting replaced IKE state for %s",
-				    old_p1->st_connection->name);
-				old_p1->st_send_delete = DONT_SEND_DELETE;
-				event_force(EVENT_SA_EXPIRE, old_p1);
-			}
-
-			if (c->newest_ipsec_sa != SOS_NOBODY) {
-				struct state *old_p2 = state_by_serialno(c->newest_ipsec_sa);
-				struct connection *d = old_p2 == NULL ? NULL : old_p2->st_connection;
-
-				if (c == d && same_id(&c->spd.that.id, &d->spd.that.id)) {
-					dbg("Initial Contact received, deleting old state #%lu from connection '%s'",
-					    c->newest_ipsec_sa, c->name);
-					old_p2->st_send_delete = DONT_SEND_DELETE;
-					event_force(EVENT_SA_EXPIRE, old_p2);
-				}
-			}
-		}
+	/* dump new keys */
+	if (DBGP(DBG_PRIVATE)) {
+		DBG_tcpdump_ike_sa_keys(&ike->sa);
 	}
 
 	c->newest_ike_sa = ike->sa.st_serialno;

@@ -36,8 +36,8 @@ west #
 1v2 "westnet-eastnet" #1: initiating IKEv2 connection
 1v2 "westnet-eastnet" #1: sent IKE_SA_INIT request
 1v2 "westnet-eastnet" #1: sent IKE_AUTH request {cipher=AES_CBC_256 integ=HMAC_SHA2_512_256 prf=HMAC_SHA2_512 group=MODP2048}
-003 "westnet-eastnet" #1: established IKE SA; authenticated using authby=secret and peer ID_FQDN '@east'
-004 "westnet-eastnet" #2: established Child SA using #1; IPsec tunnel [192.0.1.0-192.0.1.255:0-65535 0] -> [192.0.2.0-192.0.2.255:0-65535 0] {ESP=>0xESPESP <0xESPESP xfrm=AES_CBC_256-HMAC_SHA2_512_256 DPD=passive}
+003 "westnet-eastnet" #1: initiator established IKE SA; authenticated using authby=secret and peer ID_FQDN '@east'
+004 "westnet-eastnet" #2: initiator established Child SA using #1; IPsec tunnel [192.0.1.0-192.0.1.255:0-65535 0] -> [192.0.2.0-192.0.2.255:0-65535 0] {ESP=>0xESPESP <0xESPESP xfrm=AES_CBC_256-HMAC_SHA2_512_256 DPD=passive}
 west #
  ../../guestbin/ping-once.sh --up -I 192.0.1.254 192.0.2.254
 up
@@ -50,8 +50,7 @@ west #
  ipsec whack --rekey-ipsec --name westnet-eastnet
 002 "westnet-eastnet" #3: initiating rekey to replace Child SA #2
 1v2 "westnet-eastnet" #3: sent CREATE_CHILD_SA request to rekey IPsec SA
-002 "westnet-eastnet" #3: rekeyed #2 STATE_V2_REKEY_CHILD_I1 and expire it remaining life XXs
-004 "westnet-eastnet" #3: established Child SA using #1; IPsec tunnel [192.0.1.0-192.0.1.255:0-65535 0] -> [192.0.2.0-192.0.2.255:0-65535 0] {ESP=>0xESPESP <0xESPESP xfrm=AES_CBC_256-HMAC_SHA2_512_256-MODP2048 DPD=passive}
+004 "westnet-eastnet" #3: initiator rekeyed Child SA #2 using #1; IPsec tunnel [192.0.1.0-192.0.1.255:0-65535 0] -> [192.0.2.0-192.0.2.255:0-65535 0] {ESP=>0xESPESP <0xESPESP xfrm=AES_CBC_256-HMAC_SHA2_512_256-MODP2048 DPD=passive}
 002 "westnet-eastnet" #2: deleting established Child SA using IKE SA #1
 005 "westnet-eastnet" #2: ESP traffic information: in=84B out=84B
 west #
@@ -80,7 +79,8 @@ west #
 000 "westnet-eastnet":   conn_prio: 24,24; interface: eth1; metric: 0; mtu: unset; sa_prio:auto; sa_tfc:none;
 000 "westnet-eastnet":   nflog-group: unset; mark: unset; vti-iface:unset; vti-routing:no; vti-shared:no; nic-offload:auto;
 000 "westnet-eastnet":   our idtype: ID_FQDN; our id=@west; their idtype: ID_FQDN; their id=@east
-000 "westnet-eastnet":   dpd: action:hold; delay:0; timeout:0; nat-t: encaps:auto; nat_keepalive:yes; ikev1_natt:both
+000 "westnet-eastnet":   liveness: passive; dpdaction:hold; dpddelay:0s; retransmit-timeout:60s
+000 "westnet-eastnet":   nat-traversal: encaps:auto; keepalive:20s
 000 "westnet-eastnet":   newest ISAKMP SA: #1; newest IPsec SA: #3; conn serial: $1;
 000 "westnet-eastnet":   IKE algorithms: AES_CBC_256-HMAC_SHA2_512-MODP2048
 000 "westnet-eastnet":   IKEv2 algorithm newest: AES_CBC_256-HMAC_SHA2_512-MODP2048

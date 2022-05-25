@@ -46,7 +46,6 @@
 #include "demux.h"      /* needs packet.h */
 #include "ikev2.h"
 #include "server.h"
-#include "vendor.h"
 #include "keys.h"
 #include "crypt_prf.h"
 #include "crypt_symkey.h"
@@ -55,29 +54,42 @@
 #include "ikev2_psk.h"
 
 static diag_t ikev2_calculate_psk_sighash(bool verify,
+					  const struct hash_signature *auth_sig,
 					  const struct ike_sa *ike,
-					  enum keyword_authby authby,
+					  enum keyword_auth authby,
 					  const struct crypt_mac *idhash,
 					  const chunk_t firstpacket,
 					  struct crypt_mac *sighash)
 {
 	const struct connection *c = ike->sa.st_connection;
 	*sighash = empty_mac;
-	passert(authby == AUTHBY_PSK || authby == AUTHBY_NULL);
+	passert(authby == AUTH_EAPONLY || authby == AUTH_PSK || authby == AUTH_NULL);
 
 	dbg("ikev2_calculate_psk_sighash() called from %s to %s PSK with authby=%s",
 	    ike->sa.st_state->name,
 	    verify ? "verify" : "create",
-	    enum_name(&keyword_authby_names, authby));
+	    enum_name(&keyword_auth_names, authby));
 
-	/* pick nullauth_pss, nonce, and nonce_name suitable for (state, verify) */
+	/* this is the IKE_AUTH exchange, so a given */
+	passert(ike->sa.hidden_variables.st_skeyid_calculated);
 
-	const chunk_t *nonce;
-	const char *nonce_name;
-	chunk_t intermediate_auth;
+	chunk_t intermediate_auth = empty_chunk;
+	if (ike->sa.st_v2_ike_intermediate.used) {
+		intermediate_auth = clone_hunk_hunk(ike->sa.st_v2_ike_intermediate.initiator,
+						    ike->sa.st_v2_ike_intermediate.responder,
+						    "IntAuth_*_I_A | IntAuth_*_R");
+		/* IKE AUTH's first Message ID */
+		uint8_t ike_auth_mid[sizeof(ike->sa.st_v2_ike_intermediate.id)];
+		hton_bytes(ike->sa.st_v2_ike_intermediate.id + 1,
+			   ike_auth_mid, sizeof(ike_auth_mid));
+		append_chunk_thing("IKE_AUTH_MID", &intermediate_auth, ike_auth_mid);
+	}
 
 	/*
-	 * RFC-7619
+	 * Pick nullauth_pss, nonce, and nonce_name suitable for
+	 * (state, verify).
+	 *
+	 * RFC-7619:
 	 *
 	 * When using the NULL Authentication Method, the content of
 	 * the AUTH payload is computed using the syntax of pre-shared
@@ -87,53 +99,39 @@ static diag_t ikev2_calculate_psk_sighash(bool verify,
 	 * the initiator and the responder respectively.
 	 *
 	 * We have SK_pi/SK_pr as PK11SymKey in st_skey_pi_nss and
-	 * st_skey_pr_nss
+	 * st_skey_pr_nss.
 	 */
-	const chunk_t *nullauth_pss;
 
-	/* this is the IKE_AUTH exchange, so a given */
-	passert(ike->sa.hidden_variables.st_skeyid_calculated);
+	chunk_t nullauth_pss;
+	const chunk_t *nonce;
+	const char *nonce_name;
 
 	switch (ike->sa.st_sa_role) {
 	case SA_INITIATOR:
-		if (ike->sa.st_v2_ike_intermediate_used) {
-			intermediate_auth = clone_hunk_hunk(ike->sa.st_intermediate_packet_me,
-							    ike->sa.st_intermediate_packet_peer,
-							    "IntAuth_*_I_A | IntAuth_*_R");
-		} else {
-			intermediate_auth = empty_chunk;
-		}
 		if (verify) {
 			/* we are initiator verifying PSK */
 			nonce_name = "Ni: initiator verifying hash from responder";
 			nonce = &ike->sa.st_ni;
-			nullauth_pss = &ike->sa.st_skey_chunk_SK_pr;
+			nullauth_pss = ike->sa.st_skey_chunk_SK_pr;
 		} else {
 			/* we are initiator sending PSK */
 			nonce_name = "Nr: initiator generating hash for responder";
 			nonce = &ike->sa.st_nr;
-			nullauth_pss = &ike->sa.st_skey_chunk_SK_pi;
+			nullauth_pss = ike->sa.st_skey_chunk_SK_pi;
 		}
 		break;
 
 	case SA_RESPONDER:
-		if (ike->sa.st_v2_ike_intermediate_used) {
-			intermediate_auth = clone_hunk_hunk(ike->sa.st_intermediate_packet_peer,
-							    ike->sa.st_intermediate_packet_me,
-							    "IntAuth_*_I_A | IntAuth_*_R");
-		} else {
-			intermediate_auth = empty_chunk;
-		}
 		if (verify) {
 			/* we are responder verifying PSK */
 			nonce_name = "Nr: responder verifying hash from initiator";
 			nonce = &ike->sa.st_nr;
-			nullauth_pss = &ike->sa.st_skey_chunk_SK_pi;
+			nullauth_pss = ike->sa.st_skey_chunk_SK_pi;
 		} else {
 			/* we are responder sending PSK */
 			nonce_name = "create: responder generating hash for initiator";
 			nonce = &ike->sa.st_ni;
-			nullauth_pss = &ike->sa.st_skey_chunk_SK_pr;
+			nullauth_pss = ike->sa.st_skey_chunk_SK_pr;
 		}
 		break;
 
@@ -143,28 +141,37 @@ static diag_t ikev2_calculate_psk_sighash(bool verify,
 
 	/* pick pss */
 
-	const chunk_t *pss;
+	shunk_t pss;
 
-	if (authby != AUTHBY_NULL) {
+	if (auth_sig != NULL) {
+		/*
+		 * Use the auth sig passed in, presumably accumulated
+		 * by repeated EAP-TLS exchanges?
+		 */
+		if (!pexpect(auth_sig->len > 0)) {
+			return diag("EXPECTATION FAILED: missing auth_sig");
+		}
+		pss = HUNK_AS_SHUNK(*auth_sig);
+	} else if (authby != AUTH_NULL) {
 		/*
 		 * XXX: same PSK used for both local and remote end,
 		 * so peer doesn't apply?
 		 */
-		pss = get_connection_psk(c);
-		if (pss == NULL) {
+		const chunk_t *psk = get_connection_psk(c);
+		if (psk == NULL) {
 			id_buf idb;
 			return diag("authentication failed: no PSK found for '%s'",
-				    str_id(&c->spd.this.id, &idb));
+				    str_id(&c->local->host.id, &idb));
 		}
 
 		/* XXX: this should happen during connection load */
 		const size_t key_size_min = crypt_prf_fips_key_size_min(ike->sa.st_oakley.ta_prf);
-		if (pss->len < key_size_min) {
+		if (psk->len < key_size_min) {
 			if (libreswan_fipsmode()) {
 				id_buf idb;
 				return diag("FIPS: authentication failed: '%s' PSK length of %zu bytes is too short for PRF %s in FIPS mode (%zu bytes required)",
-					    str_id(&c->spd.this.id, &idb),
-					    pss->len,
+					    str_id(&c->local->host.id, &idb),
+					    psk->len,
 					    ike->sa.st_oakley.ta_prf->common.fqn,
 					    key_size_min);
 			}
@@ -172,23 +179,24 @@ static diag_t ikev2_calculate_psk_sighash(bool verify,
 			id_buf idb;
 			log_state(RC_LOG, &ike->sa,
 				  "WARNING: '%s' PSK length of %zu bytes is too short for PRF %s in FIPS mode (%zu bytes required)",
-				  str_id(&c->spd.this.id, &idb),
-				  pss->len,
+				  str_id(&c->local->host.id, &idb),
+				  psk->len,
 				  ike->sa.st_oakley.ta_prf->common.fqn,
 				  key_size_min);
 		}
+		pss = HUNK_AS_SHUNK(*psk);
 	} else {
-		pss = nullauth_pss;
+		pss = HUNK_AS_SHUNK(nullauth_pss);
 	}
 
-	passert(pss->len != 0);
+	passert(pss.len != 0);
 
 	if (DBGP(DBG_CRYPT)) {
-	    DBG_dump_hunk("inputs to hash1 (first packet)", firstpacket);
-	    DBG_dump_hunk(nonce_name, *nonce);
-	    DBG_dump_hunk("idhash", *idhash);
-	    DBG_dump_hunk("IntAuth", intermediate_auth);
-	    DBG_dump_hunk("PSK", *pss);
+		DBG_dump_hunk("inputs to hash1 (first packet)", firstpacket);
+		DBG_dump_hunk(nonce_name, *nonce);
+		DBG_dump_hunk("idhash", *idhash);
+		DBG_dump_hunk("IntAuth", intermediate_auth);
+		DBG_dump_hunk("PSK", pss);
 	}
 
 	/*
@@ -196,20 +204,22 @@ static diag_t ikev2_calculate_psk_sighash(bool verify,
 	 * AUTH = prf(prf(Shared Secret, "Key Pad for IKEv2"), <msg octets>)
 	 */
 	passert(idhash->len == ike->sa.st_oakley.ta_prf->prf_output_size);
-	*sighash = ikev2_psk_auth(ike->sa.st_oakley.ta_prf, *pss,
+	*sighash = ikev2_psk_auth(ike->sa.st_oakley.ta_prf, pss,
 				  firstpacket, *nonce, idhash,
 				  intermediate_auth, ike->sa.st_logger);
 	free_chunk_content(&intermediate_auth);
 	return NULL;
 }
 
-bool ikev2_emit_psk_auth(enum keyword_authby authby,
+bool ikev2_emit_psk_auth(enum keyword_auth authby,
 			 const struct ike_sa *ike,
 			 const struct crypt_mac *idhash,
-			 pb_stream *a_pbs)
+			 pb_stream *a_pbs,
+			 const struct hash_signature *auth_sig)
 {
 	struct crypt_mac signed_octets = empty_mac;
-	diag_t d = ikev2_calculate_psk_sighash(false, ike, authby, idhash,
+	diag_t d = ikev2_calculate_psk_sighash(false, auth_sig,
+					       ike, authby, idhash,
 					       ike->sa.st_firstpacket_me,
 					       &signed_octets);
 	if (d != NULL) {
@@ -225,14 +235,14 @@ bool ikev2_emit_psk_auth(enum keyword_authby authby,
 	return ok;
 }
 
-bool ikev2_create_psk_auth(enum keyword_authby authby,
+bool ikev2_create_psk_auth(enum keyword_auth authby,
 			   const struct ike_sa *ike,
 			   const struct crypt_mac *idhash,
 			   chunk_t *additional_auth /* output */)
 {
 	*additional_auth = empty_chunk;
 	struct crypt_mac signed_octets = empty_mac;
-	diag_t d = ikev2_calculate_psk_sighash(false, ike, authby, idhash,
+	diag_t d = ikev2_calculate_psk_sighash(false, NULL, ike, authby, idhash,
 					       ike->sa.st_firstpacket_me,
 					       &signed_octets);
 	if (d != NULL) {
@@ -240,7 +250,7 @@ bool ikev2_create_psk_auth(enum keyword_authby authby,
 		return false;
 	}
 
-	const char *chunk_n = (authby == AUTHBY_PSK) ? "NO_PPK_AUTH chunk" : "NULL_AUTH chunk";
+	const char *chunk_n = (authby == AUTH_PSK) ? "NO_PPK_AUTH chunk" : "NULL_AUTH chunk";
 	*additional_auth = clone_hunk(signed_octets, chunk_n);
 	if (DBGP(DBG_CRYPT)) {
 		DBG_dump_hunk(chunk_n, *additional_auth);
@@ -255,14 +265,15 @@ bool ikev2_create_psk_auth(enum keyword_authby authby,
  * The log message must mention both the peer's ID and kind.
  */
 
-diag_t v2_authsig_and_log_using_psk(enum keyword_authby authby,
-				    const struct ike_sa *ike,
-				    const struct crypt_mac *idhash,
-				    struct pbs_in *sig_pbs)
+diag_t verify_v2AUTH_and_log_using_psk(enum keyword_auth authby,
+				       const struct ike_sa *ike,
+				       const struct crypt_mac *idhash,
+				       struct pbs_in *sig_pbs,
+				       const struct hash_signature *auth_sig)
 {
 	shunk_t sig = pbs_in_left_as_shunk(sig_pbs);
 
-	passert(authby == AUTHBY_PSK || authby == AUTHBY_NULL);
+	passert(authby == AUTH_EAPONLY || authby == AUTH_PSK || authby == AUTH_NULL);
 
 	size_t hash_len = ike->sa.st_oakley.ta_prf->prf_output_size;
 	if (sig.len != hash_len) {
@@ -270,13 +281,14 @@ diag_t v2_authsig_and_log_using_psk(enum keyword_authby authby,
 		id_buf idb;
 		return diag("authentication failed: %zu byte hash received from peer %s '%s' does not match %zu byte hash of negotiated PRF %s",
 			    sig.len,
-			    enum_show(&ike_id_type_names, ike->sa.st_connection->spd.that.id.kind, &kb),
-			    str_id(&ike->sa.st_connection->spd.that.id, &idb),
+			    enum_show(&ike_id_type_names, ike->sa.st_connection->remote->host.id.kind, &kb),
+			    str_id(&ike->sa.st_connection->remote->host.id, &idb),
 			    hash_len, ike->sa.st_oakley.ta_prf->common.fqn);
 	}
 
 	struct crypt_mac calc_hash = empty_mac;
-	diag_t d = ikev2_calculate_psk_sighash(true, ike, authby, idhash,
+	diag_t d = ikev2_calculate_psk_sighash(true, auth_sig,
+					       ike, authby, idhash,
 					       ike->sa.st_firstpacket_peer,
 					       &calc_hash);
 	if (d != NULL) {
@@ -292,16 +304,19 @@ diag_t v2_authsig_and_log_using_psk(enum keyword_authby authby,
 		id_buf idb;
 		esb_buf kb;
 		return diag("authentication failed: computed hash does not match hash received from peer %s '%s'",
-			    enum_show(&ike_id_type_names, ike->sa.st_connection->spd.that.id.kind, &kb),
-			    str_id(&ike->sa.st_connection->spd.that.id, &idb));
+			    enum_show(&ike_id_type_names, ike->sa.st_connection->remote->host.id.kind, &kb),
+			    str_id(&ike->sa.st_connection->remote->host.id, &idb));
 	}
 
 	id_buf idb;
 	esb_buf kb;
 	llog_sa(RC_LOG_SERIOUS, ike,
-		"established IKE SA; authenticated using authby=%s and peer %s '%s'",
-		enum_name(&keyword_authby_names, authby),
-		enum_show(&ike_id_type_names, ike->sa.st_connection->spd.that.id.kind, &kb),
-		str_id(&ike->sa.st_connection->spd.that.id, &idb));
+		"%s established IKE SA; authenticated using authby=%s and peer %s '%s'",
+		(ike->sa.st_sa_role == SA_INITIATOR ? "initiator" :
+		 ike->sa.st_sa_role == SA_RESPONDER ? "responder" :
+		 "?"),
+		enum_name(&keyword_auth_names, authby),
+		enum_show(&ike_id_type_names, ike->sa.st_connection->remote->host.id.kind, &kb),
+		str_id(&ike->sa.st_connection->remote->host.id, &idb));
 	return NULL;
 }

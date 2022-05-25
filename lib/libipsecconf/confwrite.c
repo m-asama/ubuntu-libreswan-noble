@@ -27,6 +27,7 @@
 #include "lswlog.h"
 #include "lmod.h"
 #include "ip_address.h"
+#include "sparse_names.h"
 
 #include "ipsecconf/confread.h"
 #include "ipsecconf/confwrite.h"
@@ -37,27 +38,24 @@
 
 void confwrite_list(FILE *out, char *prefix, int val, const struct keyword_def *k)
 {
-	const struct keyword_enum_values *kevs = k->validenum;
-	const struct keyword_enum_value  *kev  = kevs->values;
-	int i;
 	char *sep = "";
 
-	for (i = 0; i < (int)kevs->valuesize; i++) {
-		unsigned int mask = kev[i].value;
+	for (const struct sparse_name *kev  = k->validenum; kev->name != NULL; kev++) {
+		unsigned int mask = kev->value;
 
 		if (mask != 0 && (val & mask) == mask) {
-			fprintf(out, "%s%s%s", sep, prefix, kev[i].name);
+			fprintf(out, "%s%s%s", sep, prefix, kev->name);
 			sep = " ";
 		}
 	}
 }
 
 static void confwrite_int(FILE *out,
-		   char   *side,
-		   unsigned int context,
-		   knf options,
-		   int_set options_set,
-		   ksf strings)
+			  const char *side,
+			  unsigned int context,
+			  knf options,
+			  int_set options_set,
+			  ksf strings)
 {
 	const struct keyword_def *k;
 
@@ -114,19 +112,12 @@ static void confwrite_int(FILE *out,
 					fprintf(out, "%s\n",
 						strings[k->field]);
 				} else {
-					const struct keyword_enum_values *kevs =
-						k->validenum;
-					const struct keyword_enum_value  *kev  =
-						kevs->values;
-					int i = 0;
-
-					while (i < (int)kevs->valuesize) {
-						if ((int)kev[i].value == val) {
-							fprintf(out, "%s",
-								kev[i].name);
+					for (const struct sparse_name *kev = k->validenum;
+					     kev->name != NULL; kev++) {
+						/* XXX: INT vs UNSIGNED magic? */
+						if ((int)kev->value == val) {
 							break;
 						}
-						i++;
 					}
 					fprintf(out, "\n");
 				}
@@ -179,10 +170,10 @@ static void confwrite_int(FILE *out,
 }
 
 static void confwrite_str(FILE *out,
-		   char *side,
-		   unsigned int context,
-		   ksf strings,
-		   str_set strings_set)
+			  const char *side,
+			  unsigned int context,
+			  ksf strings,
+			  str_set strings_set)
 {
 	const struct keyword_def *k;
 
@@ -254,10 +245,9 @@ static void confwrite_str(FILE *out,
 	}
 }
 
-static void confwrite_side(FILE *out,
-		    struct starter_end *end,
-		    char *side)
+static void confwrite_side(FILE *out, struct starter_end *end)
 {
+	const char *side = end->leftright;
 	switch (end->addrtype) {
 	case KH_NOTSET:
 		/* nothing! */
@@ -412,8 +402,8 @@ static void confwrite_conn(FILE *out, struct starter_conn *conn, bool verbose)
 		}
 		fprintf(out, "\n");
 	}
-	confwrite_side(out, &conn->left,  "left");
-	confwrite_side(out, &conn->right, "right");
+	confwrite_side(out, &conn->left);
+	confwrite_side(out, &conn->right);
 	/* fprintf(out, "# confwrite_int:\n"); */
 	confwrite_int(out, "", kv_conn,
 		      conn->options, conn->options_set, conn->strings);
@@ -482,35 +472,11 @@ static void confwrite_conn(FILE *out, struct starter_conn *conn, bool verbose)
 			cwpb("pfs", POLICY_PFS);
 			cwpbf("ikepad", POLICY_NO_IKEPAD);
 
-			{
-				const char *abs = "UNKNOWN";
 
-				switch (conn->policy & POLICY_ID_AUTH_MASK) {
-				case POLICY_PSK:
-					abs = "secret";
-					break;
-
-				case POLICY_RSASIG:
-					abs = "rsasig";
-					break;
-
-				case POLICY_PSK | POLICY_RSASIG:
-					abs = "secret|rsasig";
-					break;
-
-				case POLICY_AUTH_NULL:
-					abs = "null";
-					break;
-
-				default:
-					abs = "never";
-					break;
-				}
-				if (conn->left.options[KNCF_AUTH] == k_unset ||
-						conn->right.options[KNCF_AUTH]
-						== k_unset) {
-					cwf("authby", abs);
-				}
+			if (conn->left.options[KNCF_AUTH] == k_unset ||
+			    conn->right.options[KNCF_AUTH] == k_unset) {
+				authby_buf ab;
+				cwf("authby", str_authby(conn->authby, &ab));
 			}
 
 			{

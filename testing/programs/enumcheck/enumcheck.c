@@ -316,12 +316,12 @@ int main(int argc UNUSED, char *argv[])
 	test_enum_range("oakley_enc_names", &oakley_enc_names, 0, 256);
 	test_enums("oakley_hash_names", &oakley_hash_names);
 	test_enums("oakley_group_names", &oakley_group_names);
-	test_enum_range("ikev1_notify_names", &ikev1_notify_names, 0, 16384);
+	test_enum_range("v1_notification_names", &v1_notification_names, 0, 16384);
 	test_enum_range("v2_notification_names", &v2_notification_names, 0, 16384);
 	test_enums("ikev2_ts_type_names", &ikev2_ts_type_names);
 	test_enums("ikev2_cp_type_names", &ikev2_cp_type_names);
 	test_enums("ikev2_cp_attribute_type_names", &ikev2_cp_attribute_type_names);
-	test_enums("pkk_names", &pkk_names);
+	test_enums("private_key_kind_names", &private_key_kind_names);
 	test_enum_range("enc_mode_names", &encapsulation_mode_names, 0, 256);
 	test_enums("auth_alg_names", &auth_alg_names);
 	test_enums("xauth_type_names", &xauth_type_names);
@@ -330,7 +330,7 @@ int main(int argc UNUSED, char *argv[])
 	test_enums("ikev2_proposal_protocol_id_names", &ikev2_proposal_protocol_id_names);
 	test_enums("ikev2_delete_protocol_id_names", &ikev2_delete_protocol_id_names);
 	test_enums("ikev2_notify_protocol_id_names", &ikev2_notify_protocol_id_names);
-	test_enums("ikev2_auth_names", &ikev2_auth_names);
+	test_enums("ikev2_auth_names", &ikev2_auth_method_names);
 	test_enum_range("ikev2_trans_type_encr_names", &ikev2_trans_type_encr_names, 0, 256);
 	test_enums("ikev2_trans_type_prf_names", &ikev2_trans_type_prf_names);
 	test_enums("ikev2_trans_type_integ_names", &ikev2_trans_type_integ_names);

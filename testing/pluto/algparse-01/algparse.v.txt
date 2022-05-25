@@ -19,6 +19,7 @@ algparse:   SHA1                              IKEv1: IKE         IKEv2: IKE     
 algparse:   SHA2_256                          IKEv1: IKE         IKEv2: IKE         FIPS NSS          sha2, sha256
 algparse:   SHA2_384                          IKEv1: IKE         IKEv2: IKE         FIPS NSS          sha384
 algparse:   SHA2_512                          IKEv1: IKE         IKEv2: IKE         FIPS NSS          sha512
+algparse:   IDENTITY                          IKEv1:             IKEv2:             FIPS             
 algparse: PRF algorithms:
 algparse:   HMAC_MD5                          IKEv1: IKE         IKEv2: IKE              native(HMAC) md5
 algparse:   HMAC_SHA1                         IKEv1: IKE         IKEv2: IKE         FIPS NSS          sha, sha1
@@ -48,4 +49,8 @@ algparse:   DH19                              IKEv1: IKE         IKEv2: IKE ESP 
 algparse:   DH20                              IKEv1: IKE         IKEv2: IKE ESP AH  FIPS NSS(ECP)     ecp_384, ecp384
 algparse:   DH21                              IKEv1: IKE         IKEv2: IKE ESP AH  FIPS NSS(ECP)     ecp_521, ecp521
 algparse:   DH31                              IKEv1: IKE         IKEv2: IKE ESP AH       NSS(ECP)     curve25519
+algparse: IPCOMP algorithms:
+algparse:   DEFLATE                           IKEv1:     ESP AH  IKEv2:     ESP AH  FIPS             
+algparse:   LZS                               IKEv1:             IKEv2:     ESP AH  FIPS             
+algparse:   LZJH                              IKEv1:             IKEv2:     ESP AH  FIPS             
 algparse: leak detective found no leaks

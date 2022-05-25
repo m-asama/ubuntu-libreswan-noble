@@ -287,10 +287,10 @@ static char *connection_name(const struct starter_conn *conn)
 	}
 }
 
-static bool set_whack_end(char *lr,
-			struct whack_end *w,
-			const struct starter_end *l)
+static bool set_whack_end(struct whack_end *w,
+			  const struct starter_end *l)
 {
+	const char *lr = l->leftright;
 	w->leftright = lr;
 	w->id = l->id;
 	w->host_type = l->addrtype;
@@ -304,18 +304,18 @@ static bool set_whack_end(char *lr,
 	case KH_DEFAULTROUTE:
 	case KH_IPHOSTNAME:
 		/* note: we always copy the name string below */
-		w->host_addr = l->host_family->address.any;
+		w->host_addr = unset_address;
 		break;
 
 	case KH_OPPO:
 	case KH_GROUP:
 	case KH_OPPOGROUP:
 		/* policy should have been set to OPPO */
-		w->host_addr = l->host_family->address.any;
+		w->host_addr = unset_address;
 		break;
 
 	case KH_ANY:
-		w->host_addr = l->host_family->address.any;
+		w->host_addr = unset_address;
 		break;
 
 	default:
@@ -335,7 +335,7 @@ static bool set_whack_end(char *lr,
 		 * but, get the family set up right
 		 * XXX the nexthop type has to get into the whack message!
 		 */
-		w->host_nexthop = l->host_family->address.any;
+		w->host_nexthop = l->host_family->address.unspec;
 		break;
 
 	default:
@@ -388,7 +388,7 @@ static bool set_whack_end(char *lr,
 		w->sendcert = CERT_ALWAYSSEND;
 
 	if (l->options_set[KNCF_AUTH])
-		w->authby = l->options[KNCF_AUTH];
+		w->auth = l->options[KNCF_AUTH];
 
 	if (l->options_set[KNCF_EAP])
 		w->eap = l->options[KNCF_EAP];
@@ -418,13 +418,14 @@ static bool set_whack_end(char *lr,
 }
 
 static int starter_whack_add_pubkey(struct starter_config *cfg,
-				const struct starter_conn *conn,
-				const struct starter_end *end, const char *lr)
+				    const struct starter_conn *conn,
+				    const struct starter_end *end)
 {
 	const char *err;
 	char err_buf[TTODATAV_BUF];
 	char keyspace[1024 + 4];
 	int ret = 0;
+	const char *lr = end->leftright;
 
 	struct whack_message msg = empty_whack_message;
 	msg.whack_key = true;
@@ -495,19 +496,20 @@ static int starter_whack_basic_add_conn(struct starter_config *cfg,
 		msg.dnshostname = conn->right.strings[KSCF_IP];
 
 	msg.nic_offload = conn->options[KNCF_NIC_OFFLOAD];
-	msg.sa_ike_life_seconds = deltatime(conn->options[KNCF_IKELIFETIME]);
-	msg.sa_ipsec_life_seconds = deltatime(conn->options[KNCF_SALIFETIME]);
-	msg.sa_rekey_margin = deltatime(conn->options[KNCF_REKEYMARGIN]);
+	msg.sa_ike_life_seconds = deltatime_ms(conn->options[KNCF_IKELIFETIME_MS]);
+	msg.sa_ipsec_life_seconds = deltatime_ms(conn->options[KNCF_SALIFETIME_MS]);
+	msg.sa_rekey_margin = deltatime_ms(conn->options[KNCF_REKEYMARGIN_MS]);
 	msg.sa_rekey_fuzz = conn->options[KNCF_REKEYFUZZ];
 	msg.sa_keying_tries = conn->options[KNCF_KEYINGTRIES];
 	msg.sa_replay_window = conn->options[KNCF_REPLAY_WINDOW];
 	msg.xfrm_if_id = conn->options[KNCF_XFRM_IF_ID];
 
 	msg.retransmit_interval = deltatime_ms(conn->options[KNCF_RETRANSMIT_INTERVAL_MS]);
-	msg.retransmit_timeout = deltatime(conn->options[KNCF_RETRANSMIT_TIMEOUT]);
+	msg.retransmit_timeout = deltatime_ms(conn->options[KNCF_RETRANSMIT_TIMEOUT_MS]);
 
 	msg.ike_version = conn->ike_version;
 	msg.policy = conn->policy;
+	msg.authby = conn->authby;
 	msg.sighash_policy = conn->sighash_policy;
 	msg.prospective_shunt = conn->prospective_shunt;
 	msg.negotiation_shunt = conn->negotiation_shunt;
@@ -553,29 +555,49 @@ static int starter_whack_basic_add_conn(struct starter_config *cfg,
 
 	/* default to HOLD */
 	msg.dpd_action = DPD_ACTION_HOLD;
-	if (conn->options_set[KNCF_DPDDELAY] &&
-		conn->options_set[KNCF_DPDTIMEOUT]) {
-		msg.dpd_delay = deltatime(conn->options[KNCF_DPDDELAY]);
-		msg.dpd_timeout = deltatime(conn->options[KNCF_DPDTIMEOUT]);
-		if (conn->options_set[KNCF_DPDACTION])
-			msg.dpd_action = conn->options[KNCF_DPDACTION];
-
-		if (conn->options_set[KNCF_REKEY] && !conn->options[KNCF_REKEY]) {
-			if (conn->options[KNCF_DPDACTION] ==
-				DPD_ACTION_RESTART) {
-				starter_log(LOG_LEVEL_ERR,
-					"conn: \"%s\" warning dpdaction cannot be 'restart'  when rekey=no - defaulting to 'hold'",
-					conn->name);
-				msg.dpd_action = DPD_ACTION_HOLD;
+	switch (conn->ike_version) {
+	case IKEv1:
+		if (conn->options_set[KNCF_DPDDELAY_MS] &&
+		    conn->options_set[KNCF_DPDTIMEOUT_MS]) {
+			msg.dpd_delay = deltatime_ms(conn->options[KNCF_DPDDELAY_MS]);
+			msg.dpd_timeout = deltatime_ms(conn->options[KNCF_DPDTIMEOUT_MS]);
+			if (conn->options_set[KNCF_DPDACTION]) {
+				msg.dpd_action = conn->options[KNCF_DPDACTION];
 			}
-		}
-	} else {
-		if (conn->options_set[KNCF_DPDDELAY]  ||
-			conn->options_set[KNCF_DPDTIMEOUT] ||
-			conn->options_set[KNCF_DPDACTION]) {
+		} else if (conn->options_set[KNCF_DPDDELAY_MS]  ||
+			   conn->options_set[KNCF_DPDTIMEOUT_MS] ||
+			   conn->options_set[KNCF_DPDACTION]) {
 			starter_log(LOG_LEVEL_ERR,
-				"conn: \"%s\" warning dpd settings are ignored unless both dpdtimeout= and dpddelay= are set",
-				conn->name);
+				    "conn: \"%s\" warning IKEv1 dpd settings are ignored unless both dpdtimeout= and dpddelay= are set",
+				    conn->name);
+		}
+		break;
+	case IKEv2:
+		if (conn->options_set[KNCF_DPDDELAY_MS]) {
+			msg.dpd_delay = deltatime_ms(conn->options[KNCF_DPDDELAY_MS]);
+			if (conn->options_set[KNCF_DPDACTION]) {
+				msg.dpd_action = conn->options[KNCF_DPDACTION];
+			}
+		} else if (conn->options_set[KNCF_DPDACTION]) {
+			starter_log(LOG_LEVEL_ERR,
+				    "conn: \"%s\" warning IKEv2 liveness setting dpdaction= is ignored unless dpddelay= is set",
+				    conn->name);
+		}
+		if (conn->options_set[KNCF_DPDTIMEOUT_MS]) {
+			starter_log(LOG_LEVEL_ERR,
+				    "conn: \"%s\" warning IKEv2 liveness uses retransmit-timeout=, dpdtimeout= ignored",
+				    conn->name);
+		}
+		break;
+	}
+
+	/* check for conflicts */
+	if (conn->options_set[KNCF_REKEY] && !conn->options[KNCF_REKEY]) {
+		if (conn->options[KNCF_DPDACTION] == DPD_ACTION_RESTART) {
+			starter_log(LOG_LEVEL_ERR,
+				    "conn: \"%s\" warning dpdaction cannot be 'restart'  when rekey=no - defaulting to 'hold'",
+				    conn->name);
+			msg.dpd_action = DPD_ACTION_HOLD;
 		}
 	}
 
@@ -664,9 +686,9 @@ static int starter_whack_basic_add_conn(struct starter_config *cfg,
 	if (conn->options_set[KNCF_XAUTHFAIL])
 		msg.xauthfail = conn->options[KNCF_XAUTHFAIL];
 
-	if (!set_whack_end("left",  &msg.left, &conn->left))
+	if (!set_whack_end(&msg.left, &conn->left))
 		return -1;
-	if (!set_whack_end("right", &msg.right, &conn->right))
+	if (!set_whack_end(&msg.right, &conn->right))
 		return -1;
 
 	msg.esp = conn->esp;
@@ -679,12 +701,12 @@ static int starter_whack_basic_add_conn(struct starter_config *cfg,
 		return r;
 
 	if (conn->left.rsasigkey != NULL) {
-		r = starter_whack_add_pubkey(cfg, conn, &conn->left,  "left");
+		r = starter_whack_add_pubkey(cfg, conn, &conn->left);
 		if (r != 0)
 			return r;
 	}
 	if (conn->right.rsasigkey != NULL) {
-		r = starter_whack_add_pubkey(cfg, conn, &conn->right,  "right");
+		r = starter_whack_add_pubkey(cfg, conn, &conn->right);
 		if (r != 0)
 			return r;
 	}

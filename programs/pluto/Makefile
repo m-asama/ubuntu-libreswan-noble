@@ -64,6 +64,7 @@ OBJS += ikev2_ike_auth.o
 OBJS += ikev2_create_child_sa.o
 OBJS += ikev2_informational.o
 # payloads
+OBJS += ikev2_cert.o
 OBJS += ikev2_notify.o
 OBJS += ikev2_cp.o
 OBJS += ikev2_ts.o
@@ -80,6 +81,7 @@ OBJS += ikev2_auth.o
 OBJS += ikev2_auth_helper.o
 OBJS += ikev2_delete.o
 OBJS += ikev2_liveness.o
+OBJS += ikev2_eap.o
 
 OBJS += state_db.o
 OBJS += show.o
@@ -101,6 +103,16 @@ ifeq ($(USE_GLIBC_KERN_FLIP_HEADERS),true)
 USERLAND_CFLAGS += -DGLIBC_KERN_FLIP_HEADERS
 endif
 
+# kernel
+
+OBJS += kernel.o
+OBJS += kernel_ops.o
+OBJS += kernel_alg.o
+
+ifeq ($(filter true, $(sort $(USE_BSDKAME) $(USE_PFKEYV2))),true)
+OBJS += kernel_sadb.o
+endif
+
 ifeq ($(USE_XFRM),true)
 OBJS += kernel_xfrm.o
 ifeq ($(USE_XFRM_INTERFACE),true)
@@ -110,6 +122,10 @@ endif
 
 ifeq ($(USE_BSDKAME),true)
 OBJS += kernel_bsdkame.o
+endif
+
+ifeq ($(USE_PFKEYV2),true)
+OBJS += kernel_pfkeyv2.o
 endif
 
 OBJS += x509.o
@@ -158,6 +174,7 @@ OBJS += ikev1_db_ops.o
 # libefence is a free memory allocation debugger
 # Solaris 2 needs -lsocket -lnsl
 USERLAND_LDFLAGS += $(SECCOMP_LDFLAGS)
+USERLAND_LDFLAGS += $(SSL_LDFLAGS)
 USERLAND_LDFLAGS += $(NSS_SMIME_LDFLAGS)
 USERLAND_LDFLAGS += $(NSS_LDFLAGS)
 USERLAND_LDFLAGS += $(NSPR_LDFLAGS)
@@ -171,10 +188,17 @@ USERLAND_LDFLAGS += $(LIBCAP_NG_LDFLAGS)
 # Add RT_LDFLAGS for glibc < 2.17
 USERLAND_LDFLAGS += $(RT_LDFLAGS)
 
-ifeq ($(USE_BSDKAME),true)
-OBJS += kernel_bsd.o
-else
-OBJS += kernel_linux.o
+# interface detection code
+OBJS += iface.o
+OBJS += iface_udp.o
+OBJS += iface_tcp.o
+OBJS += kernel_iface.o
+# implement kernel_iface.h
+ifneq ($(LINUX_VARIANT),)
+OBJS += kernel_iface_linux.o
+endif
+ifneq ($(BSD_VARIANT),)
+OBJS += kernel_iface_bsd.o
 endif
 
 ifneq ($(LD_LIBRARY_PATH),)
@@ -202,9 +226,6 @@ OBJS += orient.o
 OBJS += server.o
 OBJS += server_fork.o
 OBJS += server_pool.o
-OBJS += iface.o
-OBJS += iface_udp.o
-OBJS += iface_tcp.o
 OBJS += hash_table.o list_entry.o
 OBJS += timer.o
 OBJS += host_pair.o ikev2_host_pair.o
@@ -223,17 +244,16 @@ endif
 OBJS += ikev2.o ikev2_parent.o ikev2_child.o
 OBJS += ikev2_proposals.o
 OBJS += ikev2_states.o
-OBJS += ikev2_ecdsa.o ikev2_rsa.o ikev2_psk.o ikev2_ppk.o ikev2_crypto.o
+OBJS += ikev2_rsa.o ikev2_psk.o ikev2_ppk.o ikev2_crypto.o
 OBJS += ikev2_redirect.o
 OBJS += cert_decode_helper.o
-OBJS += kernel.o
-OBJS += kernel_ops.o
 OBJS += rcv_whack.o pluto_stats.o
 OBJS += demux.o msgdigest.o keys.o
 OBJS += crypt_ke.o crypt_dh.o
 OBJS += crypt_dh_v2.o
 OBJS += rnd.o
-OBJS += vendor.o
+OBJS += ikev1_vendorid.o
+OBJS += ikev2_vendorid.o
 OBJS += nat_traversal.o
 OBJS += ikev2_nat.o
 OBJS += virtual_ip.o

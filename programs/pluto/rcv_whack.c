@@ -169,24 +169,6 @@ static void whack_impair_action(enum impair_action impairment_action,
 		submit_v2_liveness_exchange(ike, st->st_serialno);
 		break;
 	}
-	case CALL_INITIATE_v2_DELETE:
-	{
-		struct state *st = find_impaired_state(biased_value, logger);
-		if (st == NULL) {
-			/* already logged */
-			return;
-		}
-		/* will log */
-		struct ike_sa *ike = ike_sa(st, HERE);
-		if (ike == NULL) {
-			/* already logged */
-			return;
-		}
-		struct child_sa *child = IS_CHILD_SA(st) ? pexpect_child_sa(st) : NULL;
-		merge_loggers(st, background, logger);
-		submit_v2_delete_exchange(ike, child);
-		break;
-	}
 	case CALL_SEND_KEEPALIVE:
 	{
 		struct state *st = find_impaired_state(biased_value, logger);
@@ -553,33 +535,27 @@ static void whack_process(const struct whack_message *const m, struct show *s)
 
 	if (m->whack_deletestate) {
 		dbg_whack(s, "start: deletestate #%lu", m->whack_deletestateno);
-		struct state *st =
-			state_by_serialno(m->whack_deletestateno);
+		struct state *st = state_by_serialno(m->whack_deletestateno);
 
 		if (st == NULL) {
 			llog(RC_UNKNOWN_NAME, logger, "no state #%lu to delete",
 			     m->whack_deletestateno);
 		} else {
-			/* XXX: something better? */
-			fd_delref(&st->st_logger->global_whackfd);
-			st->st_logger->global_whackfd = fd_addref(whackfd);
-			log_state(LOG_STREAM/*not-whack*/, st,
-				  "received whack to delete %s state #%lu %s",
-				  enum_name(&ike_version_names, st->st_ike_version),
-				  st->st_serialno,
-				  st->st_state->name);
+			merge_loggers(st, m->whack_async/*background*/, logger);
+			llog(LOG_STREAM/*not-whack*/, st->st_logger,
+			     "received whack to delete %s state #%lu %s",
+			     st->st_connection->config->ike_info->version_name,
+			     st->st_serialno, st->st_state->name);
 
-			if ((st->st_ike_version == IKEv2) && !IS_CHILD_SA(st)) {
-				log_state(LOG_STREAM/*not-whack*/, st,
-					  "Also deleting any corresponding CHILD_SAs");
-				struct ike_sa *ike = pexpect_ike_sa(st);
-				delete_ike_family(&ike, PROBABLY_SEND_DELETE);
-				st = NULL;
-				/* note: no md->st to clear */
-			} else {
+			switch (st->st_ike_version) {
+			case IKEv1:
 				delete_state(st);
 				st = NULL;
-				/* note: no md->st to clear */
+				break;
+			case IKEv2:
+				submit_v2_delete_exchange(ike_sa(st, HERE),
+							  IS_CHILD_SA(st) ? pexpect_child_sa(st) : NULL);
+				break;
 			}
 		}
 		dbg_whack(s, "stop: deletestate #%lu", m->whack_deletestateno);
@@ -988,9 +964,6 @@ static void whack_process(const struct whack_message *const m, struct show *s)
 	/* luckly last !?! */
 	if (m->whack_shutdown) {
 		dbg_whack(s, "start: shutdown");
-		if (m->whack_leave_state) {
-			llog(DEBUG_STREAM|RC_LOG, logger, "shutting down, leavings state");
-		}
 		shutdown_pluto(logger, m->whack_leave_state ? PLUTO_EXIT_LEAVE_STATE : PLUTO_EXIT_OK);
 		dbg_whack(s, "stop: shutdown");
 	}

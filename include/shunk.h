@@ -22,6 +22,7 @@
 
 #include "hunk.h"
 #include "err.h"
+#include "where.h"
 
 /*
  * Think of shunk_t and chunk_t as opposite solutions to the same
@@ -88,6 +89,9 @@ shunk_t shunk_slice(shunk_t s, size_t start, size_t stop);
  */
 shunk_t shunk_token(shunk_t *input, char *delim, const char *delims);
 
+/* only the shunk_t** pointer needs freeing */
+shunk_t *clone_shunk_tokens(shunk_t input, const char *delim, where_t here);
+
 /*
  * Return the sequence of characters in ACCEPT, update INPUT.
  *
@@ -105,16 +109,19 @@ shunk_t shunk_token(shunk_t *input, char *delim, const char *delims);
 shunk_t shunk_span(shunk_t *input, const char *accept);
 
 /*
- * shunk version of compare functions (or at least libreswan's
- * versions).
+ * shunk version of functions that gobble up the start of a string (or
+ * at least libreswan's versions).
  *
- * (Confusingly and just like POSIX, *case* ignores case).
+ * Confusingly and just like POSIX, the *case*() variant ignores case.
  *
  * Just like a NULL and EMPTY ("") string, a NULL (uninitialized) and
  * EMPTY (pointing somewhere but no bytes) are considered different.
  */
 
+bool shunk_eat(shunk_t *lhs, shunk_t rhs);
 bool shunk_caseeat(shunk_t *lhs, shunk_t rhs);
+
+bool shunk_streat(shunk_t *lhs, const char *string);
 bool shunk_strcaseeat(shunk_t *lhs, const char *string);
 
 /*

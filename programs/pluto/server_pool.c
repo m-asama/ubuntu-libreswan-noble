@@ -292,7 +292,7 @@ static void inline_worker(const char *story UNUSED, struct state *unused_st UNUS
  *
  * Return values:
  *
- *	STF_FAIL: failure; message already logged.
+ *	STF_FAIL_v1N: failure; message already logged.
  *		STF not called.
  *
  *	STF_SUSPEND: computation queued for later completion.
@@ -361,8 +361,10 @@ void submit_task(const struct logger *logger,
 		/*
 		 * XXX: Danger:
 		 *
-		 * Clearing retransmits here is wrong, for instance
-		 * when crypto is being run in the background.
+		 * Clearing retransmits here is wrong, for instance:
+		 * crypto is being run in the background; crypto is
+		 * for the responder (IKEv2 retransmits are by the
+		 * initiator); the message may be dropped.
 		 */
 		delete_event(st);
 		clear_retransmits(st);
@@ -423,7 +425,7 @@ static stf_status handle_helper_answer(struct state *st,
 		status = STF_SKIP_COMPLETE_STATE_TRANSITION;
 	} else if (st == NULL) {
 		/* oops, the state disappeared! */
-		pexpect_fail(job->logger, HERE, PRI_JOB": state disappeared!", pri_job(job));
+		llog_pexpect(job->logger, HERE, PRI_JOB": state disappeared!", pri_job(job));
 		status = STF_SKIP_COMPLETE_STATE_TRANSITION;
 	} else {
 		dbg(PRI_JOB": calling state's callback function", pri_job(job));
@@ -598,14 +600,16 @@ void stop_server_helpers(void (*server_helpers_stopped_cb)(void))
 	}
 }
 
-void free_server_helper_jobs(void)
+void free_server_helper_jobs(struct logger *logger)
 {
-	passert(helper_threads_started == helper_threads_stopped); /* all stopped */
-	passert(helper_threads == NULL);
-
-	struct job *job = NULL;
-	FOR_EACH_LIST_ENTRY_OLD2NEW(&backlog, job) {
-		remove_list_entry(&job->backlog);
-		free_job(&job);
+	if (helper_threads_started == helper_threads_stopped) {
+		passert(helper_threads == NULL);
+		struct job *job = NULL;
+		FOR_EACH_LIST_ENTRY_OLD2NEW(&backlog, job) {
+			remove_list_entry(&job->backlog);
+			free_job(&job);
+		}
+	} else {
+		llog(RC_LOG, logger, "WARNING: helper threads still running");
 	}
 }

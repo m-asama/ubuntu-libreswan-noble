@@ -118,9 +118,9 @@ struct impair {
 	bool force_fips;
 	bool send_key_size_check;
 	bool send_bogus_dcookie;
-	bool omit_hash_notify_request;
-	bool ignore_hash_notify_request;
-	bool ignore_hash_notify_response;
+
+	bool childless_ikev2_supported;
+
 	enum impair_v2_transform v2_proposal_integ;
 	enum impair_v2_transform v2_proposal_dh;
 	unsigned ikev2_add_ike_transform;
@@ -149,6 +149,11 @@ struct impair {
 	unsigned add_unknown_v2_payload_to;
 	unsigned add_unknown_v2_payload_to_sk;
 	bool unknown_v2_payload_critical;
+
+	unsigned force_v2_auth_method;
+
+	bool ignore_v2N_SIGNATURE_HASH_ALGORITHMS;
+	bool omit_v2N_SIGNATURE_HASH_ALGORITHMS;
 
 	bool omit_v2_ike_auth_child;
 	bool ignore_v2_ike_auth_child;
@@ -183,7 +188,6 @@ enum impair_status parse_impair(const char *optarg, struct whack_impair *whack_i
 
 enum impair_action {
 	CALL_IMPAIR_UPDATE,
-	CALL_INITIATE_v2_DELETE,
 	CALL_INITIATE_v2_LIVENESS,
 	CALL_SEND_KEEPALIVE,
 	CALL_GLOBAL_EVENT_HANDLER,

@@ -49,9 +49,18 @@
 #include "packet.h"     /* for pb_stream in nat_traversal.h */
 #include "nat_traversal.h"
 #include "kernel_alg.h"
-#include "kernel_sadb.h"
 #include "iface.h"
 #include "ip_sockaddr.h"
+#include "rnd.h"
+
+static void bsdkame_algregister(int satype, int supp_exttype,
+				struct sadb_alg *alg);
+
+/*
+ * Multiplier for converting .sadb_msg_len (in 64-bit words) to
+ * size_t.
+ */
+#define KERNEL_SADB_WORD_SIZE (64/8)
 
 int pfkeyfd = NULL_FD;
 unsigned int pfkey_seq = 1;
@@ -64,6 +73,72 @@ typedef struct pfkey_item {
 } pfkey_item;
 
 TAILQ_HEAD(, pfkey_item) pfkey_iq;
+
+/* used by kernel_netlink.c and kernel_bsdkame.c */
+static void kernel_add_sadb_alg(int satype, int exttype, const struct sadb_alg *sadb_alg)
+{
+	uint8_t alg_id = sadb_alg->sadb_alg_id;
+
+	const struct encrypt_desc *encrypt = NULL;
+	const struct integ_desc *integ = NULL;
+	bool combo_ok = false;
+	switch (exttype) {
+	case SADB_EXT_SUPPORTED_ENCRYPT:
+		switch (satype) {
+		case SADB_SATYPE_ESP:
+			encrypt = encrypt_desc_by_sadb_ealg_id(alg_id);
+			combo_ok = true;
+			break;
+		}
+		break;
+	case SADB_EXT_SUPPORTED_AUTH:
+		switch (satype) {
+		case SADB_SATYPE_ESP:
+		case SADB_SATYPE_AH:
+			integ = integ_desc_by_sadb_aalg_id(alg_id);
+			combo_ok = true;
+			break;
+		}
+		break;
+	}
+
+	if (DBGP(DBG_BASE)) {
+		JAMBUF(buf) {
+			jam_string(buf, __func__);
+			jam_string(buf, ":");
+			jam(buf, " satype=%d(%s)", satype,
+			    satype == SADB_SATYPE_ESP ? "SADB_SATYPE_ESP"
+			    : satype == SADB_SATYPE_AH ? "SADB_SATYPE_AH"
+			    : "SADB_SATYPE_???");
+			jam(buf, " exttype=%d(%s)", exttype,
+			    exttype == SADB_EXT_SUPPORTED_AUTH ? "SADB_EXT_SUPPORTED_AUTH"
+			    : exttype == SADB_EXT_SUPPORTED_ENCRYPT ? "SADB_EXT_SUPPORTED_ENCRYPT"
+			    : "SADB_EXT_SUPPORTED_???");
+			DBG_log(" alg_id=%d(%s)", alg_id,
+				integ != NULL ? integ->common.fqn
+				: encrypt != NULL ? encrypt->common.fqn
+				: "???");
+			jam(buf, " alg_ivlen=%d, alg_minbits=%d, alg_maxbits=%d",
+			    sadb_alg->sadb_alg_ivlen,
+			    sadb_alg->sadb_alg_minbits,
+			    sadb_alg->sadb_alg_maxbits);
+			if (integ == NULL && encrypt == NULL) {
+				jam_string(buf, ", not supported");
+			}
+			if (!combo_ok) {
+				jam_string(buf, ", invalid combo");
+			}
+			jambuf_to_logger(buf, &global_logger, DEBUG_STREAM);
+		}
+	}
+
+	if (encrypt != NULL) {
+		kernel_encrypt_add(encrypt);
+	}
+	if (integ != NULL) {
+		kernel_integ_add(integ);
+	}
+}
 
 static void bsdkame_init_pfkey(struct logger *logger)
 {
@@ -85,54 +160,19 @@ static void bsdkame_init_pfkey(struct logger *logger)
 		fatal_errno(PLUTO_EXIT_KERNEL_FAIL, logger, errno,
 			    "pfkey probe failed");
 	}
-}
 
-static void bsdkame_process_raw_ifaces(struct raw_iface *rifaces,
-				       struct logger *logger)
-{
-	struct raw_iface *ifp;
+	DBG_log("pfkey_register AH");
+	pfkey_send_register(pfkeyfd, SADB_SATYPE_AH);
+	pfkey_recv_register(pfkeyfd);
 
-	/*
-	 * There are no virtual interfaces, so all interfaces are valid
-	 */
-	for (ifp = rifaces; ifp != NULL; ifp = ifp->next) {
-		bool after = false; /* has vfp passed ifp on the list? */
-		bool bad = false;
-		struct raw_iface *vfp;
+	DBG_log("pfkey_register ESP");
+	pfkey_send_register(pfkeyfd, SADB_SATYPE_ESP);
+	pfkey_recv_register(pfkeyfd);
 
-		for (vfp = rifaces; vfp != NULL; vfp = vfp->next) {
-			if (vfp == ifp) {
-				after = true;
-			} else if (sameaddr(&ifp->addr, &vfp->addr)) {
-				if (after) {
-					ipstr_buf b;
+	pfkey_send_register(pfkeyfd, SADB_X_SATYPE_IPCOMP);
+	pfkey_recv_register(pfkeyfd);
 
-					llog(RC_LOG_SERIOUS, logger,
-					            "IP interfaces %s and %s share address %s!",
-					       ifp->name, vfp->name,
-					       ipstr(&ifp->addr, &b));
-				}
-				bad = true;
-			}
-		}
-
-		if (bad)
-			continue;
-
-		/*
-		 * We've got all we need; see if this is a new thing:
-		 * search old interfaces list.
-		 */
-		add_or_keep_iface_dev(ifp, logger);
-	}
-
-	/* delete the raw interfaces list */
-	while (rifaces != NULL) {
-		struct raw_iface *t = rifaces;
-
-		rifaces = t->next;
-		pfree(t);
-	}
+	foreach_supported_alg(bsdkame_algregister);
 }
 
 static void bsdkame_algregister(int satype, int supp_exttype,
@@ -167,29 +207,11 @@ static void bsdkame_algregister(int satype, int supp_exttype,
 		    alg->sadb_alg_ivlen,
 		    alg->sadb_alg_minbits,
 		    alg->sadb_alg_maxbits);
-		can_do_IPcomp = true;
 		break;
 
 	default:
 		break;
 	}
-}
-
-static void bsdkame_pfkey_register(void)
-{
-	DBG_log("pfkey_register AH");
-	pfkey_send_register(pfkeyfd, SADB_SATYPE_AH);
-	pfkey_recv_register(pfkeyfd);
-
-	DBG_log("pfkey_register ESP");
-	pfkey_send_register(pfkeyfd, SADB_SATYPE_ESP);
-	pfkey_recv_register(pfkeyfd);
-
-	can_do_IPcomp = false; /* It can probably do it - we just need to check out how */
-	pfkey_send_register(pfkeyfd, SADB_X_SATYPE_IPCOMP);
-	pfkey_recv_register(pfkeyfd);
-
-	foreach_supported_alg(bsdkame_algregister);
 }
 
 static void bsdkame_pfkey_register_response(struct sadb_msg *msg)
@@ -246,7 +268,7 @@ static void bsdkame_process_msg(int i UNUSED, struct logger *unused_logger UNUSE
 	free(reply);	/* was malloced by pfkey_recv() */
 }
 
-static void bsdkame_consume_pfkey(int pfkeyfd, unsigned int pfkey_seq)
+static void bsdkame_consume_pfkey(int pfkeyfd, unsigned int pfkey_seq, struct logger *logger)
 {
 	struct sadb_msg *reply = pfkey_recv(pfkeyfd);
 
@@ -259,6 +281,11 @@ static void bsdkame_consume_pfkey(int pfkeyfd, unsigned int pfkey_seq)
 
 		reply = pfkey_recv(pfkeyfd);
 	}
+
+	if (reply != NULL && reply->sadb_msg_errno != 0) {
+		llog_errno(DEBUG_STREAM, logger, reply->sadb_msg_errno,
+			   "pfkey result");
+	}
 }
 
 /*
@@ -266,15 +293,15 @@ static void bsdkame_consume_pfkey(int pfkeyfd, unsigned int pfkey_seq)
  * that is already setup.
  */
 static bool bsdkame_raw_policy(enum kernel_policy_op sadb_op,
-			       enum what_about_inbound what_about_inbound UNUSED,
+			       enum expect_kernel_policy what_about_inbound UNUSED,
 			       const ip_selector *src_client,
 			       const ip_selector *dst_client,
 			       enum shunt_policy shunt_policy,
-			       const struct kernel_encap *encap,
+			       const struct kernel_policy *encap,
 			       deltatime_t use_lifetime UNUSED,
 			       uint32_t sa_priority UNUSED,
 			       const struct sa_marks *sa_marks UNUSED,
-			       const uint32_t xfrm_if_id UNUSED,
+			       const struct pluto_xfrmi *xfrmi UNUSED,
 			       const shunk_t policy_label UNUSED,
 			       struct logger *logger)
 {
@@ -302,11 +329,10 @@ static bool bsdkame_raw_policy(enum kernel_policy_op sadb_op,
 		 * We don't know how to implement %hold, but it is
 		 * okay.  When we need a hold, the kernel XFRM acquire
 		 * state will do the job (by dropping or holding the
-		 * packet) until this entry expires. See
-		 * /proc/sys/net/core/xfrm_acq_expires After
-		 * expiration, the underlying policy causing the
-		 * original acquire will fire again, dropping further
-		 * packets.
+		 * packet) until this entry expires.
+		 *
+		 * XXX: except this is BSD ...; same should hold true
+		 * with a different option?
 		 */
 		dbg("netlink_raw_policy: SHUNT_HOLD implemented as no-op");
 		return true; /* yes really */
@@ -332,13 +358,14 @@ static bool bsdkame_raw_policy(enum kernel_policy_op sadb_op,
 			 IPSEC_DIR_INBOUND : IPSEC_DIR_OUTBOUND);
 
 	/*
-	 * XXX: Hack: don't install an inbound spdb entry when tunnel
-	 * mode?
+	 * XXX: Hack: don't install an inbound spdb entry when
+	 * transport mode?
 	 */
 	if (dir == IPSEC_DIR_INBOUND &&
-	    encap != NULL && encap->mode == ENCAP_MODE_TRANSPORT) {
-		dbg("%s() ignoring inbound non-tunnel %s policy entry",
-		    __func__, encap->inner_proto->name);
+	    encap != NULL &&
+	    encap->mode == ENCAP_MODE_TRANSPORT) {
+		dbg("%s() ignoring inbound non-tunnel policy entry",
+		    __func__);
 		return true;
 	}
 
@@ -354,8 +381,8 @@ static bool bsdkame_raw_policy(enum kernel_policy_op sadb_op,
 	policylen = sizeof(*policy_struct);
 
 	if (policy == IPSEC_POLICY_IPSEC && encap != NULL) {
-		ip_sockaddr local_sa = sockaddr_from_address(encap->host.src);
-		ip_sockaddr remote_sa = sockaddr_from_address(encap->host.dst);
+		ip_sockaddr local_sa = sockaddr_from_address(encap->src.host);
+		ip_sockaddr remote_sa = sockaddr_from_address(encap->dst.host);
 
 		ir = (struct sadb_x_ipsecrequest *)&policy_struct[1];
 
@@ -365,7 +392,7 @@ static bool bsdkame_raw_policy(enum kernel_policy_op sadb_op,
 		ir->sadb_x_ipsecrequest_mode = (encap->mode == ENCAP_MODE_TUNNEL ? IPSEC_MODE_TUNNEL :
 						encap->mode == ENCAP_MODE_TRANSPORT ? IPSEC_MODE_TRANSPORT :
 						0);
-		ir->sadb_x_ipsecrequest_proto = encap->rule[0].proto;
+		ir->sadb_x_ipsecrequest_proto = encap->rule[1].proto;
 		dbg("%s() sadb mode %d proto %d",
 		    __func__, ir->sadb_x_ipsecrequest_mode, ir->sadb_x_ipsecrequest_proto);
 		ir->sadb_x_ipsecrequest_level = IPSEC_LEVEL_REQUIRE;
@@ -398,7 +425,7 @@ static bool bsdkame_raw_policy(enum kernel_policy_op sadb_op,
 				pfkey_seq);
 
 	dbg("consuming pfkey from %s", __func__);
-	bsdkame_consume_pfkey(pfkeyfd, pfkey_seq);
+	bsdkame_consume_pfkey(pfkeyfd, pfkey_seq, logger);
 
 	if (ret < 0) {
 		selector_buf s, d;
@@ -508,7 +535,7 @@ static bool bsdkame_add_sa(const struct kernel_sa *sa, bool replace,
 	ret = pfkey_send_add2(&add_args);
 #endif
 
-	bsdkame_consume_pfkey(pfkeyfd, pfkey_seq);
+	bsdkame_consume_pfkey(pfkeyfd, pfkey_seq, logger);
 
 	if (ret < 0) {
 		llog(RC_LOG, logger,
@@ -520,22 +547,57 @@ static bool bsdkame_add_sa(const struct kernel_sa *sa, bool replace,
 	return true;
 }
 
-static bool bsdkame_del_sa(const struct kernel_sa *sa UNUSED,
-				   struct logger *logger UNUSED)
+static ipsec_spi_t bsdkame_get_ipsec_spi(ipsec_spi_t avoid,
+					 const ip_address *src UNUSED,
+					 const ip_address *dst UNUSED,
+					 const struct ip_protocol *proto UNUSED,
+					 bool tunnel_mode UNUSED,
+					 reqid_t reqid UNUSED,
+					 uintmax_t min UNUSED, uintmax_t max UNUSED,
+					 const char *story UNUSED,
+					 struct logger *logger UNUSED)
 {
-	return true;
+	if (proto == &ip_protocol_ipcomp) {
+
+		static cpi_t first_busy_cpi = 0;
+		static cpi_t latest_cpi = 0;
+
+		while (!(IPCOMP_FIRST_NEGOTIATED <= first_busy_cpi &&
+			 first_busy_cpi < IPCOMP_LAST_NEGOTIATED)) {
+			get_rnd_bytes((uint8_t *)&first_busy_cpi,
+				      sizeof(first_busy_cpi));
+			latest_cpi = first_busy_cpi;
+		}
+
+		latest_cpi++;
+
+		if (latest_cpi == first_busy_cpi)
+			find_my_cpi_gap(&latest_cpi, &first_busy_cpi);
+
+		if (latest_cpi > IPCOMP_LAST_NEGOTIATED)
+			latest_cpi = IPCOMP_FIRST_NEGOTIATED;
+
+		return htonl((ipsec_spi_t)latest_cpi);
+
+	} else {
+		ipsec_spi_t network_spi;
+		static ipsec_spi_t host_spi; /* host order, so not returned directly! */
+		do {
+			get_rnd_bytes(&host_spi, sizeof(host_spi));
+			network_spi = htonl(host_spi);
+		} while (host_spi < IPSEC_DOI_SPI_OUR_MIN || network_spi == avoid);
+		return network_spi;
+	}
 }
 
-/* Check if there was traffic on given SA during the last idle_max
- * seconds. If TRUE, the SA was idle and DPD exchange should be performed.
- * If FALSE, DPD is not necessary. We also return TRUE for errors, as they
- * could mean that the SA is broken and needs to be replace anyway.
- */
-static bool bsdkame_was_eroute_idle(struct state *st UNUSED,
-				    deltatime_t idle_max UNUSED)
+static bool bsdkame_del_ipsec_spi(ipsec_spi_t spi UNUSED,
+				  const struct ip_protocol *proto UNUSED,
+				  const ip_address *src_address UNUSED,
+				  const ip_address *dst_address UNUSED,
+				  const char *story UNUSED,
+				  struct logger *logger UNUSED)
 {
-	passert(false);
-	return false;
+	return true;
 }
 
 static bool bsdkame_except_socket(int socketfd, int family, struct logger *logger)
@@ -578,36 +640,26 @@ static bool bsdkame_except_socket(int socketfd, int family, struct logger *logge
 	return true;
 }
 
-static bool bsdkame_detect_offload(const struct raw_iface *ifp UNUSED,
-				   struct logger *logger UNUSED)
-{
-	dbg("%s: nothing to do", __func__);
-	return false;
-}
-
-static const char *bsdkame_aliases[] = { "bsd", "kame", NULL, };
+static const char *bsdkame_protostack_names[] = { "bsdkame", "bsd", "kame", NULL, };
 
 const struct kernel_ops bsdkame_kernel_ops = {
-	.kern_name = "bsdkame",
-	.aliases = bsdkame_aliases,
+	.protostack_names = bsdkame_protostack_names,
+	.interface_name = "BSD Kame",
+	.updown_name = "bsd",
 	.async_fdp = &pfkeyfd,
 	.replay_window = 64,
 	.esn_supported = false,
-	.pfkey_register = bsdkame_pfkey_register,
 	.process_queue = bsdkame_dequeue,
 	.process_msg = bsdkame_process_msg,
 	.raw_policy = bsdkame_raw_policy,
 	.add_sa = bsdkame_add_sa,
 	.grp_sa = NULL,
-	.del_sa = bsdkame_del_sa,
-	.get_spi = NULL,
-	.eroute_idle = bsdkame_was_eroute_idle,
+	.del_ipsec_spi = bsdkame_del_ipsec_spi,
+	.get_ipsec_spi = bsdkame_get_ipsec_spi,
 	.init = bsdkame_init_pfkey,
 	.shutdown = NULL,
 	.exceptsocket = bsdkame_except_socket,
-	.process_raw_ifaces = bsdkame_process_raw_ifaces,
 	.overlap_supported = false,
 	.sha2_truncbug_support = false,
 	.v6holes = NULL,
-	.detect_offload = bsdkame_detect_offload,
 };

@@ -52,41 +52,25 @@ static void swap_ends(struct connection *c)
 {
 	struct spd_route *sr = &c->spd;
 
+	/*
+	 * This swaps the SPD content, not pointers.
+	 */
 	struct end this = sr->this;
 	sr->this = sr->that;
 	sr->that = this;
 
-	const struct config_end *local = c->local;
-	c->local = c->remote;
-	c->remote = local;
-
 	/*
-	 * In case of asymmetric auth c->policy contains left.authby.
-	 * This magic will help responder to find connection during INIT.
+	 * ... which means the SPD pointers into the above also need
+	 * updating as their target moved; ulgh!
 	 */
-	if (sr->this.host->config->authby != sr->that.host->config->authby)
-	{
-		c->policy &= ~POLICY_ID_AUTH_MASK;
-		switch (sr->this.host->config->authby) {
-		case AUTHBY_PSK:
-			c->policy |= POLICY_PSK;
-			break;
-		case AUTHBY_RSASIG:
-			c->policy |= POLICY_RSASIG;
-			break;
-		case AUTHBY_ECDSA:
-			c->policy |= POLICY_ECDSA;
-			break;
-		case AUTHBY_NULL:
-			c->policy |= POLICY_AUTH_NULL;
-			break;
-		case AUTHBY_NEVER:
-			/* nothing to add */
-			break;
-		default:
-			bad_case(sr->this.host->config->authby);
-		}
-	}
+	c->local->client.spd = &c->spd.this;
+	c->remote->client.spd = &c->spd.that;
+
+	/* This is all that should be needed; getting there slowly */
+	struct connection_end *tmp = c->local;
+	c->local = c->remote;
+	c->remote = tmp;
+
 	/* re-compute the base policy priority using the swapped left/right */
 	set_policy_prio(c);
 	/* rehash end dependent hashes */
@@ -98,13 +82,13 @@ static void swap_ends(struct connection *c)
 
 static bool orient_new_iface_endpoint(struct connection *c, struct end *end)
 {
-	if (end->host->config->ikeport == 0) {
+	if (end->config->host.ikeport == 0) {
 		return false;
 	}
-	if (address_is_unset(&end->host_addr)) {
+	if (address_is_unset(&end->host->addr)) {
 		return false;
 	}
-	struct iface_dev *dev = find_iface_dev_by_address(&end->host_addr);
+	struct iface_dev *dev = find_iface_dev_by_address(&end->host->addr);
 	if (dev == NULL) {
 		return false;
 	}
@@ -130,7 +114,7 @@ static bool orient_new_iface_endpoint(struct connection *c, struct end *end)
 	case IKE_TCP_NO:
 		if (pluto_listen_udp) {
 			ifp = bind_iface_endpoint(dev, &udp_iface_io,
-						  ip_hport(end->host->config->ikeport),
+						  ip_hport(end->config->host.ikeport),
 						  esp_encapsulation_enabled,
 						  float_nat_initiator,
 						  c->logger);
@@ -140,10 +124,11 @@ static bool orient_new_iface_endpoint(struct connection *c, struct end *end)
 			}
 		}
 		break;
+
 	case IKE_TCP_ONLY:
 		if (pluto_listen_tcp) {
 			ifp = bind_iface_endpoint(dev, &iketcp_iface_io,
-						  ip_hport(end->host->config->ikeport),
+						  ip_hport(end->config->host.ikeport),
 						  esp_encapsulation_enabled,
 						  float_nat_initiator,
 						  c->logger);
@@ -153,16 +138,20 @@ static bool orient_new_iface_endpoint(struct connection *c, struct end *end)
 			}
 		}
 		break;
+
 	case IKE_TCP_FALLBACK:
 		return false;
+
+	default:
+		bad_case(c->iketcp);
 	}
 
-	/* already logged */
-	pexpect(ifp != NULL);
-	pexpect(c->interface == NULL);
-	c->interface = iface_endpoint_addref(ifp); /* from bind */
-	if (listening) {
-		listen_on_iface_endpoint(ifp, c->logger);
+	pexpect(c->interface == NULL);	/* no leak */
+	if (ifp != NULL) {
+		c->interface = iface_endpoint_addref(ifp); /* from bind */
+		if (listening) {
+			listen_on_iface_endpoint(ifp, c->logger);
+		}
 	}
 	return true;
 }
@@ -171,7 +160,7 @@ static bool end_matches_iface_endpoint(const struct end *end,
 				       const struct end *other_end,
 				       const struct iface_endpoint *ifp)
 {
-	ip_address host_addr = end->host_addr;
+	ip_address host_addr = end->host->addr;
 	if (!address_is_specified(host_addr)) {
 		/* %any, unknown, or unset */
 		return false;
@@ -187,6 +176,19 @@ static bool end_matches_iface_endpoint(const struct end *end,
 	return endpoint_eq_endpoint(host_end, ifp->local_endpoint);
 }
 
+static void DBG_orient_end(const char *thisthat, struct end *end, struct end *other_end)
+{
+	address_buf ab;
+	enum_buf enb;
+	DBG_log("  %s(%s) host type=%s address=%s port="PRI_HPORT" ikeport=%d encap=%s",
+		end->config->leftright, thisthat,
+		str_enum_short(&keyword_host_names, end->config->host.type, &enb),
+		str_address(&end->host->addr, &ab),
+		pri_hport(end_host_port(end, other_end)),
+		end->config->host.ikeport,
+		bool_str(end->host->encap));
+}
+
 bool orient(struct connection *c, struct logger *logger)
 {
 	if (oriented(c)) {
@@ -194,17 +196,13 @@ bool orient(struct connection *c, struct logger *logger)
 		return true;
 	}
 
-	connection_buf cb;
-	dbg("orienting "PRI_CONNECTION, pri_connection(c, &cb));
-	address_buf ab;
-	dbg("  %s(THIS) host-address=%s host-port="PRI_HPORT" ikeport=%d encap=%s",
-	    c->spd.this.config->leftright, str_address(&c->spd.this.host_addr, &ab),
-	    pri_hport(end_host_port(&c->spd.this, &c->spd.that)),
-	    c->local->host.ikeport, bool_str(c->spd.this.host_encap));
-	dbg("  %s(THAT) host-address=%s host-port="PRI_HPORT" ikeport=%d encap=%s",
-	    c->spd.that.config->leftright, str_address(&c->spd.that.host_addr, &ab),
-	    pri_hport(end_host_port(&c->spd.that, &c->spd.this)),
-	    c->remote->host.ikeport, bool_str(c->spd.that.host_encap));
+	if (DBGP(DBG_BASE)) {
+		connection_buf cb;
+		DBG_log("orienting "PRI_CONNECTION, pri_connection(c, &cb));
+		DBG_orient_end("this", &c->spd.this, &c->spd.that);
+		DBG_orient_end("that", &c->spd.that, &c->spd.this);
+	}
+
 	set_policy_prio(c); /* for updates */
 
 	/*

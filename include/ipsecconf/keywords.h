@@ -30,6 +30,7 @@
 #define _KEYWORDS_H_
 
 #include <sys/queue.h>		/* for TAILQ_ENTRY() et.al. */
+#include <stdint.h>		/* for uintmax_t */
 
 #include "lset.h"
 
@@ -86,21 +87,21 @@ enum keyword_numeric_config_field {
 	KBF_PERPEERLOG,
 	KBF_XFRMLIFETIME,
 	KBF_CRL_STRICT,
-	KBF_CRL_CHECKINTERVAL,
+	KBF_CRL_CHECKINTERVAL_MS,
 	KBF_OCSP_STRICT,
 	KBF_OCSP_ENABLE,
 	KBF_OCSP_TIMEOUT,
 	KBF_OCSP_CACHE_SIZE,
-	KBF_OCSP_CACHE_MIN,
-	KBF_OCSP_CACHE_MAX,
+	KBF_OCSP_CACHE_MIN_AGE_MS,
+	KBF_OCSP_CACHE_MAX_AGE_MS,
 	KBF_OCSP_METHOD,
-	KBF_CURLTIMEOUT,
+	KBF_CURLTIMEOUT_MS,
 	KBF_SEEDBITS,
 	KBF_DROP_OPPO_NULL,
 	KBF_KEEPALIVE,
 	KBF_PLUTODEBUG,
 	KBF_NHELPERS,
-	KBF_SHUNTLIFETIME,
+	KBF_SHUNTLIFETIME_MS,
 	KBF_FORCEBUSY, 		/* obsoleted for KBF_DDOS_MODE */
 	KBF_DDOS_IKE_THRESHOLD,
 	KBF_MAX_HALFOPEN_IKE,
@@ -215,8 +216,8 @@ enum keyword_numeric_conn_field {
 	KNCF_TFCPAD,
 	KNCF_REQID,
 	KNCF_SEND_CA,
-	KNCF_DPDDELAY,
-	KNCF_DPDTIMEOUT,
+	KNCF_DPDDELAY_MS,
+	KNCF_DPDTIMEOUT_MS,
 	KNCF_METRIC,
 	KNCF_PHASE2,
 	KNCF_KEYEXCHANGE,
@@ -226,16 +227,16 @@ enum keyword_numeric_conn_field {
 	KNCF_MSDH_DOWNGRADE,
 	KNCF_SAN_ON_CERT,
 	KNCF_DNS_MATCH_ID,
-	KNCF_SALIFETIME,
+	KNCF_SALIFETIME_MS,
 	KNCF_REKEY,
 	KNCF_REAUTH,
-	KNCF_REKEYMARGIN,
+	KNCF_REKEYMARGIN_MS,
 	KNCF_REKEYFUZZ,
 	KNCF_COMPRESS,
 	KNCF_KEYINGTRIES,
 	KNCF_REPLAY_WINDOW,
-	KNCF_IKELIFETIME,
-	KNCF_RETRANSMIT_TIMEOUT,
+	KNCF_IKELIFETIME_MS,
+	KNCF_RETRANSMIT_TIMEOUT_MS,
 	KNCF_RETRANSMIT_INTERVAL_MS,
 	KNCF_AGGRMODE,
 	KNCF_MODECONFIGPULL,
@@ -298,6 +299,7 @@ enum keyword_valid {
 	kv_policy = LELEM(6),           /* is a policy affecting verb, processed specially */
 	kv_processed = LELEM(7),        /* is processed, do not output literal string */
 	kv_duplicateok = LELEM(8),      /* it is okay if also= items are duplicated */
+	kv_milliseconds = LELEM(9),	/* value already in milliseconds */
 };
 #define KV_CONTEXT_MASK (kv_config | kv_conn | kv_leftright)
 
@@ -381,14 +383,15 @@ struct keyword_def {
 	unsigned int validity;          /* has bits from enum keyword_valid (kv_*) */
 	enum keyword_type type;
 	unsigned int field;             /* one of keyword_*_field */
-	const struct keyword_enum_values *validenum;
+	const struct sparse_name *validenum;
 	const struct lmod_info *info;
 };
 
 struct keyword {
 	const struct keyword_def *keydef;
 	bool keyleft;
-	char               *string;
+	bool keyright;
+	char *string;
 };
 
 /* note: these lists are dynamic */
@@ -396,7 +399,7 @@ struct kw_list {
 	struct kw_list *next;
 	struct keyword keyword;
 	char *string;
-	unsigned int number;
+	uintmax_t number;
 };
 
 struct starter_comments {

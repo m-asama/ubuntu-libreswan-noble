@@ -737,7 +737,7 @@ const struct ip_protocol ip_protocols[256] = {
 		.ipproto = 107,
 		.reference = "[Bob_Braden]",
 	},
-	[COMP_IPPROTO] = {
+	[IPCOMP_IPPROTO] = {
 		.description = "IP Payload Compression Protocol",
 		.name = "IPComp",
 		.ipproto = 108,
@@ -1149,6 +1149,20 @@ enum_names ip_protocol_id_names = {
 	NULL, /* prefix */
 	NULL, /* next */
 };
+
+size_t jam_protocol(struct jambuf *buf, const struct ip_protocol *protocol)
+{
+	return jam_string(buf, str_protocol(protocol));
+}
+
+const char *str_protocol(const struct ip_protocol *protocol)
+{
+	if (protocol == NULL) {
+		return "<null-protocol>";
+	}
+
+	return protocol->name;
+}
 
 size_t jam_protocols(struct jambuf *buf, const ip_protocol *src, char sep, const ip_protocol *dst)
 {

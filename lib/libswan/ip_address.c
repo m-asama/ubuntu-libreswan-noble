@@ -123,6 +123,20 @@ size_t jam_address(struct jambuf *buf, const ip_address *address)
 	return afi->address.jam(buf, afi, &address->bytes);
 }
 
+size_t jam_address_wrapped(struct jambuf *buf, const ip_address *address)
+{
+	if (address_is_unset(address)) {
+		return jam_string(buf, "<unset-address>");
+	}
+
+	const struct ip_info *afi = address_type(address);
+	if (afi == NULL) {
+		return jam_string(buf, "<unknown-address>");
+	}
+
+	return afi->address.jam_wrapped(buf, afi, &address->bytes);
+}
+
 size_t jam_address_sensitive(struct jambuf *buf, const ip_address *address)
 {
 	if (!log_ip) {
@@ -174,6 +188,14 @@ const char *str_address(const ip_address *src,
 	return dst->buf;
 }
 
+const char *str_address_wrapped(const ip_address *src,
+				address_buf *dst)
+{
+	struct jambuf buf = ARRAY_AS_JAMBUF(dst->buf);
+	jam_address_wrapped(&buf, src);
+	return dst->buf;
+}
+
 const char *str_address_sensitive(const ip_address *src,
 				  address_buf *dst)
 {
@@ -198,18 +220,19 @@ bool address_is_unset(const ip_address *address)
 	return !address->is_set;
 }
 
+
 bool address_is_specified(const ip_address address)
 {
 	const struct ip_info *afi = address_type(&address);
 	if (afi == NULL) {
-		/* NULL+unset+unknown */
 		return false;
 	}
 
 	/* exclude any address */
-	if (address_eq_address(address, afi->address.any)) {
+	if (address_eq_address(address, afi->address.unspec)) {
 		return false;
 	}
+
 	return true;
 }
 
@@ -238,17 +261,6 @@ bool address_is_loopback(const ip_address address)
 	return address_eq_address(address, afi->address.loopback);
 }
 
-bool address_is_any(const ip_address address)
-{
-	const struct ip_info *afi = address_type(&address);
-	if (afi == NULL) {
-		/* NULL+unset+unknown */
-		return false;
-	}
-
-	return address_eq_address(address, afi->address.any);
-}
-
 void pexpect_address(const ip_address *a, where_t where)
 {
 	if (a == NULL) {
@@ -262,6 +274,6 @@ void pexpect_address(const ip_address *a, where_t where)
 
 	if (a->is_set == false ||
 	    a->version == 0) {
-		log_pexpect(where, "invalid address: "PRI_ADDRESS, pri_address(a));
+		llog_pexpect(&global_logger, where, "invalid address: "PRI_ADDRESS, pri_address(a));
 	}
 }

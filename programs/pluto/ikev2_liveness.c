@@ -40,15 +40,6 @@ static stf_status send_v2_liveness_request(struct ike_sa *ike,
 					   struct child_sa *child UNUSED,
 					   struct msg_digest *md UNUSED)
 {
-	/*
-	 * XXX: What does it mean to send a liveness probe for a CHILD
-	 * SA?  Since the packet contents are empty there's nothing
-	 * for the other end to identify which child this is for!
-	 *
-	 * XXX: See record 'n'_send for how screwed up all this is:
-	 * need to pass in the CHILD SA so that its liveness
-	 * timestamp (and not the IKE) gets updated.
-	 */
 	pstats_ike_dpd_sent++;
 	stf_status e = record_v2_informational_request("liveness probe informational request",
 						       ike, &ike->sa/*sender*/,
@@ -63,11 +54,13 @@ static void schedule_liveness(struct child_sa *child, deltatime_t time_since_las
 			      const char *reason)
 {
 	struct connection *c = child->sa.st_connection;
-	deltatime_t delay = c->dpd_delay;
-	/* reduce wait if contact was by some other means */
+	deltatime_t delay = c->config->dpd.delay;
+	/*
+	 * Wait DELAY from the time of the last contact; not NOW.
+	 * Which means DELAY is reduced.  But don't be too frequent.
+	 */
 	delay = deltatime_sub(delay, time_since_last_contact);
-	/* in case above screws up? */
-	delay = deltatime_max(c->dpd_delay, deltatime(MIN_LIVENESS));
+	delay = deltatime_max(delay, deltatime(MIN_LIVENESS));
 	LSWDBGP(DBG_BASE, buf) {
 		deltatime_buf db;
 		endpoint_buf remote_buf;
@@ -86,35 +79,76 @@ static void schedule_liveness(struct child_sa *child, deltatime_t time_since_las
 	event_schedule(EVENT_v2_LIVENESS, delay, &child->sa);
 }
 
-/* note: this mutates *st by calling get_sa_info */
+static bool recent_last_contact(struct child_sa *child, monotime_t now,
+				monotime_t last_contact,
+				const char *reason)
+{
+	/*
+	 * Convert the last contact into the time since last contact.
+	 * Add MIN_LIVENESS (probably 1) of fuzz so that anything
+	 * close to DELAY doesn't cause a re-schedule.
+	 */
+	deltatime_t time_since_last_contact = monotimediff(now, /*-*/ last_contact);
+	deltatime_t fuzz_since_last_contact = deltatime_add(time_since_last_contact,
+							    deltatime(MIN_LIVENESS));
+	if (deltatime_cmp(fuzz_since_last_contact, <, child->sa.st_connection->config->dpd.delay)) {
+		/*
+		 * Too little time has passed since the last contact
+		 * (i.e., too small); schedule a new liveness check.
+		 */
+		schedule_liveness(child, time_since_last_contact, reason);
+		return true;
+	}
+	return false;
+}
+
+/*
+ * The RFC (2.4.  State Synchronization and Connection Timeouts) as
+ * this to say:
+ *
+ *   To be a good network citizen, retransmission times MUST increase
+ *   exponentially to avoid flooding the network and making an
+ *   existing congestion situation worse.  If there has only been
+ *   outgoing traffic on all of the SAs associated with an IKE SA, it
+ *   is essential to confirm liveness of the other endpoint to avoid
+ *   black holes.  If no cryptographically protected messages have
+ *   been received on an IKE SA or any of its Child SAs recently, the
+ *   system needs to perform a liveness check in order to prevent
+ *   sending messages to a dead peer.  (This is sometimes called "dead
+ *   peer detection" or "DPD", although it is really detecting live
+ *   peers, not dead ones.)  Receipt of a fresh cryptographically
+ *   protected message on an IKE SA or any of its Child SAs ensures
+ *   liveness of the IKE SA and all of its Child SAs.
+ *
+ * However:
+ *
+ * Only checking incoming packets does not demonstrate liveness.  Just
+ * that half the channel is working.  All the incoming packets could
+ * be retransmits.
+ *
+ * note: this mutates *st by calling get_sa_bundle_info
+ */
+
 void liveness_check(struct state *st)
 {
+	monotime_t now = mononow();
+
 	passert(st->st_ike_version == IKEv2);
-	struct state *pst = state_by_serialno(st->st_clonedfrom);
-	if (pst == NULL) {
-		/*
-		 * When the retransmits timeout the IKE SA gets
-		 * deleted, but not the child.
-		 *
-		 * XXX: might need to tone this down.
-		 */
+	struct ike_sa *ike = ike_sa(st, HERE);
+	if (ike == NULL) {
+		/* already logged */
 		dbg("liveness: state #%lu has no IKE SA; deleting orphaned child",
 		    st->st_serialno);
 		event_delete(EVENT_SA_DISCARD, st);
 		event_schedule(EVENT_SA_DISCARD, deltatime(0), st);
 		return;
 	}
-	struct ike_sa *ike = pexpect_ike_sa(pst);
-
 	struct child_sa *child = pexpect_child_sa(st);
 	if (child == NULL) {
 		return;
 	}
+
 	struct connection *c = child->sa.st_connection;
-	struct v2_msgid_window *our = &ike->sa.st_v2_msgid_windows.initiator;
-	/* if nothing else this is when the state was created */
-	pexpect(!is_monotime_epoch(our->last_contact));
-	monotime_t now = mononow();
 
 	/*
 	 * If the child is lingering (replaced but not yet deleted),
@@ -127,71 +161,89 @@ void liveness_check(struct state *st)
 	}
 
 	/*
-	 * If there's been traffic flowing through the CHILD SA and it
-	 * was less than .dpd_delay ago then re-schedule the probe.
+	 * If the IKE SA is waiting for a response to it's last
+	 * request, reschedule the liveness probe.
 	 *
-	 * XXX: is this useful?  Liveness should be checking
+	 * If the exchange succeeds, there's been a round trip and
+	 * things are alive.
+	 *
+	 * If the exchange fails, liveness will be triggered.
+	 */
+	if (v2_msgid_request_outstanding(ike)) {
+		schedule_liveness(child, /*time-since-last-exchange*/deltatime(0),
+				  "request outstanding");
+		return;
+	}
+
+	/*
+	 * If the IKE SA has a request outstanding, reschedule the
+	 * liveness probe.
+	 *
+	 * For instance, the last exchange list finished, and the next
+	 * exchange is about to start.  If that exchange fails
+	 * liveness will be triggered.
+	 */
+	if (v2_msgid_request_pending(ike)) {
+		schedule_liveness(child, /*time-since-last-exchange*/deltatime(0),
+				  "request pending");
+		return;
+	}
+
+	/*
+	 * If this IKE SA recently completed an exchange, reschedule
+	 * the liveness probe.
+	 *
+	 * Since this end initiated the exchange and got a response, a
+	 * recent round-trip probe worked.
+	 */
+	struct v2_msgid_window *our = &ike->sa.st_v2_msgid_windows.initiator;
+	pexpect(!is_monotime_epoch(our->last_recv));
+	if (recent_last_contact(child, now, our->last_recv, "successful exchange")) {
+		return;
+	}
+
+	/*
+	 * If this IKE SA recently received a new message request from
+	 * the peer, reschedule the liveness probe.
+	 *
+	 * The arrival of a new message request #N can only happen
+	 * (ignoring mobike) once the peer has received our response
+	 * to the previous message request #N-1.
+	 *
+	 * The only issue is that while the PEER->US message was
+	 * recent, the US->PEER message could be ancient.  Not to
+	 * worry, the next liveness check will pick this up.  The
+	 * alternative is to save second-last-contact and use that.
+	 *
+	 * The more likely scenario is that the other end is
+	 * constantly sending liveness probes so this end can skip
+	 * them.
+	 */
+	struct v2_msgid_window *peer = &ike->sa.st_v2_msgid_windows.responder;
+	if (recent_last_contact(child, now, peer->last_recv, "peer contact")) {
+		return;
+	}
+
+	/*
+	 * If there's been recent traffic flowing in through the CHILD
+	 * SA and it was less than .dpd_delay ago then re-schedule the
+	 * probe.
+	 *
+	 * Per above, the RFC says:
+	 *
+	 *   If no cryptographically protected messages have been
+	 *   received on ... Child SAs recently,
+	 *
+	 * XXX: But is this useful?  Liveness should be checking
 	 * round-trip but this is just looking at incoming data -
 	 * outgoing data could lost and this traffic is all
 	 * re-transmit requests ...
-	 */
-	deltatime_t time_since_last_message;
-	if (get_sa_info(&child->sa, true, &time_since_last_message) &&
-	    /* time_since_last_message < .dpd_delay */
-	    deltatime_cmp(time_since_last_message, <, c->dpd_delay)) {
-		/*
-		 * Update .st_liveness_last, with the time of this
-		 * traffic (unless other traffic is more recent).
-		 */
-		monotime_t last_contact = monotime_sub(now, time_since_last_message);
-		if (monobefore(our->last_contact, last_contact)) {
-			monotime_buf m0, m1;
-			dbg("liveness: #%lu updating #%lu last contact from %s to %s (last IPsec traffic flow)",
-			    child->sa.st_serialno, ike->sa.st_serialno,
-			    str_monotime(our->last_contact, &m0),
-			    str_monotime(last_contact, &m1));
-			our->last_contact = last_contact;
+ 	 */
+	monotime_t last_inbound_message;
+	if (get_sa_bundle_info(&child->sa, /*inbound*/true, &last_inbound_message)) {
+		if (recent_last_contact(child, now, last_inbound_message, "recent IPsec traffic")) {
+			return;
 		}
-		/*
-		 * schedule in .dpd_delay seconds, but adjust for:
-		 * time since last traffic, and min liveness vis
-		 *
-		 * max(dpd_delay - time_since_last_message, * deltatime(MIN_LIVENESS))
-		 */
-		schedule_liveness(child, time_since_last_message, "recent IPsec traffic");
-		return;
-	}
-
-	/*
-	 * If there's already a message request outstanding assume it
-	 * will succeed - if it doesn't the entire family will be
-	 * killed.
-	 *
-	 * No probe is needed for another .dpd_delay seconds.
-	 */
-	if (v2_msgid_request_outstanding(ike)) {
-		schedule_liveness(child, deltatime(0), "request outstanding");
-		return;
-	}
-
-	/*
-	 * If there's an exchange pending; assume it will succeed (for
-	 * instance last exchange just finished, next exchange about
-	 * to start), reschedule the probe.
-	 */
-	if (v2_msgid_request_pending(ike)) {
-		schedule_liveness(child, deltatime(0), "request pending");
-		return;
-	}
-
-	/*
-	 * If was a successful exchange less than .dpd_delay ago,
-	 * reschedule the probe.
-	 */
-	deltatime_t time_since_last_contact = monotimediff(now, our->last_contact);
-	if (deltatime_cmp(time_since_last_contact, <, c->dpd_delay)) {
-		schedule_liveness(child, time_since_last_contact, "successful exchange");
-		return;
 	}
 
 	endpoint_buf remote_buf;
@@ -202,7 +254,8 @@ void liveness_check(struct state *st)
 	submit_v2_liveness_exchange(ike, child->sa.st_serialno);
 
 	/* in case above screws up? */
-	schedule_liveness(child, deltatime(0), "backup for liveness probe");
+	schedule_liveness(child, /*time-since-last-exchange*/deltatime(0),
+			  "backup for liveness probe");
 }
 
 /*
@@ -213,10 +266,11 @@ static const struct v2_state_transition v2_liveness_probe = {
 	.story = "liveness probe",
 	.state = STATE_V2_ESTABLISHED_IKE_SA,
 	.next_state = STATE_V2_ESTABLISHED_IKE_SA,
-	.send = MESSAGE_REQUEST,
+	.exchange = ISAKMP_v2_INFORMATIONAL,
+	.send_role = MESSAGE_REQUEST,
 	.processor = send_v2_liveness_request,
+	.llog_success = ldbg_v2_success,
 	.timeout_event =  EVENT_RETAIN,
-	.flags = SMF2_SUPPRESS_SUCCESS_LOG,
 };
 
 void submit_v2_liveness_exchange(struct ike_sa *ike, so_serial_t who_for)
@@ -231,7 +285,6 @@ void submit_v2_liveness_exchange(struct ike_sa *ike, so_serial_t who_for)
 		return;
 	}
 
-	v2_msgid_queue_initiator(ike, NULL, NULL,
-				 ISAKMP_v2_INFORMATIONAL,
-				 transition);
+	pexpect(transition->exchange == ISAKMP_v2_INFORMATIONAL);
+	v2_msgid_queue_initiator(ike, NULL, transition);
 }

@@ -13,7 +13,8 @@ extern enum_names netkey_sa_dir_names;
 #endif
 extern enum_names sd_action_names;
 extern enum_names stf_status_names;
-extern enum_names keyword_authby_names;
+extern enum_names keyword_auth_names;
+extern enum_names keyword_host_names;
 
 extern const enum_names debug_names;
 extern const enum_names debug_help;
@@ -36,9 +37,6 @@ extern enum_names auth_alg_names;
 extern enum_names oakley_lifetime_names;
 
 extern enum_names ike_version_names;
-extern enum_names ike_version_liveness_names;
-extern enum_names ike_version_ike_names;
-extern enum_names ike_version_child_names;
 
 extern enum_names version_names;
 extern enum_names doi_names;
@@ -66,10 +64,10 @@ extern enum_names oakley_enc_names;
 extern enum_names oakley_hash_names;
 extern enum_names oakley_auth_names;
 extern enum_names oakley_group_names;
-extern enum_names ikev1_notify_names;
+extern enum_names v1_notification_names;
 
 /* IKEv2 */
-extern enum_names ikev2_auth_names;
+extern enum_names ikev2_auth_method_names;
 extern enum_names ikev2_hash_algorithm_names;
 extern enum_names ikev2_proposal_protocol_id_names;	/* 1=IKE SA, 2=AH, 3=ESP */
 extern enum_names ikev2_delete_protocol_id_names;	/* 1=IKE SA, 2=AH, 3=ESP */
@@ -91,6 +89,9 @@ extern enum_names allow_global_redirect_names;
 
 extern enum_names dns_auth_level_names;
 
+extern enum_names eap_code_names;
+extern enum_names eap_type_names;
+
 /*
  * Attribute Type "constant" for Security Context
  *
@@ -105,7 +106,7 @@ extern uint16_t secctx_attr_type;
 
 extern enum_names natt_method_names;
 
-extern enum_names pkk_names;
+extern enum_names private_key_kind_names;
 extern enum_names ikev2_ppk_id_type_names;
 
 /* natt traversal types */

@@ -85,6 +85,10 @@ err_t ttoaddress_num(shunk_t src, const struct ip_info *type, ip_address *dst);
 /* if numeric lookup fails, try a DNS lookup */
 err_t ttoaddress_dns(shunk_t src, const struct ip_info *type, ip_address *dst);
 
+/* assumes list addresses in dotted / colon notation */
+err_t ttoaddress_list_num(shunk_t input, const char *delim,
+			  const struct ip_info *type, ip_address **output);
+
 /*
  * Convert an address to a string:
  *
@@ -100,6 +104,10 @@ typedef struct {
 
 size_t jam_address(struct jambuf *buf, const ip_address *src);
 const char *str_address(const ip_address *src, address_buf *dst);
+
+/* either N.N.N.N or [::] */
+size_t jam_address_wrapped(struct jambuf *buf, const ip_address *src);
+const char *str_address_wrapped(const ip_address *src, address_buf *dst);
 
 /*
  * sensitive: don't print address when !log_ip
@@ -142,10 +150,9 @@ extern const ip_address unset_address;
 bool address_is_unset(const ip_address *address);		/* handles NULL */
 const struct ip_info *address_type(const ip_address *address);	/* handles NULL */
 
-/* !unset && !any */
 bool address_is_specified(const ip_address address);
+
 bool address_is_loopback(const ip_address address);
-bool address_is_any(const ip_address address);
 
 /* are two is_set() addresses identical? */
 bool address_eq_address(const ip_address address, const ip_address another);
@@ -166,7 +173,6 @@ uint32_t ntohl_address(const ip_address *address);
  */
 
 /* misc. conversions and related */
-extern int addrtypeof(const ip_address *src);
 extern int masktocount(const ip_address *src);
 
 /* tests */

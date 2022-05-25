@@ -57,8 +57,8 @@ bool initiate_connection(struct connection *c, const char *remote_host, bool bac
 	bool ok;
 
 	/* If whack supplied a remote IP, fill it in if we can */
-	if (remote_host != NULL && (address_is_unset(&c->spd.that.host_addr) ||
-				    address_is_any(c->spd.that.host_addr))) {
+	if (remote_host != NULL &&
+	    !address_is_specified(c->remote->host.addr)) {
 		ip_address remote_ip;
 
 		ttoaddress_num(shunk1(remote_host), NULL/*UNSPEC*/, &remote_ip);
@@ -108,8 +108,8 @@ bool initiate_connection_2(struct connection *c,
 		ipstr_buf b;
 		llog(RC_ORIENT, c->logger,
 		     "we cannot identify ourselves with either end of this connection.  %s or %s are not usable",
-		     ipstr(&c->spd.this.host_addr, &a),
-		     ipstr(&c->spd.that.host_addr, &b));
+		     ipstr(&c->local->host.addr, &a),
+		     ipstr(&c->remote->host.addr, &b));
 		return false;
 	}
 
@@ -119,10 +119,11 @@ bool initiate_connection_2(struct connection *c,
 		return false;
 	}
 
-	if ((remote_host == NULL) && (c->kind != CK_PERMANENT) && !(c->policy & POLICY_IKEV2_ALLOW_NARROWING)) {
-		if (address_is_unset(&c->spd.that.host_addr) ||
-		    address_is_any(c->spd.that.host_addr)) {
-			if (c->dnshostname != NULL) {
+	if ((remote_host == NULL) &&
+	    (c->kind != CK_PERMANENT) &&
+	    !(c->policy & POLICY_IKEV2_ALLOW_NARROWING)) {
+		if (!address_is_specified(c->remote->host.addr)) {
+			if (c->config->dnshostname != NULL) {
 				esb_buf b;
 				llog(RC_NOPEERIP, c->logger,
 				     "cannot initiate connection without resolved dynamic peer IP address, will keep retrying (kind=%s)",
@@ -141,10 +142,9 @@ bool initiate_connection_2(struct connection *c,
 		}
 	}
 
-	if ((address_is_unset(&c->spd.that.host_addr) ||
-	     address_is_any(c->spd.that.host_addr)) &&
+	if (!address_is_specified(c->remote->host.addr) &&
 	    (c->policy & POLICY_IKEV2_ALLOW_NARROWING) ) {
-		if (c->dnshostname != NULL) {
+		if (c->config->dnshostname != NULL) {
 			esb_buf b;
 			llog(RC_NOPEERIP, c->logger,
 			     "cannot initiate connection without resolved dynamic peer IP address, will keep retrying (kind=%s, narrowing=%s)",
@@ -439,8 +439,8 @@ static bool same_host(const char *a_dnshostname, const ip_address *a_host_addr,
 static bool same_in_some_sense(const struct connection *a,
 			const struct connection *b)
 {
-	return same_host(a->dnshostname, &a->spd.that.host_addr,
-			b->dnshostname, &b->spd.that.host_addr);
+	return same_host(a->config->dnshostname, &a->remote->host.addr,
+			 b->config->dnshostname, &b->remote->host.addr);
 }
 
 void restart_connections_by_peer(struct connection *const c, struct logger *logger)
@@ -458,9 +458,9 @@ void restart_connections_by_peer(struct connection *const c, struct logger *logg
 	if (hp == NULL)
 		return;
 
-	char *dnshostname = clone_str(c->dnshostname, "dnshostname for restart");
+	char *dnshostname = clone_str(c->config->dnshostname, "dnshostname for restart");
 
-	ip_address host_addr = c->spd.that.host_addr;
+	ip_address host_addr = c->remote->host.addr;
 
 	struct connection *d;
 
@@ -468,7 +468,7 @@ void restart_connections_by_peer(struct connection *const c, struct logger *logg
 		struct connection *next = d->hp_next; /* copy before d is deleted, CK_INSTANCE */
 
 		if (same_host(dnshostname, &host_addr,
-			      d->dnshostname, &d->spd.that.host_addr)) {
+			      d->config->dnshostname, &d->remote->host.addr)) {
 			/* This might delete c if CK_INSTANCE */
 			/* ??? is there a chance hp becomes dangling? */
 			terminate_connections_by_name(d->name, /*quiet?*/false, logger);
@@ -481,7 +481,7 @@ void restart_connections_by_peer(struct connection *const c, struct logger *logg
 		update_host_pairs(c);
 		/* host_pair/host_addr changes with dynamic dns */
 		hp = c->host_pair;
-		host_addr = c->spd.that.host_addr;
+		host_addr = c->remote->host.addr;
 	}
 
 	if (c_kind == CK_INSTANCE && hp_next == NULL) {
@@ -490,7 +490,7 @@ void restart_connections_by_peer(struct connection *const c, struct logger *logg
 	} else {
 		for (d = hp->connections; d != NULL; d = d->hp_next) {
 			if (same_host(dnshostname, &host_addr,
-					d->dnshostname, &d->spd.that.host_addr))
+					d->config->dnshostname, &d->remote->host.addr))
 				initiate_connections_by_name(d->name, /*remote-host*/NULL,
 							     /*background?*/true, logger);
 		}
@@ -571,7 +571,8 @@ static void cannot_ondemand(lset_t rc_flags, struct find_oppo_bundle *b, const c
 		pexpect(b->failure_shunt != SHUNT_UNSET); /* set to something */
 		ip_selector src = packet_src_selector(b->packet);
 		ip_selector dst = packet_dst_selector(b->packet);
-		if (!raw_policy(KP_REPLACE_OUTBOUND, THIS_IS_NOT_INBOUND,
+		if (!raw_policy(KP_REPLACE_OUTBOUND,
+				EXPECT_KERNEL_POLICY_OK,
 				&src, &dst,
 				b->failure_shunt,
 				/*encap*/NULL/*no-policy-template*/,
@@ -708,8 +709,9 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 				  b->background, b->logger);
 
 		packet_buf pb;
+		enum_buf hab;
 		dbg("initiated on demand using security label and %s %s",
-		    (c->policy & POLICY_AUTH_NULL) ? "AUTH_NULL" : "RSASIG",
+		    str_enum_short(&keyword_auth_names, c->local->config->host.auth, &hab),
 		    str_packet(&b->packet, &pb));
 
 		return;
@@ -824,8 +826,9 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 				  b->background, b->logger);
 
 		packet_buf pb;
+		enum_buf hab;
 		dbg("initiated on demand using %s %s",
-		    (c->policy & POLICY_AUTH_NULL) ? "AUTH_NULL" : "RSASIG",
+		    str_enum_short(&keyword_auth_names, c->local->config->host.auth, &hab),
 		    str_packet(&b->packet, &pb));
 
 		return;
@@ -858,8 +861,7 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 
 	if (sr->routing == RT_ROUTED_PROSPECTIVE && eclipsable(sr)) {
 		dbg("route is eclipsed");
-		sr->routing = RT_ROUTED_ECLIPSED;
-		eclipse_count++;
+		set_spd_routing(sr, RT_ROUTED_ECLIPSED);
 	}
 
 	pexpect(c->kind == CK_TEMPLATE);
@@ -950,14 +952,16 @@ static void initiate_ondemand_body(struct find_oppo_bundle *b)
 	 * violation into raw_policy()?
 	 */
 
-	struct kernel_encap encap = proto_encap_transport_esp;
-	encap.host.src = packet_src_address(b->packet);
-	encap.host.dst = packet_dst_address(b->packet);
+	struct kernel_policy outbound_kernel_policy =
+		bare_kernel_policy(&local_shunt, &remote_shunt);
 
-	if (raw_policy(KP_ADD_OUTBOUND, THIS_IS_NOT_INBOUND,
-		       &local_shunt, &remote_shunt,
+	if (raw_policy(KP_ADD_OUTBOUND,
+		       EXPECT_KERNEL_POLICY_OK,
+		       &outbound_kernel_policy.src.client,
+		       &outbound_kernel_policy.dst.client,
 		       b->negotiation_shunt,
-		       /*encap*/&encap,
+		       (b->negotiation_shunt == SHUNT_PASS ? NULL :
+			&outbound_kernel_policy),
 		       deltatime(SHUNT_PATIENCE),
 		       calculate_sa_prio(c, LIN(POLICY_OPPORTUNISTIC, c->policy) ? true : false),
 		       NULL, 0 /* xfrm-if-id */,
@@ -1058,7 +1062,7 @@ static void connection_check_ddns1(struct connection *c, struct logger *logger)
 	const char *e;
 
 	/* this is the cheapest check, so do it first */
-	if (c->dnshostname == NULL)
+	if (c->config->dnshostname == NULL)
 		return;
 
 	/* should we let the caller get away with this? */
@@ -1071,33 +1075,34 @@ static void connection_check_ddns1(struct connection *c, struct logger *logger)
 	 * changed IP?  The connection might need to get its host_addr
 	 * updated.  Do we do that when terminating the conn?
 	 */
-	if (address_is_specified(c->spd.that.host_addr)) {
+	if (address_is_specified(c->remote->host.addr)) {
 		connection_buf cib;
 		dbg("pending ddns: connection "PRI_CONNECTION" has address",
 		    pri_connection(c, &cib));
 		return;
 	}
 
-	if (c->spd.that.config->protoport.has_port_wildcard ||
-	    (c->config->prospective_shunt == SHUNT_TRAP && c->spd.that.has_id_wildcards)) {
+	if (c->spd.that.config->client.protoport.has_port_wildcard ||
+	    (c->config->prospective_shunt == SHUNT_TRAP &&
+	     id_has_wildcards(&c->remote->host.id))) {
 		connection_buf cib;
 		dbg("pending ddns: connection "PRI_CONNECTION" with wildcard not started",
 		    pri_connection(c, &cib));
 		return;
 	}
 
-	e = ttoaddress_dns(shunk1(c->dnshostname), NULL/*UNSPEC*/, &new_addr);
+	e = ttoaddress_dns(shunk1(c->config->dnshostname), NULL/*UNSPEC*/, &new_addr);
 	if (e != NULL) {
 		connection_buf cib;
 		dbg("pending ddns: connection "PRI_CONNECTION" lookup of \"%s\" failed: %s",
-		    pri_connection(c, &cib), c->dnshostname, e);
+		    pri_connection(c, &cib), c->config->dnshostname, e);
 		return;
 	}
 
-	if (address_is_unset(&new_addr) || address_is_any(new_addr)) {
+	if (!address_is_specified(new_addr)) {
 		connection_buf cib;
 		dbg("pending ddns: connection "PRI_CONNECTION" still no address for \"%s\"",
-		    pri_connection(c, &cib), c->dnshostname);
+		    pri_connection(c, &cib), c->config->dnshostname);
 		return;
 	}
 
@@ -1116,7 +1121,7 @@ static void connection_check_ddns1(struct connection *c, struct logger *logger)
 	 * This cannot currently be reached.  If in the future we do,
 	 * don't do weird things
 	 */
-	if (sameaddr(&new_addr, &c->spd.that.host_addr)) {
+	if (sameaddr(&new_addr, &c->remote->host.addr)) {
 		connection_buf cib;
 		dbg("pending ddns: IP address unchanged for connection "PRI_CONNECTION"",
 		    pri_connection(c, &cib));
@@ -1140,10 +1145,10 @@ static void connection_check_ddns1(struct connection *c, struct logger *logger)
 
 	address_buf old, new;
 	dbg("pending ddns: updating IP address for %s from %s to %s",
-	    c->dnshostname,
-	    str_address_sensitive(&c->spd.that.host_addr, &old),
+	    c->config->dnshostname,
+	    str_address_sensitive(&c->remote->host.addr, &old),
 	    str_address_sensitive(&new_addr, &new));
-	c->spd.that.host_addr = new_addr;
+	c->remote->host.addr = new_addr;
 	update_ends_from_this_host_addr(&c->spd.that, &c->spd.this);
 
 	/*
@@ -1191,85 +1196,8 @@ void connection_check_ddns(struct logger *logger)
 	threadtime_stop(&start, SOS_NOBODY, "in %s for hostname lookup", __func__);
 }
 
-/* time between scans of pending phase2 */
-#define PENDING_PHASE2_INTERVAL (2 * secs_per_minute)
-
-/*
- * Call connection_check_phase2 periodically to check to see if pending
- * phase2s ever got unstuck, and if not, perform DPD action.
- */
-void connection_check_phase2(struct logger *logger)
-{
-	struct connection_filter cf = { .where = HERE, };
-	while (next_connection_new2old(&cf)) {
-		struct connection *c = cf.c;
-
-		if (NEVER_NEGOTIATE(c->policy)) {
-			connection_buf cib;
-			dbg("pending review: connection "PRI_CONNECTION" has no negotiated policy, skipped",
-			    pri_connection(c, &cib));
-			continue;
-		}
-
-		if (!(c->policy & POLICY_UP)) {
-			connection_buf cib;
-			dbg("pending review: connection "PRI_CONNECTION" was not up, skipped",
-			    pri_connection(c, &cib));
-			continue;
-		}
-
-		if (!pending_check_timeout(c)) {
-			connection_buf cib;
-			dbg("pending review: connection "PRI_CONNECTION" has no timed out pending connections, skipped",
-			    pri_connection(c, &cib));
-			continue;
-		}
-
-		/* XXX: push/pop LOGGER's WHACK? */
-		address_buf ab;
-		enum_buf eb;
-		llog(RC_LOG, c->logger,
-		     "%s SA negotiating with %s took too long -- replacing",
-		     str_enum(&ike_version_ike_names, c->config->ike_version, &eb),
-		     str_address_sensitive(&c->spd.that.host_addr, &ab));
-
-		struct state *p1st;
-		switch (c->config->ike_version) {
-#ifdef USE_IKEv1
-		case IKEv1:
-			p1st = find_phase1_state(c,
-						 (V1_ISAKMP_SA_ESTABLISHED_STATES |
-						  V1_PHASE1_INITIATOR_STATES));
-			break;
-#endif
-		case IKEv2:
-			p1st = find_phase1_state(c, IKEV2_ISAKMP_INITIATOR_STATES);
-			break;
-		default:
-			bad_case(c->config->ike_version);
-		}
-
-		if (p1st != NULL) {
-			/* arrange to rekey the phase 1, if there was one. */
-			if (c->dnshostname != NULL) {
-				restart_connections_by_peer(c, logger);
-			} else {
-				event_force(EVENT_SA_REPLACE, p1st);
-			}
-		} else {
-			/* start a new connection. Something wanted it up */
-			struct initiate_stuff is = {
-				.remote_host = NULL,
-			};
-			initiate_a_connection(c, &is, logger);
-		}
-	}
-}
-
 void init_connections_timer(void)
 {
 	enable_periodic_timer(EVENT_PENDING_DDNS, connection_check_ddns,
 			      deltatime(PENDING_DDNS_INTERVAL));
-	enable_periodic_timer(EVENT_PENDING_PHASE2, connection_check_phase2,
-			      deltatime(PENDING_PHASE2_INTERVAL));
 }

@@ -33,6 +33,8 @@
 #include "diag.h"
 #include "keyid.h"
 #include "refcnt.h"
+#include "crypt_mac.h"
+#include "ike_alg.h"		/* for HASH_ALGORITHM_IDENTIFIER */
 
 struct logger;
 struct state;	/* forward declaration */
@@ -74,9 +76,22 @@ err_t unpack_RSA_public_key(struct RSA_public_key *rsa,
 err_t unpack_ECDSA_public_key(struct ECDSA_public_key *ecdsa,
 			      keyid_t *keyid, ckaid_t *ckaid, size_t *size,
 			      const chunk_t *pubkey);
+/*
+ * private key types
+ */
+enum private_key_kind {
+	/* start at one so accidental 0 will not match */
+	PKK_PSK = 1,
+	PKK_RSA,
+	PKK_XAUTH,
+	PKK_PPK,
+	PKK_ECDSA, /* should not be needed */
+	PKK_NULL,
+	PKK_INVALID,
+};
 
 struct private_key_stuff {
-	enum PrivateKeyKind kind;
+	enum private_key_kind kind;
 	/*
 	 * This replaced "int lsw_secretlineno()", which assumes only
 	 * one file (no includes) and isn't applicable to NSS.  For
@@ -146,7 +161,7 @@ union pubkey_content {
 struct pubkey_type {
 	const char *name;
 	enum pubkey_alg alg;
-	enum PrivateKeyKind private_key_kind;
+	enum private_key_kind private_key_kind;
 	void (*free_pubkey_content)(union pubkey_content *pkc);
 	err_t (*unpack_pubkey_content)(union pubkey_content *pkc,
 				       keyid_t *keyid, ckaid_t *ckaid, size_t *size,
@@ -159,14 +174,39 @@ struct pubkey_type {
 						   SECKEYPublicKey *pubk, SECItem *cert_ckaid);
 	void (*free_secret_content)(struct private_key_stuff *pks);
 	err_t (*secret_sane)(struct private_key_stuff *pks);
+	const struct pubkey_signer *digital_signature_signer[DIGITAL_SIGNATURE_BLOB_ROOF];
+};
+
+struct pubkey_signer {
+	const char *name;
+	enum digital_signature_blob digital_signature_blob;
+	const struct pubkey_type *type;
 	struct hash_signature (*sign_hash)(const struct private_key_stuff *pks,
 					   const uint8_t *hash_octets, size_t hash_len,
 					   const struct hash_desc *hash_algo,
 					   struct logger *logger);
+	/*
+	 * Danger! This function returns three results
+	 *
+	 * true;FATAL_DIAG=NULL: pubkey verified
+	 * false;FATAL_DIAG=NULL: pubkey did not verify
+	 * false;FATAL_DIAG!=NULL: operation should be aborted
+	 */
+	bool (*authenticate_signature)(const struct crypt_mac *hash,
+				       shunk_t signature,
+				       struct pubkey *kr,
+				       const struct hash_desc *hash_algo,
+				       diag_t *fatal_diag,
+				       struct logger *logger);
 };
 
 extern const struct pubkey_type pubkey_type_rsa;
 extern const struct pubkey_type pubkey_type_ecdsa;
+
+extern const struct pubkey_signer pubkey_signer_raw_rsa;
+extern const struct pubkey_signer pubkey_signer_pkcs1_1_5_rsa;
+extern const struct pubkey_signer pubkey_signer_rsassa_pss;
+extern const struct pubkey_signer pubkey_signer_ecdsa;
 
 const struct pubkey_type *pubkey_alg_type(enum pubkey_alg alg);
 
@@ -181,9 +221,11 @@ struct pubkey {
 	realtime_t installed_time;
 	realtime_t until_time;
 	uint32_t dns_ttl; /* from wire. until_time is derived using this */
-	chunk_t issuer;
+	asn1_t issuer;
 	const struct pubkey_type *type;
 	union pubkey_content u;
+	/* for overalloc of issuer */
+	uint8_t end[0];
 };
 
 /*
@@ -237,7 +279,7 @@ extern void lsw_load_preshared_secrets(struct secret **psecrets, const char *sec
 extern void lsw_free_preshared_secrets(struct secret **psecrets, struct logger *logger);
 
 extern struct secret *lsw_find_secret_by_id(struct secret *secrets,
-					    enum PrivateKeyKind kind,
+					    enum private_key_kind kind,
 					    const struct id *my_id,
 					    const struct id *his_id,
 					    bool asym);
@@ -251,13 +293,6 @@ err_t find_or_load_private_key_by_cert(struct secret **secrets, const struct cer
 err_t find_or_load_private_key_by_ckaid(struct secret **secrets, const ckaid_t *ckaid,
 					const struct private_key_stuff **pks, bool *load_needed,
 					struct logger *logger);
-
-/* these do not clone */
-chunk_t same_secitem_as_chunk(SECItem si);
-shunk_t same_secitem_as_shunk(SECItem si);
-SECItem same_chunk_as_secitem(chunk_t chunk, SECItemType type);
-
-chunk_t clone_secitem_as_chunk(SECItem si, const char *name);
 
 diag_t create_pubkey_from_cert(const struct id *id,
 			       CERTCertificate *cert, struct pubkey **pk,

@@ -29,9 +29,14 @@
 #include "demux.h"
 #include "iface.h"
 #include "unpack.h"
+#include "orient.h"		/* for oriented() */
+#include "authby.h"
 
-static bool match_policy(struct connection *c, lset_t req_policy)
+static bool match_connection(const struct connection *c,
+			     struct authby remote_authby)
 {
+	pexpect(oriented(c)); /* searching oriented lists */
+
 	if (c->config->ike_version != IKEv2) {
 		connection_buf cb;
 		dbg("  skipping "PRI_CONNECTION", not IKEv2",
@@ -39,7 +44,7 @@ static bool match_policy(struct connection *c, lset_t req_policy)
 		return false;
 	}
 
-	if (c->kind == CK_INSTANCE && c->spd.that.id.kind == ID_NULL) {
+	if (c->kind == CK_INSTANCE && c->remote->host.id.kind == ID_NULL) {
 		connection_buf cb;
 		dbg("  skipping "PRI_CONNECTION", ID_NULL instance",
 		    pri_connection(c, &cb));
@@ -67,7 +72,10 @@ static bool match_policy(struct connection *c, lset_t req_policy)
 				return false;
 			}
 
-			/* shunt match - stop the search for another conn if we are groupinstance*/
+			/*
+			 * Shunt match - stop the search for another
+			 * conn if we are groupinstance.
+			 */
 			if (c->policy & POLICY_GROUPINSTANCE) {
 				return true;
 			}
@@ -79,12 +87,11 @@ static bool match_policy(struct connection *c, lset_t req_policy)
 	}
 
 	/*
-	 * Skip when any REQ_POLICY bit is unset (negate makes
-	 * them set).
+	 * Require all the bits to match (there's actually ony one).
 	 */
-	if ((req_policy & ~c->policy) != LEMPTY) {
+	if (!authby_le(remote_authby, c->remote->config->host.authby)) {
 		connection_buf cb;
-		dbg("  skipping "PRI_CONNECTION", missing policy",
+		dbg("  skipping "PRI_CONNECTION", missing authby",
 		    pri_connection(c, &cb));
 		return false;
 	}
@@ -92,8 +99,8 @@ static bool match_policy(struct connection *c, lset_t req_policy)
 	return true;
 }
 
-static struct connection *ikev2_find_host_connection(struct msg_digest *md,
-						     lset_t req_policy,
+static struct connection *ikev2_find_host_connection(const struct msg_digest *md,
+						     struct authby remote_authby,
 						     bool *send_reject_response)
 {
 	const ip_endpoint *local_endpoint = &md->iface->local_endpoint;
@@ -105,15 +112,19 @@ static struct connection *ikev2_find_host_connection(struct msg_digest *md,
 
 	address_buf lb;
 	address_buf rb;
-	policy_buf pb;
-	dbg("%s() %s->%s policy=%s", __func__,
+	authby_buf pb;
+	dbg("%s() %s->%s remote_authby=%s", __func__,
 	    str_address(&remote_address, &rb),
 	    str_address(&local_address, &lb),
-	    str_policy(req_policy, &pb));
+	    str_authby(remote_authby, &pb));
 
+	/*
+	 * Pass #1: look for "static" or established connections which
+	 * match.
+	 */
 	struct connection *c = NULL;
 	FOR_EACH_HOST_PAIR_CONNECTION(local_address, remote_address, d) {
-		if (!match_policy(d, req_policy)) {
+		if (!match_connection(d, remote_authby)) {
 			continue;
 		}
 
@@ -168,7 +179,7 @@ static struct connection *ikev2_find_host_connection(struct msg_digest *md,
 	 * Food Groups kind of assumes one.
 	 */
 	FOR_EACH_HOST_PAIR_CONNECTION(local_address, unset_address, d) {
-		if (!match_policy(d, req_policy)) {
+		if (!match_connection(d, remote_authby)) {
 			continue;
 		}
 
@@ -232,12 +243,12 @@ static struct connection *ikev2_find_host_connection(struct msg_digest *md,
 
 	if (c == NULL) {
 		endpoint_buf b;
-		policy_buf pb;
+		authby_buf pb;
 		ldbg(md->md_logger,
 		     "%s message received on %s but no connection has been authorized with policy %s",
 		     enum_name(&ikev2_exchange_names, md->hdr.isa_xchg),
 		     str_endpoint(local_endpoint, &b),
-		     str_policy(req_policy, &pb));
+		     str_authby(remote_authby, &pb));
 		*send_reject_response = true;
 		return NULL;
 	}
@@ -277,7 +288,7 @@ static struct connection *ikev2_find_host_connection(struct msg_digest *md,
 		connection_buf cb;
 		ldbg(md->md_logger, "oppo_instantiate called by %s with "PRI_CONNECTION,
 		     __func__, pri_connection(c, &cb));
-		c = oppo_instantiate(c, &c->spd.that.id,
+		c = oppo_instantiate(c, &c->remote->host.id,
 				     &local_address, &remote_address);
 	} else {
 		/* regular roadwarrior */
@@ -288,31 +299,45 @@ static struct connection *ikev2_find_host_connection(struct msg_digest *md,
 	return c;
 }
 
-struct connection *find_v2_host_pair_connection(struct msg_digest *md, lset_t *policy,
+struct connection *find_v2_host_pair_connection(const struct msg_digest *md,
 						bool *send_reject_response)
 {
-	/* authentication policy alternatives in order of decreasing preference */
-	static const lset_t policies[] = { POLICY_ECDSA, POLICY_RSASIG, POLICY_PSK, POLICY_AUTH_NULL };
+	/*
+	 * How to authenticate (prove the identity of) the remote
+	 * peer; in order of decreasing preference.
+	 */
+	static const struct authby remote_authbys[] = {
+		{ .ecdsa = true, },
+		{ .rsasig = true, },
+		{ .rsasig_v1_5 = true, },
+		{ .psk = true, },
+		{ .null = true, },
+	};
 
 	struct connection *c = NULL;
-	unsigned int i;
 
 	/*
 	 * XXX in the near future, this loop should find
 	 * type=passthrough and return STF_DROP
+	 *
+	 * XXX: this nested loop could do with a tune up.
 	 */
-	for (i=0; i < elemsof(policies); i++) {
+	FOR_EACH_ELEMENT(remote_authby, remote_authbys) {
 		/*
 		 * When the connection "isn't found" POLICY and
 		 * SEND_REJECTED_RESPONSE end up with the values from
-		 * the final POLICY_AUTH_NULL search.
+		 * the final authby=null search.
 		 *
 		 * For instance, if an earlier search returns NULL but
 		 * clears SEND_REJECT_RESPONSE, that will be lost.
+		 *
+		 * XXX: this searches the host-pairs REMOTE<->LOCAL
+		 * and then ANY->LOCAL for a match with the given
+		 * PEER_AUTHBY.  This means a "stronger" template will
+		 * match before a "weaker" static connection.
 		 */
-		*policy = policies[i];
 		*send_reject_response = true;
-		c = ikev2_find_host_connection(md, *policy,
+		c = ikev2_find_host_connection(md, *remote_authby,
 					       send_reject_response);
 		if (c != NULL)
 			break;
@@ -331,11 +356,11 @@ struct connection *find_v2_host_pair_connection(struct msg_digest *md, lset_t *p
 	passert(c != NULL);	/* (e != STF_OK) == (c == NULL) */
 
 	connection_buf ci;
-	policy_buf pb;
+	authby_buf pb;
 	ldbg(md->md_logger,
-	     "found connection: "PRI_CONNECTION" with policy %s",
+	     "found connection: "PRI_CONNECTION" with remote authby %s",
 	     pri_connection(c, &ci),
-	     str_policy(*policy, &pb));
+	     str_authby(c->remote->config->host.authby, &pb));
 
 	/*
 	 * Did we overlook a type=passthrough foodgroup?
@@ -344,7 +369,7 @@ struct connection *find_v2_host_pair_connection(struct msg_digest *md, lset_t *p
 
 #if 0
 		/* REMOTE==%any so d can never be an instance */
-		if (tmp->kind == CK_INSTANCE && tmp->spd.that.id.kind == ID_NULL) {
+		if (tmp->kind == CK_INSTANCE && tmp->remote->host.id.kind == ID_NULL) {
 			connection_buf cb;
 			dbg("skipping unauthenticated "PRI_CONNECTION" with ID_NULL",
 			    pri_connection(tmp, &cb));

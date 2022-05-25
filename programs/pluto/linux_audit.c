@@ -152,30 +152,30 @@ void linux_audit_conn(const struct state *st, enum linux_audit_kind op)
 	case LAK_PARENT_DESTROY:
 	case LAK_PARENT_FAIL:
 	{
-		bool initiator = (st->st_ike_version == IKEv2 ? st->st_sa_role == SA_INITIATOR :
-#ifdef USE_IKEv1
-				  st->st_ike_version == IKEv1 ? IS_V1_PHASE1_INIT(st->st_state) :
-#endif
-				  pexpect(false));
 		/* head */
 		jam(&buf, "op=%s direction=%s %s connstate=%lu ike-version=%s",
 		    op == LAK_PARENT_DESTROY ? "destroy" : "start", /* fail to start logged under op=start */
-		    initiator ? "initiator" : "responder",
+		    (st->st_sa_role == SA_INITIATOR ? "initiator" :
+		     st->st_sa_role == SA_RESPONDER ? "responder" :
+		     "????"),
 		    conn_encode,
 		    st->st_serialno,
 		    (st->st_ike_version == IKEv2) ? "2.0" : "1");
 
 		jam(&buf, " auth=");
-		if (st->st_ike_version == IKEv2) {
-			jam_string(&buf, (c->policy & POLICY_PSK) ? "PRESHARED_KEY" :
-				(c->policy & POLICY_RSASIG) ? "RSA_SIG" :
-				(c->policy & POLICY_ECDSA) ? "ECDSA" : "unknown");
+		if (st->st_ike_version == IKEv2 ||
+		    op == LAK_PARENT_FAIL) {
+			/*
+			 * XXX: is this reliable; it's the intent not
+			 * result.  Is local correct?
+			 */
+			struct authby authby = c->local->config->host.authby;
+			jam_string(&buf, ((authby.psk) ? "PRESHARED_KEY" :
+					  (authby.rsasig) ? "RSA_SIG" :
+					  (authby.rsasig_v1_5) ? "RSA_SIG" :
+					  (authby.ecdsa) ? "ECDSA" : "unknown"));
 		} else {
-			if (op == LAK_PARENT_FAIL)
-				jam_string(&buf, (c->policy & POLICY_PSK) ? "PRESHARED_KEY" :
-					(c->policy & POLICY_RSASIG) ? "RSA_SIG" : "unknown");
-			else
-				jam_enum_short(&buf, &oakley_auth_names, st->st_oakley.auth);
+			jam_enum_short(&buf, &oakley_auth_names, st->st_oakley.auth);
 		}
 
 		jam(&buf, " cipher=%s ksize=%d",
@@ -235,7 +235,7 @@ void linux_audit_conn(const struct state *st, enum linux_audit_kind op)
 		    op == LAK_CHILD_DESTROY ? "destroy" : "start", /* fail uses op=start */
 		    conn_encode,
 		    st->st_serialno,
-		    st->st_esp.present ? "ipsec-esp" : (st->st_ah.present ? "ipsec-ah" : "ipsec-policy"),
+		    st->st_esp.present ? "ipsec-esp" : st->st_ah.present ? "ipsec-ah" : "ipsec-policy",
 		    c->policy & POLICY_TUNNEL ? "tunnel" : "transport");
 
 		/*
@@ -289,10 +289,10 @@ void linux_audit_conn(const struct state *st, enum linux_audit_kind op)
 	free(conn_encode); /* allocated by audit_encode_nv_string() */
 
 	address_buf laddr_buf;
-	const char *laddr = ipstr(&c->spd.this.host_addr, &laddr_buf);
+	const char *laddr = ipstr(&c->local->host.addr, &laddr_buf);
 
 	jam(&buf, " raddr=");
-	jam_address(&buf, &c->spd.that.host_addr);
+	jam_address(&buf, &c->remote->host.addr);
 
 	linux_audit((op == LAK_CHILD_START || op == LAK_CHILD_DESTROY || op == LAK_CHILD_FAIL) ?
 			AUDIT_CRYPTO_IPSEC_SA : AUDIT_CRYPTO_IKE_SA,

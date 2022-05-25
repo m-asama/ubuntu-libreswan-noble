@@ -91,37 +91,38 @@ struct payload_summary {
 enum v2_pd {
 	PD_v2_INVALID = 0,
 
-	PD_v2N_REKEY_SA,
-	PD_v2N_NO_PPK_AUTH,
-	PD_v2N_PPK_IDENTITY,
-	PD_v2N_SIGNATURE_HASH_ALGORITHMS,
-	PD_v2N_NULL_AUTH,
-	PD_v2N_IPCOMP_SUPPORTED,
-	PD_v2N_IKEV2_FRAGMENTATION_SUPPORTED,
-	PD_v2N_USE_PPK,
-	PD_v2N_REDIRECTED_FROM,
-	PD_v2N_REDIRECT_SUPPORTED,
-	PD_v2N_NAT_DETECTION_SOURCE_IP,
-	PD_v2N_NAT_DETECTION_DESTINATION_IP,
-	PD_v2N_ESP_TFC_PADDING_NOT_SUPPORTED,
-	PD_v2N_USE_TRANSPORT_MODE,
-	PD_v2N_MOBIKE_SUPPORTED,
-	PD_v2N_INITIAL_CONTACT,
-	PD_v2N_REDIRECT,
-	PD_v2N_INVALID_SYNTAX,
 	PD_v2N_AUTHENTICATION_FAILED,
-	PD_v2N_UNSUPPORTED_CRITICAL_PAYLOAD,
 	PD_v2N_COOKIE,
 	PD_v2N_COOKIE2,
+	PD_v2N_CHILDLESS_IKEV2_SUPPORTED,
+	PD_v2N_ESP_TFC_PADDING_NOT_SUPPORTED,
+	PD_v2N_FAILED_CP_REQUIRED,
+	PD_v2N_IKEV2_FRAGMENTATION_SUPPORTED,
+	PD_v2N_INITIAL_CONTACT,
+	PD_v2N_INTERMEDIATE_EXCHANGE_SUPPORTED,
+	PD_v2N_INTERNAL_ADDRESS_FAILURE,
 	PD_v2N_INVALID_KE_PAYLOAD,
 	PD_v2N_INVALID_MAJOR_VERSION,
-	PD_v2N_TS_UNACCEPTABLE,
-	PD_v2N_INTERMEDIATE_EXCHANGE_SUPPORTED,
-	PD_v2N_UPDATE_SA_ADDRESSES,
+	PD_v2N_INVALID_SYNTAX,
+	PD_v2N_IPCOMP_SUPPORTED,
+	PD_v2N_MOBIKE_SUPPORTED,
+	PD_v2N_NAT_DETECTION_DESTINATION_IP,
+	PD_v2N_NAT_DETECTION_SOURCE_IP,
+	PD_v2N_NO_PPK_AUTH,
 	PD_v2N_NO_PROPOSAL_CHOSEN,
+	PD_v2N_NULL_AUTH,
+	PD_v2N_PPK_IDENTITY,
+	PD_v2N_REDIRECT,
+	PD_v2N_REDIRECTED_FROM,
+	PD_v2N_REDIRECT_SUPPORTED,
+	PD_v2N_REKEY_SA,
+	PD_v2N_SIGNATURE_HASH_ALGORITHMS,
 	PD_v2N_SINGLE_PAIR_REQUIRED,
-	PD_v2N_INTERNAL_ADDRESS_FAILURE,
-	PD_v2N_FAILED_CP_REQUIRED,
+	PD_v2N_TS_UNACCEPTABLE,
+	PD_v2N_UNSUPPORTED_CRITICAL_PAYLOAD,
+	PD_v2N_UPDATE_SA_ADDRESSES,
+	PD_v2N_USE_PPK,
+	PD_v2N_USE_TRANSPORT_MODE,
 
 	PD_v2_ROOF,
 };
@@ -151,11 +152,10 @@ struct msg_digest {
 
 	threadtime_t md_inception;		/* when was this started */
 
-	notification_t v1_note;			/* reason for failure */
+	v1_notification_t v1_note;			/* reason for failure */
 	bool dpd;				/* (v1) Peer supports RFC 3706 DPD */
 	bool ikev2;				/* Peer supports IKEv2 */
 	bool fragvid;				/* (v1) Peer supports FRAGMENTATION */
-	bool nortel;				/* (v1) Peer requires Nortel specific workaround */
 	bool fake_clone;			/* is this a fake (clone) message */
 	unsigned v2_frags_total;		/* total fragments */
 
@@ -246,7 +246,7 @@ extern void process_packet(struct msg_digest **mdp);
 extern char *cisco_stringify(pb_stream *pbs, const char *attr_name,
 			     bool keep, struct logger *logger);
 
-extern void jam_msg_digest(struct jambuf *log, const struct msg_digest *md);
+void jam_msg_digest(struct jambuf *log, const struct msg_digest *md);
 
 void shutdown_demux(void);
 

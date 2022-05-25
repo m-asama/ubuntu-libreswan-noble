@@ -98,6 +98,8 @@
 #include "labeled_ipsec.h"	/* for vet_seclabel() */
 #include "ikev2_mobike.h"
 #include "ip_packet.h"
+#include "sparse_names.h"
+#include "kernel_iface.h"
 
 /* required for Linux 2.6.26 kernel and later */
 #ifndef XFRM_STATE_AF_UNSPEC
@@ -110,7 +112,7 @@ static int nl_route_fd = NULL_FD; /* listen to NETLINK_ROUTE broadcast */
 
 static int kernel_mobike_supprt ; /* kernel xfrm_migrate_support */
 
-#define NE(x) { x, #x }	/* Name Entry -- shorthand for sparse_names */
+#define NE(x) { #x, x }	/* Name Entry -- shorthand for sparse_names */
 
 static sparse_names xfrm_type_names = {
 	NE(NLMSG_NOOP),
@@ -137,7 +139,7 @@ static sparse_names xfrm_type_names = {
 
 	NE(XFRM_MSG_MAX),
 
-	{ 0, sparse_end }
+	SPARSE_NULL
 };
 
 static sparse_names rtm_type_names = {
@@ -145,7 +147,7 @@ static sparse_names rtm_type_names = {
 	NE(RTM_NEWADDR),
 	NE(RTM_DELADDR),
 	NE(RTM_MAX),
-	{ 0, sparse_end }
+	SPARSE_NULL
 };
 #undef NE
 
@@ -168,7 +170,7 @@ static void xfrm2ip(const xfrm_address_t *xaddr, ip_address *addr, const sa_fami
 	const struct ip_info *afi = aftoinfo(family);
 	passert(afi != NULL);
 
-	*addr = afi->address.any; /* initialize dst type and zero */
+	*addr = afi->address.unspec; /* initialize dst type and zero */
 	chunk_t a = address_as_chunk(addr);
 
 	/* a = x */
@@ -240,10 +242,14 @@ static void init_netlink_route_fd(struct logger *logger)
 static void init_netlink(struct logger *logger)
 {
 #define XFRM_ACQ_EXPIRES "/proc/sys/net/core/xfrm_acq_expires"
+#define XFRM_STAT "/proc/net/xfrm_stat"
+
 	struct stat buf;
 	if (stat(XFRM_ACQ_EXPIRES, &buf) != 0) {
-		fatal_errno(PLUTO_EXIT_KERNEL_FAIL, logger, errno,
-			    "no XFRM kernel support detected, missing "XFRM_ACQ_EXPIRES);
+		if (stat(XFRM_STAT, &buf) != 0) {
+			fatal_errno(PLUTO_EXIT_KERNEL_FAIL, logger, errno,
+			    "no XFRM kernel support detected, missing "XFRM_ACQ_EXPIRES" and "XFRM_STAT);
+		}
 	}
 
 	struct sockaddr_nl addr;
@@ -286,19 +292,6 @@ static void init_netlink(struct logger *logger)
 	}
 
 	init_netlink_route_fd(logger);
-
-	/*
-	 * pfkey_register_response() does not register an entry for
-	 * msg->sadb_msg_satype=10 to indicate IPCOMP, so we override
-	 * detection here. Seems the PF_KEY API in Linux with netkey
-	 * is a joke that should be abandoned for a "linux children"
-	 * native netlink query/response
-	 *
-	 * XXX: Given KLIPS defines K_SADB_X_SATYPE_COMP=9, and
-	 * IPIP=10 which conflicts with the aboe, that might be the
-	 * source of the problem?
-	 */
-	can_do_IPcomp = true;
 
 	/*
 	 * Just assume any algorithm with a NETLINK_XFRM name works.
@@ -359,17 +352,19 @@ static bool sendrecv_xfrm_msg(struct nlmsghdr *hdr,
 	} while (r < 0 && errno == EINTR);
 
 	if (r < 0) {
+		sparse_buf sb;
 		log_errno(logger, errno,
 			  "netlink write() of %s message for %s %s failed",
-			  sparse_val_show(xfrm_type_names, hdr->nlmsg_type),
+			  str_sparse(xfrm_type_names, hdr->nlmsg_type, &sb),
 			  description, story);
 		return false;
 	}
 
 	if ((size_t)r != len) {
+		sparse_buf sb;
 		llog(RC_LOG_SERIOUS, logger,
 		     "ERROR: netlink write() of %s message for %s %s truncated: %zd instead of %zu",
-		     sparse_val_show(xfrm_type_names, hdr->nlmsg_type),
+		     str_sparse(xfrm_type_names, hdr->nlmsg_type, &sb),
 		     description, story, r, len);
 		return false;
 	}
@@ -383,10 +378,10 @@ static bool sendrecv_xfrm_msg(struct nlmsghdr *hdr,
 			if (errno == EINTR)
 				continue;
 			*recv_errno = errno;
+			sparse_buf sb;
 			log_errno(logger, errno,
 				  "netlink recvfrom() of response to our %s message for %s %s failed",
-				  sparse_val_show(xfrm_type_names,
-							hdr->nlmsg_type),
+				  str_sparse(xfrm_type_names, hdr->nlmsg_type, &sb),
 				  description, story);
 			return false;
 		} else if ((size_t) r < sizeof(rsp.n)) {
@@ -395,25 +390,28 @@ static bool sendrecv_xfrm_msg(struct nlmsghdr *hdr,
 			continue;
 		} else if (addr.nl_pid != 0) {
 			/* not for us: ignore */
+			sparse_buf sb;
 			dbg("xfrm: ignoring %s message from process %u",
-			    sparse_val_show(xfrm_type_names, rsp.n.nlmsg_type),
+			    str_sparse(xfrm_type_names, rsp.n.nlmsg_type, &sb),
 			    addr.nl_pid);
 			continue;
 		} else if (rsp.n.nlmsg_seq != seq) {
+			sparse_buf sb;
 			dbg("xfrm: ignoring out of sequence (%u/%u) message %s",
 			    rsp.n.nlmsg_seq, seq,
-			    sparse_val_show(xfrm_type_names, rsp.n.nlmsg_type));
+			    str_sparse(xfrm_type_names, rsp.n.nlmsg_type, &sb));
 			continue;
 		}
 		break;
 	}
 
 	if (rsp.n.nlmsg_len > (size_t) r) {
+		sparse_buf sb;
 		llog(RC_LOG_SERIOUS, logger,
-			    "netlink recvfrom() of response to our %s message for %s %s was truncated: %zd instead of %zu",
-			    sparse_val_show(xfrm_type_names, hdr->nlmsg_type),
-			    description, story,
-			    len, (size_t) rsp.n.nlmsg_len);
+		     "netlink recvfrom() of response to our %s message for %s %s was truncated: %zd instead of %zu",
+		     str_sparse(xfrm_type_names, hdr->nlmsg_type, &sb),
+		     description, story,
+		     len, (size_t) rsp.n.nlmsg_len);
 		return false;
 	}
 
@@ -439,11 +437,12 @@ static bool sendrecv_xfrm_msg(struct nlmsghdr *hdr,
 		return true;
 	}
 	if (rsp.n.nlmsg_type != expected_resp_type) {
+		sparse_buf sb1, sb2;
 		llog(RC_LOG_SERIOUS, logger,
-			    "netlink recvfrom() of response to our %s message for %s %s was of wrong type (%s)",
-			    sparse_val_show(xfrm_type_names, hdr->nlmsg_type),
-			    description, story,
-			    sparse_val_show(xfrm_type_names, rsp.n.nlmsg_type));
+		     "netlink recvfrom() of response to our %s message for %s %s was of wrong type (%s)",
+		     str_sparse(xfrm_type_names, hdr->nlmsg_type, &sb1),
+		     description, story,
+		     str_sparse(xfrm_type_names, rsp.n.nlmsg_type, &sb2));
 		return false;
 	}
 	memcpy(rbuf, &rsp, r);
@@ -459,7 +458,7 @@ static bool sendrecv_xfrm_msg(struct nlmsghdr *hdr,
  * @return boolean
  */
 static bool sendrecv_xfrm_policy(struct nlmsghdr *hdr,
-				 enum what_about_inbound what_about_inbound,
+				 enum expect_kernel_policy what_about_inbound,
 				 const char *story, const char *adstory,
 				 struct logger *logger)
 {
@@ -480,11 +479,12 @@ static bool sendrecv_xfrm_policy(struct nlmsghdr *hdr,
 	int error = -rsp.u.e.error;
 
 	switch (what_about_inbound) {
-	case IGNORE_FWD_INBOUND:
-		return true;
+	case IGNORE_KERNEL_POLICY_MISSING:
+		if (error == 0 || error == ENOENT) {
+			return true;
+		}
 		break;
-	case THIS_IS_NOT_INBOUND:
-	case REPORT_NO_INBOUND:
+	case EXPECT_KERNEL_POLICY_OK:
 		if (error == 0) {
 			return true;
 		}
@@ -495,18 +495,20 @@ static bool sendrecv_xfrm_policy(struct nlmsghdr *hdr,
 		}
 		if (error == 0) {
 			/* pexpect? */
+			sparse_buf sb;
 			llog(RC_LOG, logger,
-			     "kernel: xfrm %s for flow %s%s encountered unexpected policy",
-			     sparse_val_show(xfrm_type_names, hdr->nlmsg_type),
+			     "kernel: xfrm %s for flow %s %s encountered unexpected policy",
+			     str_sparse(xfrm_type_names, hdr->nlmsg_type, &sb),
 			     story, adstory);
 			return true;
 		}
 		break;
 	}
 
+	sparse_buf sb;
 	log_errno(logger, error,
-		  "kernel: xfrm %s%s response for flow %s",
-		  sparse_val_show(xfrm_type_names, hdr->nlmsg_type),
+		  "kernel: xfrm %s %s response for flow %s",
+		  str_sparse(xfrm_type_names, hdr->nlmsg_type, &sb),
 		  story, adstory);
 	return false;
 }
@@ -532,20 +534,21 @@ static bool sendrecv_xfrm_policy(struct nlmsghdr *hdr,
  * @return boolean True if successful
  */
 static bool xfrm_raw_policy(enum kernel_policy_op op,
-			    enum what_about_inbound what_about_inbound,
+			    enum expect_kernel_policy what_about_inbound,
 			    const ip_selector *src_client,
 			    const ip_selector *dst_client,
 			    enum shunt_policy shunt_policy,
-			    const struct kernel_encap *encap,
+			    const struct kernel_policy *kernel_policy,
 			    deltatime_t use_lifetime UNUSED,
 			    uint32_t sa_priority,
 			    const struct sa_marks *sa_marks,
-			    const uint32_t xfrm_if_id,
+			    const struct pluto_xfrmi *xfrmi,
 			    const shunk_t sec_label,
 			    struct logger *logger)
 {
-	unsigned int transport_proto = src_client->ipproto;
-	pexpect(dst_client->ipproto == transport_proto);
+	const char *op_str = enum_name(&kernel_policy_op_names, op);
+	const struct ip_protocol *client_proto = selector_protocol(*src_client);
+	pexpect(selector_protocol(*dst_client) == client_proto);
 
 	struct {
 		struct nlmsghdr n;
@@ -557,45 +560,24 @@ static bool xfrm_raw_policy(enum kernel_policy_op op,
 		char data[MAX_NETLINK_DATA_SIZE];
 	} req;
 
-	/*
-	 * ???
-	 * This enum was pointlessly copied from /usr/include/linux/ipsec.h
-	 * We don't use that header because it is for Racoon or PFKEY2
-	 * and we are neither.
-	 * Only three of the five values remain.
-	 * The values don't leak from this function (except in dbg output)
-	 * so the numerical values are no longer specified.
-	 * The value of "policy" is only used within this function and
-	 * only in two places; surely this could be simplified further.
-	 * The names should be made more appropriate and concise
-	 * for this very local and specific context.
-	 * Yet another meaning overloaded onto the word "policy".
-	 *
-	 * XXX: Another way to describe what to do with packets when
-	 * they arrive - DISCARD, tunnel through IPSEC, and what ever
-	 * NONE is.
-	 */
-	enum {
-		IPSEC_POLICY_UNSET,
-		IPSEC_POLICY_DISCARD,
-		IPSEC_POLICY_NONE,
-		IPSEC_POLICY_IPSEC,
-	} policy;
-
+	unsigned xfrm_action;
 	const char *policy_name;
 	/* shunt route */
 	switch (shunt_policy) {
 	case SHUNT_UNSET:
-		policy = IPSEC_POLICY_IPSEC;
-		if (encap != NULL) {
-			policy_name = encap->inner_proto->name;
+		xfrm_action = XFRM_POLICY_ALLOW;
+		if (kernel_policy != NULL && kernel_policy->nr_rules > 0) {
+			policy_name =
+				(kernel_policy->mode == ENCAP_MODE_TUNNEL ? ip_protocol_ipip.name :
+				 kernel_policy->mode == ENCAP_MODE_TRANSPORT ? protocol_by_ipproto(kernel_policy->rule[kernel_policy->nr_rules].proto)->name :
+				 "UNKNOWN");
 		} else {
 			/* MUST BE DELETE! */
 			policy_name = "delete(UNUSED)";
 		}
 		break;
 	case SHUNT_PASS:
-		policy = IPSEC_POLICY_NONE;
+		xfrm_action = XFRM_POLICY_ALLOW;
 		policy_name = "%pass(none)";
 		break;
 	case SHUNT_HOLD:
@@ -611,17 +593,17 @@ static bool xfrm_raw_policy(enum kernel_policy_op op,
 		return true; /* yes really */
 	case SHUNT_DROP:
 		/* used with type=passthrough - can it not use SHUNT_PASS ?? */
-		policy = IPSEC_POLICY_DISCARD;
+		xfrm_action = XFRM_POLICY_BLOCK;
 		policy_name = "%drop(discard)";
 		break;
 	case SHUNT_REJECT:
 		/* used with type=passthrough - can it not use SHUNT_PASS ?? */
-		policy = IPSEC_POLICY_DISCARD;
+		xfrm_action = XFRM_POLICY_BLOCK;
 		policy_name = "%reject(discard)";
 		break;
 	case SHUNT_NONE:
 		/* used with type=passthrough - can it not use SPI_PASS ?? */
-		policy = IPSEC_POLICY_DISCARD;
+		xfrm_action = XFRM_POLICY_BLOCK;
 		policy_name = "%discard(discard)";
 		break;
 	case SHUNT_TRAP:
@@ -629,17 +611,16 @@ static bool xfrm_raw_policy(enum kernel_policy_op op,
 			dbg("%s() inbound SHUNT_TRAP implemented as no-op", __func__);
 			return true;
 		}
-		policy = IPSEC_POLICY_IPSEC;
+		xfrm_action = XFRM_POLICY_ALLOW;
 		policy_name = "%trap(ipsec)";
 		break;
 	default:
 		bad_case(shunt_policy);
 	}
 
-	const int dir = (op == KP_ADD_INBOUND ||
-			 op == KP_DELETE_INBOUND) ?
-		XFRM_POLICY_IN : XFRM_POLICY_OUT;
-	dbg("%s() policy=%s/%d dir=%d", __func__, policy_name, policy, dir);
+	const unsigned xfrm_dir = (op == KP_ADD_INBOUND || op == KP_DELETE_INBOUND) ? XFRM_POLICY_IN : XFRM_POLICY_OUT;
+	dbg("%s() policy=%s action=%d dir=%d op=%s",
+	    __func__, policy_name, xfrm_action, xfrm_dir, op_str);
 
 	zero(&req);
 	req.n.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
@@ -668,8 +649,8 @@ static bool xfrm_raw_policy(enum kernel_policy_op op,
 	 * upper 8 bits and lower 8 bits and puts into source and destination
 	 * ports before passing to XFRM.
 	 */
-	if (transport_proto == IPPROTO_ICMP ||
-	    transport_proto == IPPROTO_ICMPV6) {
+	if (client_proto == &ip_protocol_icmp ||
+	    client_proto == &ip_protocol_icmpv6) {
 		uint16_t tc = ntohs(req.u.p.sel.sport);
 		uint16_t icmp_type = tc >> 8;
 		uint16_t icmp_code = tc & 0xFF;
@@ -681,41 +662,40 @@ static bool xfrm_raw_policy(enum kernel_policy_op op,
 	/* note: byte order doesn't change 0 or ~0 */
 	req.u.p.sel.sport_mask = req.u.p.sel.sport == 0 ? 0 : ~0;
 	req.u.p.sel.dport_mask = req.u.p.sel.dport == 0 ? 0 : ~0;
-	req.u.p.sel.proto = transport_proto;
+	req.u.p.sel.proto = client_proto->ipproto;
 	req.u.p.sel.family = family;
 
 	if (op == KP_DELETE_OUTBOUND ||
 	    op == KP_DELETE_INBOUND) {
-		req.u.id.dir = dir;
+		req.u.id.dir = xfrm_dir;
 		req.n.nlmsg_type = XFRM_MSG_DELPOLICY;
 		req.n.nlmsg_len = NLMSG_ALIGN(NLMSG_LENGTH(sizeof(req.u.id)));
+		pexpect(kernel_policy == NULL);
 	} else {
-		req.u.p.dir = dir;
+		/*
+		 * NEW will fail when an existing policy, UPD always
+		 * works.  This seems to happen in cases with NAT'ed
+		 * XP clients, or quick recycling/resurfacing of
+		 * roadwarriors on the same IP.
+		 *
+		 * UPD is also needed for two separate tunnels with
+		 * same end subnets.  Like A = B = C config where both
+		 * A - B and B - C have tunnel A = C configured.
+		 */
+		req.u.p.dir = xfrm_dir;
+		req.n.nlmsg_type = XFRM_MSG_UPDPOLICY;
+		req.n.nlmsg_len = NLMSG_ALIGN(NLMSG_LENGTH(sizeof(req.u.p)));
 
 		/* The caller should have set the proper priority by now */
 		req.u.p.priority = sa_priority;
 		dbg("%s() IPsec SA SPD priority set to %d", __func__, req.u.p.priority);
 
-		req.u.p.action = policy == IPSEC_POLICY_DISCARD ?
-			XFRM_POLICY_BLOCK : XFRM_POLICY_ALLOW;
+		req.u.p.action = xfrm_action;
 		/* req.u.p.lft.soft_use_expires_seconds = deltasecs(use_lifetime); */
 		req.u.p.lft.soft_byte_limit = XFRM_INF;
 		req.u.p.lft.soft_packet_limit = XFRM_INF;
 		req.u.p.lft.hard_byte_limit = XFRM_INF;
 		req.u.p.lft.hard_packet_limit = XFRM_INF;
-
-		/*
-		 * NEW will fail when an existing policy, UPD always works.
-		 * This seems to happen in cases with NAT'ed XP clients, or
-		 * quick recycling/resurfacing of roadwarriors on the same IP.
-		 *
-		 * UPD is also needed for two separate tunnels with same end
-		 * subnets
-		 * Like A = B = C config where both A - B and B - C have
-		 * tunnel A = C configured.
-		 */
-		req.n.nlmsg_type = XFRM_MSG_UPDPOLICY;
-		req.n.nlmsg_len = NLMSG_ALIGN(NLMSG_LENGTH(sizeof(req.u.p)));
 	}
 
 	/*
@@ -723,68 +703,73 @@ static bool xfrm_raw_policy(enum kernel_policy_op op,
 	 * will carry the packets (which the kernel seems to call
 	 * user_templ).
 	 *
+	 * This is not needed when deleting; and this is not needed
+	 * when installing a PASS policy.
+	 *
 	 * XXX: why not just test proto_info - let caller decide if it
 	 * is needed.  Lets find out.
 	 */
-	if (encap != NULL &&
-	    /* XXX: see comment above, and {else} below */
-	    (policy == IPSEC_POLICY_IPSEC || policy == IPSEC_POLICY_DISCARD) &&
+	if (kernel_policy != NULL &&
 	    op != KP_DELETE_OUTBOUND &&
 	    op != KP_DELETE_INBOUND) {
-		struct xfrm_user_tmpl tmpl[4] = {0};
+		struct xfrm_user_tmpl tmpls[4] = {0};
 
-		int i;
-		passert(encap->outer < (int)elemsof(tmpl));
-		for (i = 0; i <= encap->outer; i++) {
-			tmpl[i].reqid = encap->rule[i].reqid;
-			tmpl[i].id.proto = encap->rule[i].proto;
-			tmpl[i].optional = (encap->rule[i].proto == ENCAP_PROTO_IPCOMP && dir != XFRM_POLICY_OUT);
-			tmpl[i].aalgos = tmpl[i].ealgos = tmpl[i].calgos = ~0;
-			tmpl[i].family = addrtypeof(&encap->host.dst);
-			/* only the inner-most rule gets the worm; er tunnel flag */
-			if (i == 0 && encap->mode == ENCAP_MODE_TUNNEL) {
-				tmpl[i].mode = XFRM_MODE_TUNNEL;
+		/* remember; kernel_policy.rule[] is 1 based */
+		passert(kernel_policy->nr_rules <= (int)elemsof(tmpls));
+		for (unsigned i = 1; i <= kernel_policy->nr_rules; i++) {
+			const struct kernel_policy_rule *rule = &kernel_policy->rule[i];
+			struct xfrm_user_tmpl *tmpl = &tmpls[i-1/*remove bias*/];
+			tmpl->reqid = rule->reqid;
+			tmpl->id.proto = rule->proto;
+			tmpl->optional = (rule->proto == ENCAP_PROTO_IPCOMP &&
+					  xfrm_dir != XFRM_POLICY_OUT);
+			tmpl->aalgos = tmpl->ealgos = tmpl->calgos = ~0;
+			tmpl->family = address_type(&kernel_policy->dst.host)->af;
+			/* only the first rule gets the worm; er tunnel flag */
+			if (i == 1 && kernel_policy->mode == ENCAP_MODE_TUNNEL) {
+				tmpl->mode = XFRM_MODE_TUNNEL;
 				/* tunnel mode needs addresses */
-				tmpl[i].saddr = xfrm_from_address(&encap->host.src);
-				tmpl[i].id.daddr = xfrm_from_address(&encap->host.dst);
+				tmpl->saddr = xfrm_from_address(&kernel_policy->src.host);
+				tmpl->id.daddr = xfrm_from_address(&kernel_policy->dst.host);
 			} else {
-				tmpl[i].mode = XFRM_MODE_TRANSPORT;
+				tmpl->mode = XFRM_MODE_TRANSPORT;
 			}
 
 			address_buf sb, db;
-			dbg("%s() adding xfrm_user_tmpl reqid=%d id.proto=%d optional=%d family=%d mode=%d saddr=%s id.daddr=%s",
+			dbg("%s() adding xfrm_user_tmpl reqid=%d id.proto=%d optional=%d family=%d mode=%d saddr=%s daddr=%s",
 			    __func__,
-			    tmpl[i].reqid,
-			    tmpl[i].id.proto,
-			    tmpl[i].optional,
-			    tmpl[i].family,
-			    tmpl[i].mode,
-			    str_address(tmpl[i].mode ? &encap->host.src : &unset_address, &sb),
-			    str_address(tmpl[i].mode ? &encap->host.dst : &unset_address, &db));
+			    tmpl->reqid,
+			    tmpl->id.proto,
+			    tmpl->optional,
+			    tmpl->family,
+			    tmpl->mode,
+			    str_address(tmpl->mode ? &kernel_policy->src.host : &unset_address, &sb),
+			    str_address(tmpl->mode ? &kernel_policy->dst.host : &unset_address, &db));
 		}
 
 		/* append  */
 		struct rtattr *attr = (struct rtattr *)((char *)&req + req.n.nlmsg_len);
 		attr->rta_type = XFRMA_TMPL;
-		attr->rta_len = i * sizeof(tmpl[0]);
-		memcpy(RTA_DATA(attr), tmpl, attr->rta_len);
+		attr->rta_len = kernel_policy->nr_rules/*nr-rules*/ * sizeof(tmpls[0]);
+		memcpy(RTA_DATA(attr), tmpls, attr->rta_len);
 		attr->rta_len = RTA_LENGTH(attr->rta_len);
 		req.n.nlmsg_len += attr->rta_len;
 
 	} else if (DBGP(DBG_BASE)) {
-		if (encap == NULL) {
-			DBG_log("%s() ignoring xfrm_user_tmpl because NULL, policy=%d op=%d",
-				__func__, policy, op);
+		if (kernel_policy == NULL) {
+			DBG_log("%s() ignoring xfrm_user_tmpl because NULL, op=%s",
+				__func__, op_str);
 		} else {
 			/*
 			 * Dump ignored proto_info[].
 			 */
-			for (unsigned i = 0; encap->rule[i].proto; i++) {
-				DBG_log("%s() ignoring xfrm_user_tmpl reqid=%d proto=%s %s because policy=%d op=%d",
-					__func__, encap->rule[i].reqid,
-					protocol_by_ipproto(encap->rule[i].proto)->name,
-					encap_mode_name(encap->mode),
-					policy, op);
+			for (unsigned i = 1; i <= kernel_policy->nr_rules; i++) {
+				const struct kernel_policy_rule *rule = &kernel_policy->rule[i];
+				DBG_log("%s() ignoring xfrm_user_tmpl reqid=%d proto=%s %s because op=%s",
+					__func__, rule->reqid,
+					protocol_by_ipproto(rule->proto)->name,
+					encap_mode_name(kernel_policy->mode),
+					op_str);
 			}
 		}
 	}
@@ -794,11 +779,9 @@ static bool xfrm_raw_policy(enum kernel_policy_op op,
 	 *
 	 * XXX: again, can't the caller decide this?
 	 */
-	if (sa_marks != NULL &&
-	    /* XXX: see comment above and {else} below */
-	    (policy == IPSEC_POLICY_IPSEC || policy == IPSEC_POLICY_DISCARD)) {
-		if (xfrm_if_id == 0) {
-			struct sa_mark sa_mark = (dir == XFRM_POLICY_IN) ? sa_marks->in : sa_marks->out;
+	if (sa_marks != NULL) {
+		if (xfrmi == NULL) {
+			struct sa_mark sa_mark = (xfrm_dir == XFRM_POLICY_IN) ? sa_marks->in : sa_marks->out;
 
 			if (sa_mark.val != 0 && sa_mark.mask != 0) {
 				struct xfrm_mark xfrm_mark = {
@@ -816,12 +799,13 @@ static bool xfrm_raw_policy(enum kernel_policy_op op,
 			}
 #ifdef USE_XFRM_INTERFACE
 		} else {
+			/* XXX: strange how this only looks at .out */
 			dbg("%s() adding XFRMA_IF_ID %" PRIu32 " req.n.nlmsg_type=%" PRIu32,
-			    __func__, xfrm_if_id, req.n.nlmsg_type);
-			nl_addattr32(&req.n, sizeof(req.data), XFRMA_IF_ID, xfrm_if_id);
+			    __func__, xfrmi->if_id, req.n.nlmsg_type);
+			nl_addattr32(&req.n, sizeof(req.data), XFRMA_IF_ID, xfrmi->if_id);
 			if (sa_marks->out.val == 0 && sa_marks->out.mask == 0) {
 				/* XFRMA_SET_MARK = XFRMA_IF_ID */
-				nl_addattr32(&req.n, sizeof(req.data), XFRMA_SET_MARK, xfrm_if_id);
+				nl_addattr32(&req.n, sizeof(req.data), XFRMA_SET_MARK, xfrmi->if_id);
 			} else {
 				/* manually configured mark-out=mark/mask */
 				nl_addattr32(&req.n, sizeof(req.data),
@@ -831,11 +815,6 @@ static bool xfrm_raw_policy(enum kernel_policy_op op,
 			}
 #endif
 		}
-	} else if (DBGP(DBG_BASE) && sa_marks != NULL) {
-		DBG_log("%s() ignoring xfrm_mark in %x/%x out %x/%x because policy=%d op=%d", __func__,
-			sa_marks->in.val, sa_marks->in.mask,
-			sa_marks->out.val, sa_marks->out.mask,
-			policy, op);
 	}
 
 	if (sec_label.len > 0) {
@@ -883,7 +862,7 @@ static bool xfrm_raw_policy(enum kernel_policy_op op,
 		dbg("xfrm: %s() deleting policy forward (even when there may not be one)",
 		    __func__);
 		req.u.id.dir = XFRM_POLICY_FWD;
-		ok &= sendrecv_xfrm_policy(&req.n, IGNORE_FWD_INBOUND,
+		ok &= sendrecv_xfrm_policy(&req.n, IGNORE_KERNEL_POLICY_MISSING,
 					   policy_name, "(fwd)", logger);
 		break;
 	case KP_ADD_INBOUND:
@@ -891,7 +870,7 @@ static bool xfrm_raw_policy(enum kernel_policy_op op,
 			break;
 		}
 		if (shunt_policy == SHUNT_UNSET &&
-		    encap != NULL && encap->mode == ENCAP_MODE_TRANSPORT) {
+		    kernel_policy != NULL && kernel_policy->mode == ENCAP_MODE_TRANSPORT) {
 			break;
 		}
 		dbg("xfrm: %s() adding policy forward (suspect a tunnel)", __func__);
@@ -1001,14 +980,14 @@ static bool create_xfrm_migrate_sa(struct state *st,
 		.story = story->buf,	/* content will evolve */
 		.spi = dst->spi,
 		.src = {
-			.address = &src->end->host_addr,
-			.new_address = src->end->host_addr,	/* may change */
+			.address = &src->end->host->addr,
+			.new_address = src->end->host->addr,	/* may change */
 			.client = &src->end->client,
 			.encap_port = endpoint_hport(src->endpoint),	/* may change */
 		},
 		.dst = {
-			.address = &dst->end->host_addr,
-			.new_address = dst->end->host_addr,	/* may change */
+			.address = &dst->end->host->addr,
+			.new_address = dst->end->host->addr,	/* may change */
 			.client = &dst->end->client,
 			.encap_port = endpoint_hport(dst->endpoint),	/* may change */
 		},
@@ -1039,7 +1018,7 @@ static bool create_xfrm_migrate_sa(struct state *st,
 	if (encap_type == NULL)
 		sa.src.encap_port = sa.dst.encap_port = 0;
 
-	ip_said said = said_from_address_protocol_spi(dst->end->host_addr, proto, sa.spi);
+	ip_said said = said_from_address_protocol_spi(dst->end->host->addr, proto, sa.spi);
 	jam_said(&story_jb, &said);
 
 	endpoint_buf ra_old, ra_new;
@@ -1237,7 +1216,7 @@ static void netlink_find_offload_feature(const char *ifname,
 	}
 }
 
-static bool netlink_detect_offload(const struct raw_iface *ifp, struct logger *logger)
+static bool xfrm_detect_offload(const struct raw_iface *ifp, struct logger *logger)
 {
 	const char *ifname = ifp->name;
 	/*
@@ -1298,7 +1277,7 @@ static bool netlink_add_sa(const struct kernel_sa *sa, bool replace,
 
 	req.p.id.spi = sa->spi;
 	req.p.id.proto = esatype2proto(sa->esatype);
-	req.p.family = addrtypeof(sa->src.address);
+	req.p.family = address_type(sa->src.address)->af;
 	/*
 	 * This requires ipv6 modules. It is required to support 6in4
 	 * and 4in6 tunnels in linux 2.6.25+
@@ -1390,7 +1369,8 @@ static bool netlink_add_sa(const struct kernel_sa *sa, bool replace,
 	 * To avoid breaking backward compatibility, we use a new flag
 	 * (XFRM_STATE_ALIGN4) do change original behavior.
 	*/
-	if (sa->esatype == ET_AH && addrtypeof(sa->src.address) == AF_INET) {
+	if (sa->esatype == ET_AH &&
+	    address_type(sa->src.address) == &ipv4_info) {
 		dbg("xfrm: aligning IPv4 AH to 32bits as per RFC-4302, Section 3.3.3.2.1");
 		req.p.flags |= XFRM_STATE_ALIGN4;
 	}
@@ -1475,19 +1455,15 @@ static bool netlink_add_sa(const struct kernel_sa *sa, bool replace,
 	 */
 	if (sa->esatype == ET_IPCOMP) {
 
-		/* Compress Algs */
-		static const char *calg_list[] = {
-			[IPCOMP_DEFLATE] = "deflate",
-			[IPCOMP_LZS] = "lzs",
-			[IPCOMP_LZJH] = "lzjh",
-		};
+		if (!pexpect(sa->ipcomp != NULL)) {
+			return false;
+		}
 
-		const char *calg_name = (sa->ipcomp_algo >= elemsof(calg_list) ? NULL :
-					 calg_list[sa->ipcomp_algo]);
+		const char *calg_name = sa->ipcomp->kernel.xfrm_name;
 		if (calg_name == NULL) {
 			llog(RC_LOG_SERIOUS, logger,
 			     "unsupported compression algorithm: %s",
-			     enum_name(&ipsec_ipcomp_algo_names, sa->ipcomp_algo));
+			     sa->ipcomp->common.fqn);
 			return false;
 		}
 
@@ -1602,8 +1578,8 @@ static bool netlink_add_sa(const struct kernel_sa *sa, bool replace,
 
 	if (sa->nic_offload_dev) {
 		struct xfrm_user_offload xuo = {
-			.flags = (sa->inbound ? XFRM_OFFLOAD_INBOUND : 0) |
-				(addrtypeof(sa->src.address) == AF_INET6 ? XFRM_OFFLOAD_IPV6 : 0),
+			.flags = ((sa->inbound ? XFRM_OFFLOAD_INBOUND : 0) |
+				  (address_type(sa->src.address) == &ipv6_info ? XFRM_OFFLOAD_IPV6 : 0)),
 			.ifindex = if_nametoindex(sa->nic_offload_dev),
 		};
 
@@ -1659,8 +1635,12 @@ static bool netlink_add_sa(const struct kernel_sa *sa, bool replace,
  * @param sa Kernel SA to be deleted
  * @return bool True if successful
  */
-static bool netlink_del_sa(const struct kernel_sa *sa,
-			   struct logger *logger)
+static bool xfrm_del_ipsec_spi(ipsec_spi_t spi,
+			       const struct ip_protocol *proto,
+			       const ip_address *src_address,
+			       const ip_address *dst_address,
+			       const char *story,
+			       struct logger *logger)
 {
 	struct {
 		struct nlmsghdr n;
@@ -1672,19 +1652,17 @@ static bool netlink_del_sa(const struct kernel_sa *sa,
 	req.n.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
 	req.n.nlmsg_type = XFRM_MSG_DELSA;
 
-	req.id.daddr = xfrm_from_address(sa->dst.address);
+	req.id.daddr = xfrm_from_address(dst_address);
 
-	req.id.spi = sa->spi;
-	req.id.family = addrtypeof(sa->src.address);
-	req.id.proto = sa->proto->ipproto;
+	req.id.spi = spi;
+	req.id.family = address_type(src_address)->af;
+	req.id.proto = proto->ipproto;
 
 	req.n.nlmsg_len = NLMSG_ALIGN(NLMSG_LENGTH(sizeof(req.id)));
 
-	dbg("XFRM: deleting IPsec SA with reqid %d", sa->reqid);
-
 	int recv_errno;
 	return sendrecv_xfrm_msg(&req.n, NLMSG_NOOP, NULL,
-				 "Del SA", sa->story,
+				 "Del SA", story,
 				 &recv_errno, logger);
 }
 
@@ -1729,21 +1707,23 @@ static ip_packet packet_from_xfrm_selector(const struct ip_info *afi,
 			       protocol, ip_nport(sel->sport), ip_nport(sel->dport));
 }
 
+static const void *nlmsg_data(struct nlmsghdr *n, size_t size, struct logger *logger, where_t where)
+{
+	if (n->nlmsg_len < NLMSG_LENGTH(size)) {
+		sparse_buf sb;
+		llog(RC_LOG, logger,
+		     "%s got %s message with length %"PRIu32" < %zu bytes; ignore message",
+		     where->func,
+		     str_sparse(xfrm_type_names, n->nlmsg_type, &sb),
+		     n->nlmsg_len, size);
+		return NULL;
+	}
+	dbg("xfrm netlink msg len %zu", (size_t) n->nlmsg_len);
+	return NLMSG_DATA(n);
+}
+
 static void netlink_acquire(struct nlmsghdr *n, struct logger *logger)
 {
-	struct xfrm_user_acquire *acquire;
-	shunk_t sec_label = NULL_HUNK;
-
-	dbg("xfrm netlink msg len %zu", (size_t) n->nlmsg_len);
-
-	if (n->nlmsg_len < NLMSG_LENGTH(sizeof(*acquire))) {
-		llog(RC_LOG, logger,
-		     "netlink_acquire got message with length %zu < %zu bytes; ignore message",
-		     (size_t) n->nlmsg_len,
-		     sizeof(*acquire));
-		return;
-	}
-
 	/*
 	 * WARNING: netlink only guarantees 32-bit alignment.
 	 * See NLMSG_ALIGNTO in the kernel's include/uapi/linux/netlink.h.
@@ -1760,8 +1740,13 @@ static void netlink_acquire(struct nlmsghdr *n, struct logger *logger)
 	 * This isn't safe when the kernel and userland may
 	 * be compiled with different models.
 	 */
-	acquire = NLMSG_DATA(n);	/* insufficiently aligned */
+	const struct xfrm_user_acquire *acquire = /* insufficiently unaligned */
+		nlmsg_data(n, sizeof(*acquire), logger, HERE);
+	if (acquire == NULL) {
+		return;
+	}
 
+	shunk_t sec_label = NULL_HUNK;
 	const struct ip_info *afi = aftoinfo(acquire->policy.sel.family);
 	if (afi == NULL) {
 		llog(RC_LOG, logger,
@@ -1884,9 +1869,8 @@ static void netlink_shunt_expire(struct xfrm_userpolicy_info *pol,
 	ip_address dst = address_from_xfrm(afi, &pol->sel.daddr);
 	const struct ip_protocol *transport_proto = protocol_by_ipproto(pol->sel.proto);
 
-	if (delete_bare_shunt(&src, &dst, transport_proto,
-			      /*skip_policy_delete?*/false,
-			      "delete expired bare shunt", logger)) {
+	if (flush_bare_shunt(&src, &dst, transport_proto, EXPECT_KERNEL_POLICY_OK,
+			     "delete expired bare shunt", logger)) {
 		dbg("netlink_shunt_expire() called delete_bare_shunt() with success");
 	} else {
 		llog(RC_LOG, logger,
@@ -1901,8 +1885,9 @@ static void process_addr_chage(struct nlmsghdr *n, struct logger *logger)
 	size_t msg_size = IFA_PAYLOAD (n);
 	ip_address ip;
 
+	sparse_buf sb;
 	dbg("xfrm netlink address change %s msg len %zu",
-	    sparse_val_show(rtm_type_names, n->nlmsg_type),
+	    str_sparse(rtm_type_names, n->nlmsg_type, &sb),
 	    (size_t) n->nlmsg_len);
 
 	while (RTA_OK(rta, msg_size)) {
@@ -1937,10 +1922,13 @@ static void process_addr_chage(struct nlmsghdr *n, struct logger *logger)
 			break;
 
 		default:
+		{
+			sparse_buf sb;
 			dbg("IKEv2 received address %s type %u",
-			    sparse_val_show(rtm_type_names, n->nlmsg_type),
+			    str_sparse(rtm_type_names, n->nlmsg_type, &sb),
 			    rta->rta_type);
 			break;
+		}
 		}
 
 		rta = RTA_NEXT(rta, msg_size);
@@ -1949,7 +1937,28 @@ static void process_addr_chage(struct nlmsghdr *n, struct logger *logger)
 
 static void netlink_policy_expire(struct nlmsghdr *n, struct logger *logger)
 {
-	struct xfrm_user_polexpire *upe;
+	/*
+	 * WARNING: netlink only guarantees 32-bit alignment.
+	 * See NLMSG_ALIGNTO in the kernel's include/uapi/linux/netlink.h.
+	 * BUT some fields in struct xfrm_user_acquire are 64-bit and so access
+	 * may be improperly aligned.  This will fail on a few strict
+	 * architectures (it does break C rules).
+	 *
+	 * WARNING: this code's understanding to the XFRM netlink
+	 * messages is from programs/pluto/linux26/xfrm.h.
+	 * There is no guarantee that this matches the kernel's
+	 * understanding.
+	 *
+	 * Many things are defined to be int or unsigned int.
+	 * This isn't safe when the kernel and userland may
+	 * be compiled with different models.
+	 */
+	const struct xfrm_user_polexpire *upe = /* insufficiently aligned */
+		nlmsg_data(n, sizeof(*upe), logger, HERE);
+	if (upe != NULL) {
+		return;
+	}
+
 	ip_address src, dst;
 
 	struct {
@@ -1958,15 +1967,6 @@ static void netlink_policy_expire(struct nlmsghdr *n, struct logger *logger)
 	} req;
 	struct nlm_resp rsp;
 
-	if (n->nlmsg_len < NLMSG_LENGTH(sizeof(*upe))) {
-		llog(RC_LOG, logger,
-			    "netlink_policy_expire got message with length %zu < %zu bytes; ignore message",
-			    (size_t) n->nlmsg_len,
-			    sizeof(*upe));
-		return;
-	}
-
-	upe = NLMSG_DATA(n);
 	xfrm2ip(&upe->pol.sel.saddr, &src, upe->pol.sel.family);
 	xfrm2ip(&upe->pol.sel.daddr, &dst, upe->pol.sel.family);
 	address_buf a;
@@ -2011,17 +2011,6 @@ static void netlink_policy_expire(struct nlmsghdr *n, struct logger *logger)
 
 static void netlink_expire(struct nlmsghdr *n, struct logger *logger)
 {
-	struct xfrm_user_expire *expire; /* not aligned */
-
-	dbg("xfrm netlink msg len %zu", (size_t) n->nlmsg_len);
-	if (n->nlmsg_len < NLMSG_LENGTH(sizeof(*expire))) {
-		llog(RC_LOG, logger,
-		     "netlink_acquire got message with length %zu < %zu bytes; ignore message",
-		     (size_t) n->nlmsg_len,
-		     sizeof(*expire));
-		return;
-	}
-
 	/*
 	 * WARNING: netlink only guarantees 32-bit alignment.
 	 * See NLMSG_ALIGNTO in the kernel's include/uapi/linux/netlink.h.
@@ -2038,7 +2027,11 @@ static void netlink_expire(struct nlmsghdr *n, struct logger *logger)
 	 * This isn't safe when the kernel and userland may
 	 * be compiled with different models.
 	 */
-	expire = NLMSG_DATA(n);	/* insufficiently aligned */
+	const struct xfrm_user_expire *expire = /* insufficiently aligned */
+		nlmsg_data(n, sizeof(*expire), logger, HERE);
+	if (expire == NULL) {
+		return;
+	}
 
 	const struct ip_info *afi = aftoinfo(expire->state.family);
 	if (afi == NULL) {
@@ -2090,8 +2083,9 @@ static bool netlink_get(int fd, struct logger *logger)
 		return true;
 	} else if (addr.nl_pid != 0) {
 		/* not for us: ignore */
+		sparse_buf sb;
 		dbg("kernel: netlink_get: ignoring %s message from process %u",
-		    sparse_val_show(xfrm_type_names, rsp.n.nlmsg_type),
+		    str_sparse(xfrm_type_names, rsp.n.nlmsg_type, &sb),
 		    addr.nl_pid);
 		return true;
 	} else if ((size_t)r != rsp.n.nlmsg_len) {
@@ -2101,8 +2095,9 @@ static bool netlink_get(int fd, struct logger *logger)
 		return true;
 	}
 
+	sparse_buf sb;
 	dbg("kernel: netlink_get: %s message",
-	    sparse_val_show(xfrm_type_names, rsp.n.nlmsg_type));
+	    str_sparse(xfrm_type_names, rsp.n.nlmsg_type, &sb));
 
 	switch (rsp.n.nlmsg_type) {
 	case XFRM_MSG_ACQUIRE:
@@ -2136,14 +2131,15 @@ static void netlink_process_msg(int fd, struct logger *logger)
 	do {} while (netlink_get(fd, logger));
 }
 
-static ipsec_spi_t netlink_get_spi(const ip_address *src,
-				   const ip_address *dst,
-				   const struct ip_protocol *proto,
-				   bool tunnel_mode,
-				   reqid_t reqid,
-				   uintmax_t min, uintmax_t max,
-				   const char *story,
-				   struct logger *logger)
+static ipsec_spi_t xfrm_get_ipsec_spi(ipsec_spi_t avoid UNUSED,
+				      const ip_address *src,
+				      const ip_address *dst,
+				      const struct ip_protocol *proto,
+				      bool tunnel_mode,
+				      reqid_t reqid,
+				      uintmax_t min, uintmax_t max,
+				      const char *story,
+				      struct logger *logger)
 {
 	struct {
 		struct nlmsghdr n;
@@ -2160,7 +2156,7 @@ static ipsec_spi_t netlink_get_spi(const ip_address *src,
 	req.spi.info.mode = tunnel_mode;
 	req.spi.info.reqid = reqid;
 	req.spi.info.id.proto = proto->ipproto;
-	req.spi.info.family = addrtypeof(src);
+	req.spi.info.family = address_type(src)->af;
 
 	req.n.nlmsg_len = NLMSG_ALIGN(NLMSG_LENGTH(sizeof(req.spi)));
 
@@ -2176,147 +2172,13 @@ static ipsec_spi_t netlink_get_spi(const ip_address *src,
 
 	if (rsp.n.nlmsg_len < NLMSG_LENGTH(sizeof(rsp.u.sa))) {
 		llog(RC_LOG, logger,
-		     "kernel: netlink_get_spi: XFRM_MSG_ALLOCSPI returned message with length %zu < %zu bytes; ignore message",
+		     "xfrm: netlink_get_spi: XFRM_MSG_ALLOCSPI returned message with length %zu < %zu bytes; ignore message",
 		     (size_t) rsp.n.nlmsg_len,
 		     sizeof(rsp.u.sa));
 		return 0;
 	}
 
-	dbg("kernel: netlink_get_spi: allocated 0x%x for %s",
-	    ntohl(rsp.u.sa.id.spi), story);
 	return rsp.u.sa.id.spi;
-}
-
-/* Check if there was traffic on given SA during the last idle_max
- * seconds. If TRUE, the SA was idle and DPD exchange should be performed.
- * If FALSE, DPD is not necessary. We also return TRUE for errors, as they
- * could mean that the SA is broken and needs to be replace anyway.
- *
- * note: this mutates *st by calling get_sa_info
- */
-static bool netlink_eroute_idle(struct state *st, deltatime_t idle_max)
-{
-	deltatime_t idle_time;
-
-	passert(st != NULL);
-	return !get_sa_info(st, true, &idle_time) ||
-		deltatime_cmp(idle_time, >=, idle_max);
-}
-
-static void netlink_process_raw_ifaces(struct raw_iface *rifaces, struct logger *logger)
-{
-	struct raw_iface *ifp;
-	ip_address lip;	/* --listen filter option */
-
-	if (pluto_listen) {
-		err_t e = ttoaddress_num(shunk1(pluto_listen), NULL/*UNSPEC*/, &lip);
-
-		if (e != NULL) {
-			DBG_log("invalid listen= option ignored: %s", e);
-			pluto_listen = NULL;
-		}
-		address_buf b;
-		dbg("Only looking to listen on %s", str_address(&lip, &b));
-	}
-
-	/*
-	 * Find all virtual/real interface pairs.
-	 * For each real interface...
-	 */
-	for (ifp = rifaces; ifp != NULL; ifp = ifp->next) {
-		struct raw_iface *v = NULL;	/* matching ipsecX interface */
-		bool after = false;	/* has vfp passed ifp on the list? */
-		bool bad = false;
-		struct raw_iface *vfp;
-
-		/* ignore if virtual (ipsec*) interface */
-		if (startswith(ifp->name, IPSECDEVPREFIX))
-			continue;
-
-		/* ignore if virtual (mast*) interface */
-		if (startswith(ifp->name, MASTDEVPREFIX))
-			continue;
-
-		for (vfp = rifaces; vfp != NULL; vfp = vfp->next) {
-			if (vfp == ifp) {
-				after = true;
-			} else if (sameaddr(&ifp->addr, &vfp->addr)) {
-				/*
-				 * Different entries with matching IP
-				 * addresses.
-				 *
-				 * Many interesting cases.
-				 */
-				if (startswith(vfp->name, IPSECDEVPREFIX)) {
-					if (v != NULL) {
-						ipstr_buf b;
-
-						llog(RC_LOG_SERIOUS, logger,
-							    "ipsec interfaces %s and %s share same address %s",
-							    v->name, vfp->name,
-							    ipstr(&ifp->addr, &b));
-						bad = true;
-					} else {
-						/* current winner */
-						v = vfp;
-					}
-				} else {
-					/*
-					 * ugh: a second real interface with
-					 * the same IP address "after" allows
-					 * us to avoid double reporting.
-					 */
-					if (after) {
-						bad = true;
-						break;
-					}
-					continue;
-				}
-			}
-		}
-
-		if (bad)
-			continue;
-
-		v = ifp;
-
-		/* what if we didn't find a virtual interface? */
-		if (v == NULL) {
-			address_buf b;
-			dbg("IP interface %s %s has no matching ipsec* interface -- ignored",
-			    ifp->name, str_address(&ifp->addr, &b));
-			continue;
-		}
-
-		/*
-		 * We've got all we need; see if this is a new thing:
-		 * search old interfaces list.
-		 */
-
-		/*
-		 * last check before we actually add the entry.
-		 *
-		 * ignore if --listen is specified and we do not match
-		 */
-		if (pluto_listen != NULL && !sameaddr(&lip, &ifp->addr)) {
-			ipstr_buf b;
-
-			llog(RC_LOG, logger,
-				    "skipping interface %s with %s",
-				    ifp->name, ipstr(&ifp->addr, &b));
-			continue;
-		}
-
-		add_or_keep_iface_dev(ifp, logger);
-	}
-
-	/* delete the raw interfaces list */
-	while (rifaces != NULL) {
-		struct raw_iface *t = rifaces;
-
-		rifaces = t->next;
-		pfree(t);
-	}
 }
 
 /*
@@ -2344,7 +2206,7 @@ static bool netlink_get_sa(const struct kernel_sa *sa, uint64_t *bytes,
 	req.id.daddr = xfrm_from_address(sa->dst.address);
 
 	req.id.spi = sa->spi;
-	req.id.family = addrtypeof(sa->src.address);
+	req.id.family = address_type(sa->src.address)->af;
 	req.id.proto = sa->proto->ipproto;
 
 	req.n.nlmsg_len = NLMSG_ALIGN(NLMSG_LENGTH(sizeof(req.id)));
@@ -2362,88 +2224,60 @@ static bool netlink_get_sa(const struct kernel_sa *sa, uint64_t *bytes,
 }
 
 /* add bypass policies/holes icmp */
-static bool netlink_bypass_policy(int family, int proto, int port,
-				  struct logger *logger)
+static bool add_icmpv6_bypass_policy(int port, struct logger *logger)
 {
+	/* icmp is packed into [sd]port */
+	uint16_t icmp_type = port >> 8;
+	uint16_t icmp_code = port & 0xFF;
+
 	struct {
 		struct nlmsghdr n;
-		union {
-			struct xfrm_userpolicy_info p;
-			struct xfrm_userpolicy_id id;
-		} u;
-		char data[MAX_NETLINK_DATA_SIZE];
-	} req;
+		struct xfrm_userpolicy_info p;
+	} req = {
+		.n = {
+			.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK,
+			.nlmsg_type = XFRM_MSG_UPDPOLICY,
+			.nlmsg_len = NLMSG_ALIGN(NLMSG_LENGTH(sizeof(req.p))),
+		},
+		.p = {
+			.priority = 1, /* give admin prio 0 as override */
+			.action = XFRM_POLICY_ALLOW,
+			.share = XFRM_SHARE_ANY,
 
-	zero(&req);
+			.lft.soft_byte_limit = XFRM_INF,
+			.lft.soft_packet_limit = XFRM_INF,
+			.lft.hard_byte_limit = XFRM_INF,
+			.lft.hard_packet_limit = XFRM_INF,
 
-	req.n.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+			.sel.proto = IPPROTO_ICMPV6,
+			.sel.family = AF_INET6,
+			/* pack icmp into ports */
+			.sel.sport = htons(icmp_type),
+			.sel.dport = htons(icmp_code),
+			.sel.sport_mask = 0xffff,
+		},
+	};
 
-	req.n.nlmsg_type = XFRM_MSG_UPDPOLICY;
-	req.n.nlmsg_len = NLMSG_ALIGN(NLMSG_LENGTH(sizeof(req.u.p)));
+	const char *text = "add port bypass";
 
-	req.u.p.dir = XFRM_POLICY_IN;
-	req.u.p.priority = 1; /* give admin prio 0 as override */
-	req.u.p.action = XFRM_POLICY_ALLOW;
-	req.u.p.share = XFRM_SHARE_ANY;
+	/*
+	 * EXPECT_NO_INBOUND means no fail on missing and/or
+	 * success.
+	 */
+	req.p.dir = XFRM_POLICY_IN;
+	if (!sendrecv_xfrm_policy(&req.n, EXPECT_KERNEL_POLICY_OK,
+				  text, "(in)", logger))
+		return false;
 
-	req.u.p.lft.soft_byte_limit = XFRM_INF;
-	req.u.p.lft.soft_packet_limit = XFRM_INF;
-	req.u.p.lft.hard_byte_limit = XFRM_INF;
-	req.u.p.lft.hard_packet_limit = XFRM_INF;
+	req.p.dir = XFRM_POLICY_FWD;
+	if (!sendrecv_xfrm_policy(&req.n, EXPECT_KERNEL_POLICY_OK,
+				  text, "(fwd)", logger))
+		return false;
 
-	req.u.p.sel.proto = proto;
-	req.u.p.sel.family = family;
-
-	const char* text = "add port bypass";
-
-	if (proto == IPPROTO_ICMPV6) {
-		uint16_t icmp_type;
-		uint16_t icmp_code;
-
-		icmp_type = port >> 8;
-		icmp_code = port & 0xFF;
-		req.u.p.sel.sport = htons(icmp_type);
-		req.u.p.sel.dport = htons(icmp_code);
-		req.u.p.sel.sport_mask = 0xffff;
-
-		/*
-		 * EXPECT_NO_INBOUND means no fail on missing and/or
-		 * success.
-		 */
-		if (!sendrecv_xfrm_policy(&req.n, EXPECT_NO_INBOUND,
-					  text, "(in)", logger))
-			return false;
-
-		req.u.p.dir = XFRM_POLICY_FWD;
-
-		if (!sendrecv_xfrm_policy(&req.n, EXPECT_NO_INBOUND,
-					  text, "(fwd)", logger))
-			return false;
-
-		req.u.p.dir = XFRM_POLICY_OUT;
-
-		if (!sendrecv_xfrm_policy(&req.n, EXPECT_NO_INBOUND,
-					  text, "(out)", logger))
-			return false;
-	} else {
-		req.u.p.sel.dport = htons(port);
-		req.u.p.sel.dport_mask = 0xffff;
-
-		if (!sendrecv_xfrm_policy(&req.n, EXPECT_NO_INBOUND,
-					  text, "(in)", logger))
-			return false;
-
-		req.u.p.dir = XFRM_POLICY_OUT;
-
-		req.u.p.sel.sport = htons(port);
-		req.u.p.sel.sport_mask = 0xffff;
-		req.u.p.sel.dport = 0;
-		req.u.p.sel.dport_mask = 0;
-
-		if (!sendrecv_xfrm_policy(&req.n, EXPECT_NO_INBOUND,
-					  text, "(out)", logger))
-			return false;
-	}
+	req.p.dir = XFRM_POLICY_OUT;
+	if (!sendrecv_xfrm_policy(&req.n, EXPECT_KERNEL_POLICY_OK,
+				  text, "(out)", logger))
+		return false;
 
 	return true;
 }
@@ -2491,15 +2325,11 @@ static void netlink_v6holes(struct logger *logger)
 		return;
 	}
 
-	if (!netlink_bypass_policy(AF_INET6, IPPROTO_ICMPV6,
-				   ICMP_NEIGHBOR_DISCOVERY,
-				   logger)) {
+	if (!add_icmpv6_bypass_policy(ICMP_NEIGHBOR_DISCOVERY, logger)) {
 		fatal(PLUTO_EXIT_KERNEL_FAIL, logger,
 		      "kernel: could not insert ICMP_NEIGHBOUR_DISCOVERY bypass policy");
 	}
-	if (!netlink_bypass_policy(AF_INET6, IPPROTO_ICMPV6,
-				   ICMP_NEIGHBOR_SOLICITATION,
-				   logger)) {
+	if (!add_icmpv6_bypass_policy(ICMP_NEIGHBOR_SOLICITATION, logger)) {
 		fatal(PLUTO_EXIT_KERNEL_FAIL, logger,
 		      "kernel: could not insert ICMP_NEIGHBOUR_SOLICITATION bypass policy");
 	}
@@ -2649,11 +2479,12 @@ static bool netlink_poke_ipsec_policy_hole(const struct iface_dev *ifd, int fd, 
 	return true;
 }
 
-static const char *xfrm_aliases[] = { "netkey", NULL, };
+static const char *xfrm_protostack_names[] = { "xfrm", "netkey", NULL, };
 
 const struct kernel_ops xfrm_kernel_ops = {
-	.kern_name = "xfrm",
-	.aliases = xfrm_aliases,
+	.protostack_names = xfrm_protostack_names,
+	.interface_name = "xfrm",
+	.updown_name = "xfrm",
 	.async_fdp = &nl_xfrm_fd,
 	.route_fdp = &nl_route_fd,
 	.replay_window = IPSEC_SA_DEFAULT_REPLAY_WINDOW,
@@ -2668,19 +2499,17 @@ const struct kernel_ops xfrm_kernel_ops = {
 	.process_msg = netlink_process_msg,
 	.raw_policy = xfrm_raw_policy,
 	.add_sa = netlink_add_sa,
-	.del_sa = netlink_del_sa,
 	.get_sa = netlink_get_sa,
 	.process_queue = NULL,
 	.grp_sa = NULL,
-	.get_spi = netlink_get_spi,
+	.get_ipsec_spi = xfrm_get_ipsec_spi,
+	.del_ipsec_spi = xfrm_del_ipsec_spi,
 	.exceptsocket = NULL,
-	.process_raw_ifaces = netlink_process_raw_ifaces,
-	.eroute_idle = netlink_eroute_idle,
 	.migrate_sa_check = netlink_migrate_sa_check,
 	.migrate_ipsec_sa = xfrm_migrate_ipsec_sa,
 	.overlap_supported = false,
 	.sha2_truncbug_support = true,
 	.v6holes = netlink_v6holes,
 	.poke_ipsec_policy_hole = netlink_poke_ipsec_policy_hole,
-	.detect_offload = netlink_detect_offload,
+	.detect_offload = xfrm_detect_offload,
 };

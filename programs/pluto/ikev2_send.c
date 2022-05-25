@@ -116,33 +116,6 @@ bool emit_v2UNKNOWN(const char *victim, enum isakmp_xchg_type exchange_type,
 }
 
 /*
- * Send the STRING out as a V2 Vendor payload.
- *
- * XXX: Perhaps someday STRING will be replaced by enum
- * known_vendorid.
- */
-bool emit_v2V(const char *string, pb_stream *outs)
-{
-	diag_t d;
-	struct ikev2_generic gen = {
-		.isag_np = 0,
-	};
-	struct pbs_out pbs;
-	d = pbs_out_struct(outs, &ikev2_vendor_id_desc, &gen, sizeof(gen), &pbs);
-	if (d != NULL) {
-		llog_diag(RC_LOG_SERIOUS, outs->outs_logger, &d, "%s", "");
-		return false;
-	}
-	d = pbs_out_raw(&pbs, string, strlen(string), string);
-	if (d != NULL) {
-		llog_diag(RC_LOG_SERIOUS, outs->outs_logger, &d, "%s", "");
-		return false;
-	}
-	close_output_pbs(&pbs);
-	return true;
-}
-
-/*
  * ship_v2N: add notify payload to the rbody
  * (See also specialized versions ship_v2Nsp and ship_v2Ns.)
  *
@@ -255,7 +228,7 @@ bool emit_v2N(v2_notification_t ntype,
 	return emit_v2Npl(ntype, outs, NULL);
 }
 
-bool emit_v2N_signature_hash_algorithms(lset_t sighash_policy,
+bool emit_v2N_SIGNATURE_HASH_ALGORITHMS(lset_t sighash_policy,
 					pb_stream *outs)
 {
 	pb_stream n_pbs;
@@ -300,7 +273,7 @@ bool emit_v2N_signature_hash_algorithms(lset_t sighash_policy,
  * that the larval child state is about to be deleted.
  */
 
-static bool emit_v2N_spi_response(struct v2_payload *response,
+static bool emit_v2N_spi_response(struct v2_message *response,
 				  struct ike_sa *ike,
 				  struct msg_digest *md,
 				  enum ikev2_sec_proto_id protoid,
@@ -344,12 +317,12 @@ static bool emit_v2N_spi_response(struct v2_payload *response,
 		 * the SPI field of the notification is set to match
 		 * the SPI of the Child SA.
 		*/
-		pexpect_fail(response->logger, HERE,
+		llog_pexpect(response->logger, HERE,
 			     "trying to send unimplemented %s notification",
 			     notify_name);
 		return false;
 	case v2N_REKEY_SA:
-		pexpect_fail(response->logger, HERE,
+		llog_pexpect(response->logger, HERE,
 			     "%s notification cannot be part of a response",
 			     notify_name);
 		return false;
@@ -377,7 +350,7 @@ void record_v2N_spi_response(struct logger *logger,
 			     enum payload_security security)
 {
 	uint8_t buf[MIN_OUTPUT_UDP_SIZE];
-	struct v2_payload response;
+	struct v2_message response;
 
 	/*
 	 * Never send a response to a response.
@@ -387,7 +360,7 @@ void record_v2N_spi_response(struct logger *logger,
 		return;
 	}
 
-	if (!open_v2_payload("v2N response", ike, logger,
+	if (!open_v2_message("v2N response", ike, logger,
 			     md/*response*/, md->hdr.isa_xchg/*same exchange type*/,
 			     buf, sizeof(buf), &response, security)) {
 		return;
@@ -398,7 +371,7 @@ void record_v2N_spi_response(struct logger *logger,
 		return;
 	}
 
-	if (!close_and_record_v2_payload(&response)) {
+	if (!close_and_record_v2_message(&response)) {
 		return;
 	}
 	pstat(ikev2_sent_notifies_e, ntype);
@@ -460,13 +433,13 @@ void send_v2N_response_from_md(struct msg_digest *md,
 	}
 
 	uint8_t buf[MIN_OUTPUT_UDP_SIZE];
-	struct pbs_out reply = open_pbs_out("unencrypted notification",
-					    buf, sizeof(buf), md->md_logger);
-	struct pbs_out rbody = open_v2_message(&reply, NULL/*no state*/,
-					       md /* response */,
-					       exchange_type);
-	if (!pbs_ok(&rbody)) {
-		pexpect_fail(md->md_logger, HERE,
+	struct v2_message response;
+	if (!open_v2_message("unencrypted notification response",
+			     NULL/*no-IKE*/, md->md_logger, md/*response*/,
+			     exchange_type,
+			     buf, sizeof(buf),
+			     &response, UNENCRYPTED_PAYLOAD)) {
+		llog_pexpect(md->md_logger, HERE,
 			     "error building header for unencrypted %s %s notification with message ID %u",
 			     exchange_name, notify_name, md->hdr.isa_msgid);
 		return;
@@ -474,21 +447,20 @@ void send_v2N_response_from_md(struct msg_digest *md,
 
 	/* build and add v2N payload to the packet */
 	shunk_t nhunk = ndata == NULL ? empty_shunk : *ndata;
-	if (!emit_v2N_hunk(ntype, nhunk, &rbody)) {
-		pexpect_fail(md->md_logger, HERE,
+	if (!emit_v2N_hunk(ntype, nhunk, response.pbs)) {
+		llog_pexpect(md->md_logger, HERE,
 			     "error building unencrypted %s %s notification with message ID %u",
 			     exchange_name, notify_name, md->hdr.isa_msgid);
 		return;
 	}
 
-	close_output_pbs(&rbody);
-	close_output_pbs(&reply);
+	close_v2_message(&response);
 
 	/*
 	 * This notification is fire-and-forget (not a proper
 	 * exchange, one with retrying) so it is not saved.
 	 */
-	send_pbs_out_using_md(md, "v2 notify", &reply);
+	send_pbs_out_using_md(md, "v2 notify", &response.message);
 
 	pstat(ikev2_sent_notifies_e, ntype);
 }
@@ -512,8 +484,8 @@ stf_status record_v2_informational_request(const char *name,
 	 */
 	uint8_t buffer[MIN_OUTPUT_UDP_SIZE];	/* ??? large enough for any informational? */
 
-	struct v2_payload request;
-	if (!open_v2_payload(name, ike, sender->st_logger,
+	struct v2_message request;
+	if (!open_v2_message(name, ike, sender->st_logger,
 			     NULL/*request*/, ISAKMP_v2_INFORMATIONAL,
 			     buffer, sizeof(buffer), &request,
 			     ENCRYPTED_PAYLOAD)) {
@@ -524,7 +496,7 @@ stf_status record_v2_informational_request(const char *name,
 		return STF_INTERNAL_ERROR;
 	}
 
-	if (!close_and_record_v2_payload(&request)) {
+	if (!close_and_record_v2_message(&request)) {
 		return STF_INTERNAL_ERROR;
 	}
 

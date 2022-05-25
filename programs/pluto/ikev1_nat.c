@@ -34,10 +34,10 @@
 #include "ikev1_nat.h"
 #include "state.h"
 #include "connections.h"
-#include "vendor.h"
 #include "iface.h"
 #include "ip_info.h"
 #include "pending.h"
+#include "ikev1_vendorid.h"
 
 /*
  * Add NAT-Traversal VIDs (supported ones)
@@ -61,19 +61,21 @@ bool nat_traversal_insert_vid(pb_stream *outs, const struct connection *c)
 	switch (c->ikev1_natt) {
 	case NATT_RFC:
 		dbg("skipping VID_NATT drafts");
-		return out_vid(outs, VID_NATT_RFC);
+		return out_v1VID(outs, VID_NATT_RFC);
 
 	case NATT_BOTH:
 		dbg("sending draft and RFC NATT VIDs");
-		if (!out_vid(outs, VID_NATT_RFC))
-			return false;
-		/* FALL THROUGH */
+		return (out_v1VID(outs, VID_NATT_RFC) &&
+			/* drafts */
+			out_v1VID(outs, VID_NATT_IETF_03) &&
+			out_v1VID(outs, VID_NATT_IETF_02_N) &&
+			out_v1VID(outs, VID_NATT_IETF_02));
+
 	case NATT_DRAFTS:
 		dbg("skipping VID_NATT_RFC");
-		return
-			out_vid(outs, VID_NATT_IETF_03) &&
-			out_vid(outs, VID_NATT_IETF_02_N) &&
-			out_vid(outs, VID_NATT_IETF_02);
+		return (out_v1VID(outs, VID_NATT_IETF_03) &&
+			out_v1VID(outs, VID_NATT_IETF_02_N) &&
+			out_v1VID(outs, VID_NATT_IETF_02));
 
 	case NATT_NONE:
 		/* This should never be reached, but makes compiler happy */
@@ -105,7 +107,8 @@ static enum natt_method nat_traversal_vid_to_method(enum known_vendorid nat_t_vi
 	case VID_NATT_IETF_08:
 	case VID_NATT_DRAFT_IETF_IPSEC_NAT_T_IKE:
 		dbg("NAT-T VID draft-ietf-ipsc-nat-t-ike-04 to 08 assumed to function as RFC 3947 ");
-		/* FALL THROUGH */
+		return NAT_TRAVERSAL_METHOD_IETF_RFC;
+
 	case VID_NATT_RFC:
 		dbg("returning NAT-T method NAT_TRAVERSAL_METHOD_IETF_RFC");
 		return NAT_TRAVERSAL_METHOD_IETF_RFC;
@@ -254,7 +257,7 @@ void nat_traversal_natoa_lookup(struct msg_digest *md,
 	passert(md->iface != NULL);
 
 	/* Initialize NAT-OA */
-	hv->st_nat_oa = ipv4_info.address.any;
+	hv->st_nat_oa = ipv4_info.address.unspec;
 
 	/* Count NAT-OA */
 	const struct payload_digest *p;
@@ -312,13 +315,14 @@ void nat_traversal_natoa_lookup(struct msg_digest *md,
 		return;
 	}
 
-	ipstr_buf b;
-	dbg("received NAT-OA: %s", ipstr(&ip, &b));
-
-	if (address_is_any(ip)) {
+	if (!address_is_specified(ip)) {
+		address_buf b;
 		llog(RC_LOG_SERIOUS, logger,
-			    "NAT-Traversal: received 0.0.0.0 NAT-OA...");
+		     "NAT-Traversal: received %s NAT-OA...",
+		     str_address(&ip, &b));
 	} else {
+		address_buf b;
+		dbg("received NAT-OA: %s", str_address(&ip, &b));
 		hv->st_nat_oa = ip;
 	}
 }

@@ -1,6 +1,6 @@
-/* IKEv2 DELETE Exchange
+/* IKEv2 DELETE Exchange, for Libreswan
  *
- * Copyright (C) 2020 Andrew Cagney
+ * Copyright (C) 2020-2022 Andrew Cagney
  *
  * This program is free software; you can redistribute it and/or modify it
  * under the terms of the GNU General Public License as published by the
@@ -37,8 +37,8 @@ bool record_v2_delete(struct ike_sa *ike, struct state *st)
 {
 	uint8_t buf[MIN_OUTPUT_UDP_SIZE];
 
-	struct v2_payload request;
-	if (!open_v2_payload("informational exchange delete request",
+	struct v2_message request;
+	if (!open_v2_message("informational exchange delete request",
 			     ike, st->st_logger,
 			     NULL/*request*/, ISAKMP_v2_INFORMATIONAL,
 			     buf, sizeof(buf), &request,
@@ -81,16 +81,16 @@ bool record_v2_delete(struct ike_sa *ike, struct state *st)
 		close_output_pbs(&del_pbs);
 	}
 
-	if (!close_and_record_v2_payload(&request)) {
+	if (!close_and_record_v2_message(&request)) {
 		return false;
 	}
 
 	return true;
 }
 
-static stf_status send_v2_delete_ike_request(struct ike_sa *ike,
-					     struct child_sa *unused_child UNUSED,
-					     struct msg_digest *md)
+static stf_status initiate_v2_delete_ike_request(struct ike_sa *ike,
+						 struct child_sa *unused_child UNUSED,
+						 struct msg_digest *md)
 {
 	pexpect(md == NULL);
 	if (!record_v2_delete(ike, &ike->sa)) {
@@ -101,9 +101,9 @@ static stf_status send_v2_delete_ike_request(struct ike_sa *ike,
 	return STF_OK;
 }
 
-static stf_status send_v2_delete_child_request(struct ike_sa *ike,
-					       struct child_sa *child,
-					       struct msg_digest *md)
+static stf_status initiate_v2_delete_child_request(struct ike_sa *ike,
+						   struct child_sa *child,
+						   struct msg_digest *md)
 {
 	pexpect(md == NULL);
 	pexpect(child != NULL);
@@ -148,8 +148,10 @@ static const struct v2_state_transition v2_delete_ike = {
 	.story = "delete IKE SA",
 	.state = STATE_V2_ESTABLISHED_IKE_SA,
 	.next_state = STATE_V2_IKE_SA_DELETE,
-	.send = MESSAGE_REQUEST,
-	.processor = send_v2_delete_ike_request,
+	.exchange = ISAKMP_v2_INFORMATIONAL,
+	.send_role = MESSAGE_REQUEST,
+	.processor = initiate_v2_delete_ike_request,
+	.llog_success = ldbg_v2_success,
 	.timeout_event =  EVENT_RETAIN,
 };
 
@@ -157,8 +159,10 @@ static const struct v2_state_transition v2_delete_child = {
 	.story = "delete CHILD SA",
 	.state = STATE_V2_ESTABLISHED_IKE_SA,
 	.next_state = STATE_V2_ESTABLISHED_IKE_SA,
-	.send = MESSAGE_REQUEST,
-	.processor = send_v2_delete_child_request,
+	.exchange = ISAKMP_v2_INFORMATIONAL,
+	.send_role = MESSAGE_REQUEST,
+	.processor = initiate_v2_delete_child_request,
+	.llog_success = ldbg_v2_success,
 	.timeout_event =  EVENT_RETAIN,
 };
 
@@ -166,9 +170,8 @@ void submit_v2_delete_exchange(struct ike_sa *ike, struct child_sa *child)
 {
 	const struct v2_state_transition *transition =
 		(child != NULL ? &v2_delete_child : &v2_delete_ike);
-	v2_msgid_queue_initiator(ike, child, NULL,
-				 ISAKMP_v2_INFORMATIONAL,
-				 transition);
+	pexpect(transition->exchange == ISAKMP_v2_INFORMATIONAL);
+	v2_msgid_queue_initiator(ike, child, transition);
 }
 
 bool process_v2D_requests(bool *del_ike, struct ike_sa *ike, struct msg_digest *md,
@@ -255,7 +258,7 @@ bool process_v2D_requests(bool *del_ike, struct ike_sa *ike, struct msg_digest *
 
 		switch (v2del->isad_protoid) {
 		case PROTO_ISAKMP:
-			passert_fail(ike->sa.st_logger, HERE, "unexpected IKE delete");
+			llog_passert(ike->sa.st_logger, HERE, "unexpected IKE delete");
 
 		case PROTO_IPSEC_AH: /* Child SAs */
 		case PROTO_IPSEC_ESP: /* Child SAs */
@@ -374,7 +377,7 @@ bool process_v2D_responses(struct ike_sa *ike, struct msg_digest *md)
 
 		switch (v2del->isad_protoid) {
 		case PROTO_ISAKMP:
-			passert_fail(ike->sa.st_logger, HERE, "unexpected IKE delete");
+			llog_passert(ike->sa.st_logger, HERE, "unexpected IKE delete");
 
 		case PROTO_IPSEC_AH: /* Child SAs */
 		case PROTO_IPSEC_ESP: /* Child SAs */

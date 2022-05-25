@@ -39,6 +39,8 @@ LIB = libswan.a
 
 OBJS += x509dn.o asn1.o oid.o
 
+OBJS += authby.o
+
 OBJS += constants.o \
 	id.o \
 	initaddr.o \
@@ -46,17 +48,23 @@ OBJS += constants.o \
 	lswconf.o \
 	lswfips.o \
 	sameaddr.o \
-	secrets.o \
 	subnettypeof.o ttodata.o \
 	ttosaid.o \
 	ttosubnet.o \
 	ttoul.o \
 	secitem_chunk.o \
-	base64_pubkey.o \
 	lswnss.o \
 	alg_byname.o
 
+OBJS += clone_shunk_tokens.o
+OBJS += secrets.o
+OBJS += pubkey_rsa.o
+OBJS += pubkey_ecdsa.o
+OBJS += base64_pubkey.o
+
+OBJS += sparse_names.o
 OBJS += ttoaddress.o
+OBJS += ttoaddress_list_num.o
 OBJS += ttoprotocol.o
 OBJS += alloc.o
 OBJS += alloc_printf.o
@@ -69,24 +77,27 @@ OBJS += certs.o
 OBJS += reqid.o
 OBJS += keyid.o
 
-ifeq ($(USE_XFRM),true)
+ifneq ($(LINUX_VARIANT),)
 OBJS += addr_lookup.o
 OBJS += kernel_netlink_reply.o
 OBJS += kernel_netlink_query.o
 ifeq ($(USE_XFRM_INTERFACE), true)
- OBJS += netlink_attrib.o
+OBJS += netlink_attrib.o
 endif
+endif
+
+ifneq ($(BSD_VARIANT),)
+OBJS += resolve_default_route_bsd.o
 endif
 
 OBJS += log_ip.o
 OBJS += fd.o
-OBJS += kernel_alg.o
-OBJS += kernel_sadb.o
 OBJS += role.o
 
-OBJS += addrtypeof.o
 OBJS += datatot.o
 OBJS += ultot.o
+
+OBJS += vendorid.o
 
 OBJS += proposals.o
 OBJS += v1_proposals.o
@@ -120,6 +131,7 @@ OBJS += ip_packet.o
 
 OBJS += lmod.o
 OBJS += lset.o
+OBJS += timescale.o
 OBJS += deltatime.o
 OBJS += realtime.o
 OBJS += monotime.o
@@ -143,19 +155,25 @@ OBJS += lswglob.o
 OBJS += global_logger.o
 OBJS += jambuf.o
 OBJS += jam_bytes.o
-OBJS += log_message.o
+OBJS += llog.o
+OBJS += llog_dump.o
 OBJS += llog_va_list.o
 OBJS += log_nss_error.o
-OBJS += jam_nss_error.o
-OBJS += jam_nss_ckm.o
-OBJS += jam_nss_ckf.o
+
 OBJS += jam_nss_cka.o
+OBJS += jam_nss_ckf.o
+OBJS += jam_nss_ckm.o
+OBJS += jam_nss_error.o
+OBJS += jam_nss_oid.o
 OBJS += jam_nss_secitem.o
 
 # Crypto code:
 
 OBJS += test_buffer.o
 OBJS += ike_alg.o
+OBJS += ike_alg_dh.o
+OBJS += ike_alg_hash_identity.o
+OBJS += ike_alg_ipcomp.o
 OBJS += ike_alg_test.o
 OBJS += ike_alg_dh_nss_ecp_ops.o
 OBJS += ike_alg_dh_nss_modp_ops.o
@@ -184,8 +202,6 @@ endif
 ifeq ($(USE_CAMELLIA),true)
 OBJS += ike_alg_camellia.o
 endif
-
-OBJS += ike_alg_dh.o
 
 ifeq ($(USE_MD5),true)
 OBJS += ike_alg_md5.o
@@ -226,6 +242,8 @@ endif
 ifeq ($(USE_UNBOUND_EVENT_H_COPY),true)
 USERLAND_INCLUDES += -I$(top_srcdir)/include/unbound
 endif
+
+OBJS += pluto_exit_code_names.o
 
 OBJS += $(abs_builddir)/version.o
 

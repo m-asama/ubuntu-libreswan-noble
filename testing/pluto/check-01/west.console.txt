@@ -40,6 +40,13 @@ west #
  ipsec keyidcheck > /dev/null || echo failed
 keyidcheck: leak detective found no leaks
 west #
+ ipsec asn1check > /dev/null || echo failed
+asn1check: leak detective found no leaks
+west #
+ ipsec vendoridcheck > /dev/null || echo failed
+vendoridcheck: Initializing NSS
+vendoridcheck: FIPS Mode: NO
+west #
  # Need to disable DNS tests; localhost is ok
 west #
  ipsec ipcheck --dns=hosts-file > /dev/null || echo failed

@@ -1,3 +1,12 @@
+libreswan (4.7-1) unstable; urgency=medium
+
+  * New upstream release
+  * move to DEP-14 branch naming
+  * refresh patches
+  * Standards-Version: bump to 4.6.1 (no changes needed)
+
+ -- Daniel Kahn Gillmor <dkg@fifthhorseman.net>  Wed, 25 May 2022 13:58:23 -0400
+
 libreswan (4.6-1) unstable; urgency=medium
 
   * New upstream version

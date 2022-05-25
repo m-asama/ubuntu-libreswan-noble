@@ -23,7 +23,7 @@ struct ip_info {
 	 * ip_address
 	 */
 	struct {
-		const ip_address any;		/* 0.0.0.0 or :: */
+		const ip_address unspec;	/* 0.0.0.0 or :: */
 		const ip_address loopback;	/* 127.0.0.1 or ::1 */
 		size_t (*jam)(struct jambuf *buf, const struct ip_info *info, const struct ip_bytes *bytes);
 		/* N.N.N.N or [MM:MM:MM...] */
@@ -76,10 +76,21 @@ struct ip_info {
 	unsigned ikev2_max_fragment_size;
 
 	/*
-	 * Sockaddr.
+	 * socket()
+	 *
+	 * PF_INET or PF_INET6; yes same value as AF_* but never know
 	 */
-	int af; /* AF_INET or AF_INET6 */
+	int pf;
+	const char *pf_name;
+
+	/*
+	 * Sockaddr.
+	 *
+	 * AF_INET or AF_INET6
+	 */
+	int af;
 	const char *af_name;
+	/* misc */
 	size_t sockaddr_size; /* sizeof(sockaddr_in) | sizeof(sockaddr_in6)? */
 	ip_address (*address_from_sockaddr)(const ip_sockaddr sa);
 	ip_port (*port_from_sockaddr)(const ip_sockaddr sa);

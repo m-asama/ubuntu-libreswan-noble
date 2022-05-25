@@ -32,11 +32,13 @@
 #include "err.h"
 #include "constants.h"
 #include "jambuf.h"		/* for typedef jam_bytes_fn */
+#include "asn1.h"
 
 struct logger;
 struct pubkey_list;
 struct fd;
 struct show;
+struct id;
 
 /*
  * NSS can actually support a much larger path length
@@ -67,16 +69,15 @@ struct generalName {
 	chunk_t name;
 };
 
-/* forward declaration */
-struct id;
 /*
  * check periodically for expired crls
  */
 extern deltatime_t crl_check_interval;
 
-extern bool same_dn(chunk_t a, chunk_t b);
-extern bool match_dn(chunk_t a, chunk_t b, int *wildcards);
-extern int dn_count_wildcards(chunk_t dn);
+extern bool same_dn(asn1_t a, asn1_t b);
+extern bool match_dn(asn1_t a, asn1_t b, int *wildcards);
+extern bool match_dn_any_order_wild(const char *prefix, asn1_t a, asn1_t b, int *wildcards);
+extern bool dn_has_wildcards(asn1_t dn);
 extern err_t atodn(const char *src, chunk_t *dn);
 extern void free_generalNames(generalName_t *gn, bool free_name);
 extern void load_crls(void);
@@ -87,14 +88,14 @@ extern void clear_ocsp_cache(void);
 /*
  * New NSS x509 converted functions
  */
-extern SECItem same_chunk_as_dercert_secitem(chunk_t chunk);
+extern SECItem same_shunk_as_dercert_secitem(shunk_t chunk);
 extern chunk_t get_dercert_from_nss_cert(CERTCertificate *cert);
 extern void select_nss_cert_id(CERTCertificate *cert, struct id *end_id);
 extern bool add_pubkey_from_nss_cert(struct pubkey_list **pubkey_db,
 				     const struct id *keyid,
 				     CERTCertificate *cert,
 				     struct logger *logger);
-extern bool trusted_ca_nss(chunk_t a, chunk_t b, int *pathlen);
+extern bool trusted_ca(asn1_t a, asn1_t b, int *pathlen);
 extern CERTCertList *get_all_certificates(struct logger *logger);
 
 /*
@@ -124,16 +125,14 @@ typedef struct {
 	char buf[512/*includes NUL and SENTINEL*/];
 } dn_buf;
 
-#define ASN1_BUF_LEN	sizeof(dn_buf)
+const char *str_dn(asn1_t dn, dn_buf *buf);
+const char *str_dn_or_null(asn1_t dn, const char *null_dn, dn_buf *buf);
 
-const char *str_dn(chunk_t dn, dn_buf *buf);
-const char *str_dn_or_null(chunk_t dn, const char *null_dn, dn_buf *buf);
-
-void jam_dn_or_null(struct jambuf *buf, chunk_t dn, const char *null_dn,
+void jam_dn_or_null(struct jambuf *buf, asn1_t dn, const char *null_dn,
 		    jam_bytes_fn *jam_bytes);
-void jam_dn(struct jambuf *buf, chunk_t dn, jam_bytes_fn *jam_bytes);
-void jam_raw_dn(struct jambuf *buf, chunk_t dn, jam_bytes_fn *jam_bytes,
+void jam_dn(struct jambuf *buf, asn1_t dn, jam_bytes_fn *jam_bytes);
+void jam_raw_dn(struct jambuf *buf, asn1_t dn, jam_bytes_fn *jam_bytes,
 		bool nss_compatible);
-err_t parse_dn(chunk_t dn);
+err_t parse_dn(asn1_t dn);
 
 #endif /* _X509_H */

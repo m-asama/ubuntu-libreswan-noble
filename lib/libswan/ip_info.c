@@ -166,7 +166,7 @@ const struct ip_info ipv4_info = {
 	.mask_cnt = 32,
 
 	/* ip_address - .address.any matches grep */
-	.address.any = { .is_set = true, .version = IPv4, }, /* 0.0.0.0 */
+	.address.unspec = { .is_set = true, .version = IPv4, }, /* 0.0.0.0 */
 	.address.loopback = { .is_set = true, .version = IPv4, .bytes = { { 127, 0, 0, 1, }, }, },
 	.address.jam = jam_ipv4_address,
 	.address.jam_wrapped = jam_ipv4_address,
@@ -189,6 +189,10 @@ const struct ip_info ipv4_info = {
 	/* ike */
 	.ikev1_max_fragment_size = ISAKMP_V1_FRAG_MAXLEN_IPv4,
 	.ikev2_max_fragment_size = ISAKMP_V2_FRAG_MAXLEN_IPv4,
+
+	/* socket() */
+	.pf = PF_INET,
+	.pf_name = "PF_INET",
 
 	/* sockaddr */
 	.af = AF_INET,
@@ -216,7 +220,7 @@ const struct ip_info ipv6_info = {
 	.mask_cnt = 128,
 
 	/* ip_address - .address.any matches grep */
-	.address.any = { .is_set = true, .version = IPv6, }, /* :: */
+	.address.unspec = { .is_set = true, .version = IPv6, }, /* :: */
 	.address.loopback = { .is_set = true, .version = IPv6, .bytes = { { [15] = 1, }, }, }, /* ::1 */
 	.address.jam = jam_ipv6_address,
 	.address.jam_wrapped = jam_ipv6_address_wrapped,
@@ -239,6 +243,10 @@ const struct ip_info ipv6_info = {
 	/* ike */
 	.ikev1_max_fragment_size = ISAKMP_V1_FRAG_MAXLEN_IPv6,
 	.ikev2_max_fragment_size = ISAKMP_V2_FRAG_MAXLEN_IPv6,
+
+	/* socket() */
+	.pf = PF_INET6,
+	.pf_name = "PF_INET6",
 
 	/* sockaddr */
 	.af = AF_INET6,
@@ -264,9 +272,13 @@ const struct ip_info *aftoinfo(int af)
 	case AF_INET6:
 		return &ipv6_info;
 	case AF_UNSPEC:
+#if 0
+		return &unspec_info;
+#else
 		return NULL;
+#endif
 	default:
-		bad_case(af);
+		return NULL;
 	}
 }
 

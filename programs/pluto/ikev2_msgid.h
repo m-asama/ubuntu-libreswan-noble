@@ -35,50 +35,46 @@ enum message_role;
  * An additional bonus is that the old v2_INVALID_MSGID ((uint32_t)-1)
  * will not match -1 - cross checking code should only compare valid
  * MSGIDs.
- *
- * While .PENDING - the list of states waiting for an open window - is
- * probably only used by the initiator code, store it in the window so
- * that struct contains everything.
  */
 
 struct v2_msgid_window {
-	monotime_t last_contact;  /* received a message */
+	monotime_t last_sent;  /* sent a message */
+	monotime_t last_recv;  /* received a message */
 	intmax_t sent;
 	intmax_t recv;
-	unsigned recv_frags;	/* number of fragments making up message */
-	intmax_t recv_wip;
-	struct v2_msgid_pending *pending;
+	unsigned recv_frags;	/* number of fragments making up incoming message */
+	/*
+	 * The Message ID for the IKE SA's's in-progress exchange(s).
+	 * If no exchange is in progress then its value is -1.
+	 *
+	 * The INITIATOR's Message ID is valid from the time the
+	 * request is sent (possibly earlier?) through to when the
+	 * response is received.
+	 *
+	 * The RESPONDER Message ID is valid for the period that the
+	 * state is processing the request.
+	 */
+	intmax_t wip;
+	/*
+	 * The SA being worked on by the exchange.
+	 *
+	 * For instance, the larval Child SA being established by an
+	 * IKE_AUTH; larval IKE or Child SA being established or
+	 * rekeyd by a CREATE_CHILD_SA exchange.
+	 */
+	struct child_sa *wip_sa;
 };
 
 struct v2_msgid_windows {
+	monotime_t last_sent;  /* sent a message */
+	monotime_t last_recv;  /* received a message */
 	struct v2_msgid_window initiator;
 	struct v2_msgid_window responder;
-};
-
-/*
- * The Message ID for the state's in-progress exchanges.  If no
- * exchange is in progress then its value is -1.
- *
- * The INITIATOR Message ID is valid from the time the request is sent
- * (earlier?) through to when the response is received.  Lookups then
- * use this to route the response to the state waiting for it.
- *
- * The RESPONDER Message ID is valid for the period that the state is
- * processing the request.
- *
- * XXX: should the also be {start,cancel}_initiator()?
- */
-
-struct v2_msgid_wip {
-	intmax_t initiator;
+	struct v2_msgid_pending *pending_requests;
 };
 
 void v2_msgid_init_ike(struct ike_sa *ike);
-void v2_msgid_init_child(struct ike_sa *ike, struct child_sa *child);
 void v2_msgid_free(struct state *st);
-
-void v2_msgid_start_responder(struct ike_sa *ike, const struct msg_digest *md);
-void v2_msgid_cancel_responder(struct ike_sa *ike, const struct msg_digest *md);
 
 bool v2_msgid_request_outstanding(struct ike_sa *ike);
 bool v2_msgid_request_pending(struct ike_sa *ike);
@@ -96,10 +92,10 @@ bool v2_msgid_request_pending(struct ike_sa *ike);
  * initiators.  It could probably be simpler, but probably only after
  * record 'n' send has been eliminated.
  */
-void v2_msgid_update_recv(struct ike_sa *ike, struct state *receiver,
-			  struct msg_digest *md);
-void v2_msgid_update_sent(struct ike_sa *ike, struct state *sender,
-			  struct msg_digest *md, enum message_role sending);
+
+void v2_msgid_start(struct ike_sa *ike, const struct msg_digest *md);
+void v2_msgid_cancel(struct ike_sa *ike, const struct msg_digest *md);
+void v2_msgid_finish(struct ike_sa *ike, const struct msg_digest *md);
 
 /*
  * Handle multiple initiators trying to send simultaneously.
@@ -117,18 +113,15 @@ void v2_msgid_update_sent(struct ike_sa *ike, struct state *sender,
  * message id up front, but only when one was available?
  */
 
-void v2_msgid_queue_initiator(struct ike_sa *ike, struct child_sa *child,
-			      struct state *owner, /*XXX: used by CREATE_CHILD_SA*/
-			      enum isakmp_xchg_type ix,
+void v2_msgid_queue_initiator(struct ike_sa *ike, struct child_sa *child/*optional*/,
 			      const struct v2_state_transition *transition);
 
 void v2_msgid_migrate_queue(struct ike_sa *from, struct child_sa *to);
 
 void v2_msgid_schedule_next_initiator(struct ike_sa *ike);
 
-void dbg_v2_msgid(struct ike_sa *ike, struct state *st, const char *msg, ...) PRINTF_LIKE(3);
-void fail_v2_msgid(where_t where, struct ike_sa *ike, struct state *st,
-		   const char *fmt, ...) PRINTF_LIKE(4);
-#define FAIL_V2_MSGID(IKE, ST, FMT, ...) fail_v2_msgid(HERE, IKE, ST, FMT,##__VA_ARGS__)
+void dbg_v2_msgid(struct ike_sa *ike, const char *msg, ...) PRINTF_LIKE(2);
+void fail_v2_msgid_where(where_t where, struct ike_sa *ike, const char *fmt, ...) PRINTF_LIKE(3);
+#define fail_v2_msgid(IKE, FMT, ...) fail_v2_msgid_where(HERE, IKE, FMT,##__VA_ARGS__)
 
 #endif

@@ -436,7 +436,7 @@ if hostname != "nic":
 
         # check version and spew all over test output
         output = subprocess.getoutput("strongswan version")
-        strongswan_version = "U5.9.4"
+        strongswan_version = "U5.9.5"
         if args.strongswan_version:
             strongswan_version = args.strongswan_version
         if not strongswan_version in output:
@@ -448,7 +448,10 @@ if hostname != "nic":
         subprocess.getoutput("setenforce 0")
 
         for directory in ("ipsec.d/", "ipsec.d/aacerts/", "ipsec.d/ocspcerts/", "ipsec.d/cacerts/", "ipsec.d/private/", "ipsec.d/certs/"):
-            os.mkdir(os.path.join("/etc/strongswan", directory))
+            dst = os.path.join("/etc/strongswan", directory)
+            if os.path.isdir(dst):
+                shutil.rmtree(dst)
+            os.mkdir(dst)
         copy_config_file(hostname, testpath, "/etc/strongswan/strongswan.conf", strict=True)
         copy_config_file(hostname, testpath, "/etc/strongswan/ipsec.conf")
         copy_config_file(hostname, testpath, "/etc/strongswan/ipsec.secrets")
@@ -503,7 +506,7 @@ if userland in ("libreswan", "openswan"):
         with open("/run/pluto/nsspw", "w") as f:
             f.write(dbpassword)
             f.write("\n")
-        with open(nssdir + "/nsspassword", "w") as f:
+        with open(ipsecdir + "/nsspassword", "w") as f:
             if args.nsspw:
                 f.write("NSS Certificate DB:" + dbpassword + "\n")
             if args.fips:

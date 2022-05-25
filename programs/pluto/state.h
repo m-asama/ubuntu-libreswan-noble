@@ -63,6 +63,7 @@ struct v2_state_transition;
 struct ikev2_ipseckey_dns; /* forward declaration of tag */
 
 struct state;   /* forward declaration of tag */
+struct eap_state;
 
 /* Oakley (Phase 1 / Main Mode) transform and attributes
  * This is a flattened/decoded version of what is represented
@@ -70,14 +71,6 @@ struct state;   /* forward declaration of tag */
  * Names are chosen to match corresponding names in state.
  */
 struct trans_attrs {
-	/*
-	 * If IPCOMP, the compession algorithm.
-	 *
-	 * XXX: code likely still relies on .encrypt having the same
-	 * value.  See below.
-	 */
-	enum ipsec_ipcomp_algo ta_comp;
-
 	/*
 	 * Let me see, the IKEV1TA_ENCRYPT field, depending on which
 	 * balls are in the air at any one moment, is used for and
@@ -128,6 +121,7 @@ struct trans_attrs {
 	/* negotiated crypto-suite */
 	const struct encrypt_desc *ta_encrypt;	/* package of encryption routines */
 	uint16_t enckeylen;			/* encryption key len (bits) */
+	const struct ipcomp_desc *ta_ipcomp;	/* package of ipcomp routines */
 	const struct prf_desc *ta_prf;		/* package of prf routines */
 	const struct integ_desc *ta_integ;	/* package of integrity routines */
 	const struct dh_desc *ta_dh;	/* Diffie-Helman-Merkel routines */
@@ -314,8 +308,10 @@ struct state {
 	struct state_timing st_timing;		/* accumulative cpu time */
 	so_serial_t st_serialno;                /* serial number (for seniority)*/
 	so_serial_t st_clonedfrom;              /* serial number of parent */
-	so_serial_t st_ike_pred;		/* IKEv2: replacing established IKE SA */
-	so_serial_t st_ipsec_pred;		/* replacing established IPsec SA */
+
+	so_serial_t st_v1_ipsec_pred;		/* IKEv1: replacing established IPsec SA */
+	so_serial_t st_v2_ike_pred;		/* IKEv2: replacing established IKE SA */
+	so_serial_t st_v2_rekey_pred;		/* IKEv2: rekeying established IKE or CHILD SA */
 
 #ifdef USE_PAM_AUTH
 	struct pam_auth *st_pam_auth;		/* per state auth/pam thread */
@@ -348,10 +344,33 @@ struct state {
 	bool st_outbound_done;			/* if true, then outgoing SA already installed */
 
 	const struct dh_desc *st_pfs_group;   /*group for Phase 2 PFS */
-	lset_t st_hash_negotiated;              /* Saving the negotiated hash values here */
 	lset_t st_policy;                       /* policy for IPsec SA */
 
 	ip_endpoint st_remote_endpoint;        /* where to send packets to */
+
+	/*
+	 * Digital Signature authentication.
+	 *
+	 * During IKE_SA_INIT, the acceptable hash algorithms are
+	 * saved in NEGOTIATED_HASHES.
+	 *
+	 * The IKE_AUTH initiator uses NEGOTIATED_HASHES + POLICY to
+	 * select HASH+SIGNER which is then used sign it's
+	 * proof-of-identity.
+	 *
+	 * The IKE_AUTH responder saves the HASH+SIGNER used by the
+	 * initiator, it then uses that + POLICY to update HASH+SIGNER,
+	 * to sign it's proof-of-identity.
+	 *
+	 * Because things can be asymetric, the initiator values are
+	 * just hints to the responder.
+	 */
+
+	struct {
+		lset_t negotiated_hashes;		/* from IKE_SA_INIT */
+		const struct hash_desc *hash;
+		const struct pubkey_signer *signer;
+	} st_v2_digsig;
 
 	/*
 	 * dhr 2013: why [.st_interface]? There was already
@@ -414,10 +433,6 @@ struct state {
 	/** IKEv2-only things **/
 	/* XXX: union { struct { .. } v1; struct {...} v2;} st? */
 
-	/* for initiator/responder during IKE_AUTH and CREATE_CHILD_SA */
-	struct child_sa *st_v2_larval_initiator_sa;
-	struct child_sa *st_v2_larval_responder_sa;
-
 	const struct v2_state_transition *st_v2_last_transition;
 	const struct v2_state_transition *st_v2_transition;
 
@@ -432,7 +447,6 @@ struct state {
 
 	enum sa_role st_sa_role;			/* who initiated the SA */
 
-	struct v2_msgid_wip st_v2_msgid_wip;		/* IKE and CHILD */
 	struct v2_msgid_windows st_v2_msgid_windows;	/* IKE */
 
 	/* message ID sequence for things we send (as initiator) */
@@ -453,9 +467,13 @@ struct state {
 	/*
 	 * IKEv2 intermediate exchange.
 	 */
-	chunk_t st_intermediate_packet_me;	/* calculated from my last Intermediate Exchange packet */
-	chunk_t st_intermediate_packet_peer;	/* calculated from peers last Intermediate Exchange packet */
-	bool st_v2_ike_intermediate_used;	/* both ends agree/use Intermediate Exchange */
+
+	struct {
+		chunk_t initiator;	/* calculated from my last Intermediate Exchange packet */
+		chunk_t responder;	/* calculated from peers last Intermediate Exchange packet */
+		bool used;		/* both ends agree/use Intermediate Exchange */
+		uint32_t id;		/* ID of last IKE_INTERMEDIATE exchange */
+	} st_v2_ike_intermediate;
 
 	/** end of IKEv2-only things **/
 
@@ -662,6 +680,9 @@ struct state {
 	PK11SymKey *st_skey_pi_nss;	/* v2 PPK for initiator */
 	PK11SymKey *st_skey_pr_nss;	/* v2 PPK for responder */
 
+	struct eap_state  *st_eap;	/* v2 EAP */
+	struct msg_digest *st_eap_sa_md; /* v2 EAP initial message with SA request */
+
 	chunk_t st_skey_initiator_salt;	/* v2 */
 	chunk_t st_skey_responder_salt;	/* v2 */
 	chunk_t st_skey_chunk_SK_pi;	/* v2 */
@@ -705,7 +726,6 @@ struct state {
 
 	struct state_event *st_v1_send_xauth_event;
 
-	monotime_t st_v2_last_liveness;			/* Time of last v2 informational (0 means never?) */
 	struct state_event *st_v2_liveness_event;
 	struct state_event *st_v2_addr_change_event;
 	struct state_event *st_v2_refresh_event;	/* REKEY / REAUTH */
@@ -719,7 +739,6 @@ struct state {
 	uint32_t st_dpd_rdupcount;		/* openbsd isakmpd bug workaround */
 	struct state_event *st_v1_dpd_event;	/* backpointer for IKEv1 DPD events */
 
-	bool st_seen_nortel_vid;                /* To work around a nortel bug */
 	struct isakmp_quirks quirks;            /* work arounds for faults in other products */
 	bool st_xauth_soft;                     /* XAUTH failed but policy is to soft fail */
 	bool st_seen_fragmentation_supported;	/* v1 frag vid; v2 frag notify */
@@ -731,7 +750,7 @@ struct state {
 	bool st_sent_redirect;			/* did we send IKEv2_REDIRECT in IKE_AUTH (response) */
 	generalName_t *st_requested_ca;		/* collected certificate requests */
 	uint8_t st_reply_xchg;
-	bool st_peer_wants_null;		/* We received IDr payload of type ID_NULL (and we allow POLICY_AUTH_NULL */
+	bool st_peer_wants_null;		/* We received IDr payload of type ID_NULL (and we allow auth=NULL / authby=NULL */
 
 	/* IKEv2 stores sec labels in the connection instance */
 	chunk_t st_v1_seen_sec_label;
@@ -741,6 +760,7 @@ struct state {
 	bool st_ike_sent_v2n_mobike_supported;	/* sent MOBIKE_SUPPORTED notify */
 	bool st_ike_seen_v2n_mobike_supported;	/* did we receive MOBIKE_SUPPORTED */
 	bool st_ike_seen_v2n_initial_contact;	/* did we receive INITIAL_CONTACT */
+	bool st_v2_childless_ikev2_supported;	/* childless exchange? */
 };
 
 /*
@@ -768,9 +788,12 @@ struct state {
 
 struct ike_sa { struct state sa; };
 struct ike_sa *ike_sa(struct state *st, where_t where);
-struct ike_sa *pexpect_ike_sa(struct state *st);
+struct ike_sa *pexpect_ike_sa_where(struct state *st, where_t where);
+#define pexpect_ike_sa(ST) pexpect_ike_sa_where(ST, HERE)
+
 struct child_sa { struct state sa; };
-struct child_sa *pexpect_child_sa(struct state *st);
+struct child_sa *pexpect_child_sa_where(struct state *st, where_t where);
+#define pexpect_child_sa(ST) pexpect_child_sa_where(ST, HERE)
 
 /* global variables */
 
@@ -783,7 +806,8 @@ extern bool states_use_connection(const struct connection *c);
 
 struct ike_sa *new_v1_istate(struct connection *c, struct fd *whackfd);
 struct ike_sa *new_v1_rstate(struct connection *c, struct msg_digest *md);
-struct state *ikev1_duplicate_state(struct connection *c, struct state *st, struct fd *whackfd);
+struct state *ikev1_duplicate_state(struct connection *c, struct state *st,
+				    enum sa_role sa_role, struct fd *whackfd);
 
 struct ike_sa *new_v2_ike_state(struct connection *c,
 				const struct v2_state_transition *transition,
@@ -809,7 +833,6 @@ void jam_v2_transition(struct jambuf *buf, const struct v2_state_transition *tra
 extern void init_states(void);
 extern void rehash_state(struct state *st,
 			 const ike_spi_t *ike_responder_spi);
-extern void release_any_whack(struct state *st, where_t where, const char *why);
 extern void state_eroute_usage(const ip_selector *ours, const ip_selector *peers,
 			       unsigned long count, monotime_t nw);
 extern void delete_state(struct state *st);
@@ -862,21 +885,23 @@ extern void delete_state_by_id_name(struct state *st, const char *name);
 
 extern void delete_cryptographic_continuation(struct state *st);
 extern void delete_states_dead_interfaces(struct logger *logger);
-extern bool dpd_active_locally(const struct state *st);
 
 /*
  * Use this to change state, this gives us a handle on all state
  * changes which is good for tracking bugs, logging and anything else
  * you might like.
  */
-extern void change_state(struct state *st, enum state_kind new_state);
+
+extern void change_v1_state(struct state *st, enum state_kind new_state);
+extern void change_v2_state(struct state *st);
 
 extern bool state_is_busy(const struct state *st);
 extern bool verbose_state_busy(const struct state *st);
 extern bool drop_new_exchanges(void);
 extern bool require_ddos_cookies(void);
 extern void show_globalstate_status(struct show *s);
-extern void set_newest_ipsec_sa(const char *m, struct state *const st);
+extern void set_newest_v1_ipsec_sa(const char *m, struct state *const st);
+extern void set_newest_v2_child_sa(const char *m, struct child_sa *child);
 extern void update_ike_endpoints(struct ike_sa *ike, const struct msg_digest *md);
 extern bool update_mobike_endpoints(struct ike_sa *ike, const struct msg_digest *md);
 extern void v2_expire_unused_ike_sa(struct ike_sa *ike);
@@ -897,6 +922,8 @@ void list_state_events(struct show *s, monotime_t now);
 void check_state(struct state *st, where_t where);
 
 void connswitch_state_and_log(struct state *st, struct connection *c);
+
+void DBG_tcpdump_ike_sa_keys(const struct state *st);
 
 /*
  * For iterating over the state DB.

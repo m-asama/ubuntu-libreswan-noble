@@ -34,8 +34,18 @@
 
 /* SHA-2 256 */
 
-static const uint8_t asn1_blob_rsa_sha2_256[] =	{ LEN_RSA_PSS_SHA2_BLOB, RSA_PSS_SHA256_BLOB };
-static const uint8_t asn1_blob_ecdsa_sha2_256[] = { LEN_ECDSA_SHA2_BLOB, ECDSA_SHA256_BLOB };
+static const uint8_t asn1_pkcs1_1_5_rsa_sha2_256_blob[1+ASN1_PKCS1_1_5_RSA_SIZE] = {
+	ASN1_PKCS1_1_5_RSA_SIZE,
+	ASN1_PKCS1_1_5_RSA_SHA2_256_BLOB
+};
+static const uint8_t asn1_ecdsa_sha2_256_blob[1+ASN1_ECDSA_SHA2_SIZE] = {
+	ASN1_ECDSA_SHA2_SIZE,
+	ASN1_ECDSA_SHA2_256_BLOB
+};
+static const uint8_t asn1_rsassa_pss_sha2_256_blob[1+ASN1_RSASSA_PSS_SHA2_SIZE] = {
+	ASN1_RSASSA_PSS_SHA2_SIZE,
+	ASN1_RSASSA_PSS_SHA2_256_BLOB
+};
 
 const CK_RSA_PKCS_PSS_PARAMS rsa_pss_sha2_256 = {
 	.hashAlg = CKM_SHA256,
@@ -59,13 +69,17 @@ const struct hash_desc ike_alg_hash_sha2_256 = {
 		.oid_tag = SEC_OID_SHA256,
 		.derivation_mechanism = CKM_SHA256_KEY_DERIVATION,
 		.rsa_pkcs_pss_params = &rsa_pss_sha2_256,
+		.pkcs1_1_5_rsa_oid_tag = SEC_OID_PKCS1_SHA256_WITH_RSA_ENCRYPTION,
 	},
 	.hash_digest_size = SHA2_256_DIGEST_SIZE,
 	.hash_block_size = 64,	/* from RFC 4868 */
 	.hash_ops = &ike_alg_hash_nss_ops,
 
-	.hash_asn1_blob_rsa = THING_AS_HUNK(asn1_blob_rsa_sha2_256),
-	.hash_asn1_blob_ecdsa = THING_AS_HUNK(asn1_blob_ecdsa_sha2_256),
+	.digital_signature_blob = {
+		[DIGITAL_SIGNATURE_PKCS1_1_5_RSA_BLOB] = THING_AS_HUNK(asn1_pkcs1_1_5_rsa_sha2_256_blob),
+		[DIGITAL_SIGNATURE_ECDSA_BLOB] = THING_AS_HUNK(asn1_ecdsa_sha2_256_blob),
+		[DIGITAL_SIGNATURE_RSASSA_PSS_BLOB] = THING_AS_HUNK(asn1_rsassa_pss_sha2_256_blob),
+	},
 };
 
 const struct prf_desc ike_alg_prf_sha2_256 = {
@@ -105,7 +119,7 @@ const struct integ_desc ike_alg_integ_sha2_256 = {
 		.id = {
 			[IKEv1_OAKLEY_ID] = OAKLEY_SHA2_256,
 			[IKEv1_ESP_ID] = AUTH_ALGORITHM_HMAC_SHA2_256,
-			[IKEv2_ALG_ID] = IKEv2_AUTH_HMAC_SHA2_256_128,
+			[IKEv2_ALG_ID] = IKEv2_INTEG_HMAC_SHA2_256_128,
 		},
 		.fips = true,
 	},
@@ -151,8 +165,18 @@ const struct integ_desc ike_alg_integ_hmac_sha2_256_truncbug = {
 
 /* SHA-2 384 */
 
-static const uint8_t asn1_blob_rsa_sha2_384[] =	{ LEN_RSA_PSS_SHA2_BLOB, RSA_PSS_SHA384_BLOB };
-static const uint8_t asn1_blob_ecdsa_sha2_384[] = { LEN_ECDSA_SHA2_BLOB, ECDSA_SHA384_BLOB };
+static const uint8_t asn1_pkcs1_1_5_rsa_sha2_384_blob[1+ASN1_PKCS1_1_5_RSA_SIZE] = {
+	ASN1_PKCS1_1_5_RSA_SIZE,
+	ASN1_PKCS1_1_5_RSA_SHA2_384_BLOB
+};
+static const uint8_t asn1_ecdsa_sha2_384_blob[1+ASN1_ECDSA_SHA2_SIZE] = {
+	ASN1_ECDSA_SHA2_SIZE,
+	ASN1_ECDSA_SHA2_384_BLOB
+};
+static const uint8_t asn1_rsassa_pss_sha2_384_blob[1+ASN1_RSASSA_PSS_SHA2_SIZE] = {
+	ASN1_RSASSA_PSS_SHA2_SIZE,
+	ASN1_RSASSA_PSS_SHA2_384_BLOB
+};
 
 const CK_RSA_PKCS_PSS_PARAMS rsa_pss_sha2_384 = {
 	.hashAlg = CKM_SHA384,
@@ -176,13 +200,17 @@ const struct hash_desc ike_alg_hash_sha2_384 = {
 		.oid_tag = SEC_OID_SHA384,
 		.derivation_mechanism = CKM_SHA384_KEY_DERIVATION,
 		.rsa_pkcs_pss_params = &rsa_pss_sha2_384,
+		.pkcs1_1_5_rsa_oid_tag = SEC_OID_PKCS1_SHA384_WITH_RSA_ENCRYPTION,
 	},
 	.hash_digest_size = SHA2_384_DIGEST_SIZE,
 	.hash_block_size = 128,	/* from RFC 4868 */
 	.hash_ops = &ike_alg_hash_nss_ops,
 
-	.hash_asn1_blob_rsa = THING_AS_HUNK(asn1_blob_rsa_sha2_384),
-	.hash_asn1_blob_ecdsa = THING_AS_HUNK(asn1_blob_ecdsa_sha2_384),
+	.digital_signature_blob = {
+		[DIGITAL_SIGNATURE_PKCS1_1_5_RSA_BLOB] = THING_AS_HUNK(asn1_pkcs1_1_5_rsa_sha2_384_blob),
+		[DIGITAL_SIGNATURE_ECDSA_BLOB] = THING_AS_HUNK(asn1_ecdsa_sha2_384_blob),
+		[DIGITAL_SIGNATURE_RSASSA_PSS_BLOB] = THING_AS_HUNK(asn1_rsassa_pss_sha2_384_blob),
+	},
 };
 
 const struct prf_desc ike_alg_prf_sha2_384 = {
@@ -222,7 +250,7 @@ const struct integ_desc ike_alg_integ_sha2_384 = {
 		.id = {
 			[IKEv1_OAKLEY_ID] = OAKLEY_SHA2_384,
 			[IKEv1_ESP_ID] = AUTH_ALGORITHM_HMAC_SHA2_384,
-			[IKEv2_ALG_ID] = IKEv2_AUTH_HMAC_SHA2_384_192,
+			[IKEv2_ALG_ID] = IKEv2_INTEG_HMAC_SHA2_384_192,
 		},
 		.fips = true,
 	},
@@ -244,8 +272,18 @@ const struct integ_desc ike_alg_integ_sha2_384 = {
 
 /* SHA-2 512 */
 
-static const uint8_t asn1_blob_rsa_sha2_512[] = { LEN_RSA_PSS_SHA2_BLOB, RSA_PSS_SHA512_BLOB };
-static const uint8_t asn1_blob_ecdsa_sha2_512[] = { LEN_ECDSA_SHA2_BLOB, ECDSA_SHA512_BLOB };
+static const uint8_t asn1_pkcs1_1_5_rsa_sha2_512_blob[1+ASN1_PKCS1_1_5_RSA_SIZE] = {
+	ASN1_PKCS1_1_5_RSA_SIZE,
+	ASN1_PKCS1_1_5_RSA_SHA2_512_BLOB
+};
+static const uint8_t asn1_ecdsa_sha2_512_blob[1+ASN1_ECDSA_SHA2_SIZE] = {
+	ASN1_ECDSA_SHA2_SIZE,
+	ASN1_ECDSA_SHA2_512_BLOB
+};
+static const uint8_t asn1_rsassa_pss_sha2_512_blob[1+ASN1_RSASSA_PSS_SHA2_SIZE] = {
+	ASN1_RSASSA_PSS_SHA2_SIZE,
+	ASN1_RSASSA_PSS_SHA2_512_BLOB
+};
 
 const CK_RSA_PKCS_PSS_PARAMS rsa_pss_sha2_512 = {
 	.hashAlg = CKM_SHA512,
@@ -269,13 +307,17 @@ const struct hash_desc ike_alg_hash_sha2_512 = {
 		.oid_tag = SEC_OID_SHA512,
 		.derivation_mechanism = CKM_SHA512_KEY_DERIVATION,
 		.rsa_pkcs_pss_params = &rsa_pss_sha2_512,
+		.pkcs1_1_5_rsa_oid_tag = SEC_OID_PKCS1_SHA512_WITH_RSA_ENCRYPTION,
 	},
 	.hash_digest_size = SHA2_512_DIGEST_SIZE,
 	.hash_block_size = 128,	/* from RFC 4868 */
 	.hash_ops = &ike_alg_hash_nss_ops,
 
-	.hash_asn1_blob_rsa = THING_AS_HUNK(asn1_blob_rsa_sha2_512),
-	.hash_asn1_blob_ecdsa = THING_AS_HUNK(asn1_blob_ecdsa_sha2_512),
+	.digital_signature_blob = {
+		[DIGITAL_SIGNATURE_PKCS1_1_5_RSA_BLOB] = THING_AS_HUNK(asn1_pkcs1_1_5_rsa_sha2_512_blob),
+		[DIGITAL_SIGNATURE_ECDSA_BLOB] = THING_AS_HUNK(asn1_ecdsa_sha2_512_blob),
+		[DIGITAL_SIGNATURE_RSASSA_PSS_BLOB] = THING_AS_HUNK(asn1_rsassa_pss_sha2_512_blob),
+	},
 };
 
 const struct prf_desc ike_alg_prf_sha2_512 = {
@@ -315,7 +357,7 @@ const struct integ_desc ike_alg_integ_sha2_512 = {
 		.id = {
 			[IKEv1_OAKLEY_ID] = OAKLEY_SHA2_512,
 			[IKEv1_ESP_ID] = AUTH_ALGORITHM_HMAC_SHA2_512,
-			[IKEv2_ALG_ID] = IKEv2_AUTH_HMAC_SHA2_512_256,
+			[IKEv2_ALG_ID] = IKEv2_INTEG_HMAC_SHA2_512_256,
 		},
 		.fips = true,
 	},

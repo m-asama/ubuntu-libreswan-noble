@@ -31,18 +31,19 @@ road #
 000 "v6-transport": 2001:db8:1:3::209[@road]---2001:db8:1:3::254...2001:db8:1:2::23[@east]; unrouted; eroute owner: #0
 000 "v6-transport":     oriented; my_ip=unset; their_ip=unset; my_updown=ipsec _updown;
 000 "v6-transport":   xauth us:none, xauth them:none,  my_username=[any]; their_username=[any]
-000 "v6-transport":   our auth:rsasig, their auth:rsasig, our autheap:none, their autheap:none;
+000 "v6-transport":   our auth:rsasig(RSASIG+RSASIG_v1_5), their auth:RSASIG+ECDSA+RSASIG_v1_5, our autheap:none, their autheap:none;
 000 "v6-transport":   modecfg info: us:none, them:none, modecfg policy:push, dns:unset, domains:unset, cat:unset;
 000 "v6-transport":   sec_label:unset;
 000 "v6-transport":   ike_life: 28800s; ipsec_life: 28800s; replay_window: 128; rekey_margin: 540s; rekey_fuzz: 100%; keyingtries: 0;
 000 "v6-transport":   retransmit-interval: 9999ms; retransmit-timeout: 99s; iketcp:no; iketcp-port:4500;
 000 "v6-transport":   initial-contact:no; cisco-unity:no; fake-strongswan:no; send-vendorid:no; send-no-esp-tfc:no;
-000 "v6-transport":   policy: IKEv2+RSASIG+ECDSA+ENCRYPT+PFS+IKE_FRAG_ALLOW+ESN_NO+ESN_YES+RSASIG_v1_5;
+000 "v6-transport":   policy: IKEv2+RSASIG+ECDSA+RSASIG_v1_5+ENCRYPT+PFS+IKE_FRAG_ALLOW+ESN_NO+ESN_YES;
 000 "v6-transport":   v2-auth-hash-policy: SHA2_256+SHA2_384+SHA2_512;
 000 "v6-transport":   conn_prio: 128,128; interface: eth0; metric: 0; mtu: unset; sa_prio:auto; sa_tfc:none;
 000 "v6-transport":   nflog-group: unset; mark: unset; vti-iface:unset; vti-routing:no; vti-shared:no; nic-offload:auto;
 000 "v6-transport":   our idtype: ID_FQDN; our id=@road; their idtype: ID_FQDN; their id=@east
-000 "v6-transport":   dpd: action:hold; delay:0; timeout:0; nat-t: encaps:auto; nat_keepalive:yes; ikev1_natt:both
+000 "v6-transport":   liveness: passive; dpdaction:hold; dpddelay:0s; retransmit-timeout:60s
+000 "v6-transport":   nat-traversal: encaps:auto; keepalive:20s
 000 "v6-transport":   newest ISAKMP SA: #0; newest IPsec SA: #0; conn serial: $1;
 road #
  echo "initdone"
@@ -52,8 +53,8 @@ road #
 1v2 "v6-transport" #1: initiating IKEv2 connection
 1v2 "v6-transport" #1: sent IKE_SA_INIT request
 1v2 "v6-transport" #1: sent IKE_AUTH request {cipher=AES_GCM_16_256 integ=n/a prf=HMAC_SHA2_512 group=MODP2048}
-003 "v6-transport" #1: established IKE SA; authenticated using RSA with SHA2_512 and preloaded certificate '@east'
-004 "v6-transport" #2: established Child SA using #1; IPsec transport [2001:db8:1:3::209-2001:db8:1:3::209:0-65535 0] -> [2001:db8:1:2::23-2001:db8:1:2::23:0-65535 0] {ESP/ESN=>0xESPESP <0xESPESP xfrm=AES_GCM_16_256-NONE DPD=passive}
+003 "v6-transport" #1: initiator established IKE SA; authenticated using RSASSA-PSS with SHA2_512 and preloaded certificate '@east'
+004 "v6-transport" #2: initiator established Child SA using #1; IPsec transport [2001:db8:1:3::209-2001:db8:1:3::209:0-65535 0] -> [2001:db8:1:2::23-2001:db8:1:2::23:0-65535 0] {ESP/ESN=>0xESPESP <0xESPESP xfrm=AES_GCM_16_256-NONE DPD=passive}
 road #
  ping6 -n -q -c 4 -I 2001:db8:1:3::209 2001:db8:1:2::23
 PING 2001:db8:1:2::23(2001:db8:1:2::23) from 2001:db8:1:3::209 : 56 data bytes

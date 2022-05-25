@@ -72,7 +72,6 @@
 #include "host_pair.h"
 #include "ikev1_xauth.h"
 
-#include "vendor.h"
 #include "nat_traversal.h"
 #include "ikev1_nat.h"
 #include "virtual_ip.h"
@@ -116,8 +115,9 @@ const struct dh_desc *ikev1_quick_pfs(const struct child_proposals proposals)
  * Check and accept optional Quick Mode KE payload for PFS.
  * Extends ACCEPT_PFS to check whether KE is allowed or required.
  */
-static notification_t accept_PFS_KE(struct state *st, struct msg_digest *md,
-				    chunk_t *dest, const char *val_name, const char *msg_name)
+static v1_notification_t accept_PFS_KE(struct state *st, struct msg_digest *md,
+				       chunk_t *dest, const char *val_name,
+				       const char *msg_name)
 {
 	struct payload_digest *const ke_pd = md->chain[ISAKMP_NEXT_KE];
 
@@ -125,27 +125,27 @@ static notification_t accept_PFS_KE(struct state *st, struct msg_digest *md,
 		if (st->st_pfs_group != NULL) {
 			log_state(RC_LOG_SERIOUS, st,
 				  "missing KE payload in %s message", msg_name);
-			return INVALID_KEY_INFORMATION;
+			return v1N_INVALID_KEY_INFORMATION;
 		}
-		return NOTHING_WRONG;
+		return v1N_NOTHING_WRONG;
 	} else {
 		if (st->st_pfs_group == NULL) {
 			log_state(RC_LOG_SERIOUS, st,
 				  "%s message KE payload requires a GROUP_DESCRIPTION attribute in SA",
 				  msg_name);
-			return INVALID_KEY_INFORMATION;
+			return v1N_INVALID_KEY_INFORMATION;
 		}
 		if (ke_pd->next != NULL) {
 			log_state(RC_LOG_SERIOUS, st,
 				  "%s message contains several KE payloads; we accept at most one",
 				  msg_name);
-			return INVALID_KEY_INFORMATION; /* ??? */
+			return v1N_INVALID_KEY_INFORMATION; /* ??? */
 		}
 		if (!unpack_KE(dest, val_name, st->st_pfs_group,
 			       ke_pd, st->st_logger)) {
-			return INVALID_KEY_INFORMATION;
+			return v1N_INVALID_KEY_INFORMATION;
 		}
-		return NOTHING_WRONG;
+		return v1N_NOTHING_WRONG;
 	}
 }
 
@@ -422,11 +422,11 @@ static bool decode_net_id(struct isakmp_ipsec_id *id,
 			return false;
 		}
 		/* i.e., "zero" */
-		if (address_is_any(temp_address)) {
-			ipstr_buf b;
+		if (!address_is_specified(temp_address)) {
+			address_buf b;
 			llog(RC_LOG_SERIOUS, logger,
-				    "%s ID payload %s is invalid (%s) in Quick I1",
-				    which, idtypename, ipstr(&temp_address, &b));
+			     "%s ID payload %s is invalid (%s) in Quick I1",
+			     which, idtypename, str_address(&temp_address, &b));
 			/* XXX Could send notification back */
 			return false;
 		}
@@ -618,7 +618,7 @@ void quick_outI1(struct fd *whack_sock,
 		 so_serial_t replacing,
 		 shunk_t sec_label)
 {
-	struct state *st = ikev1_duplicate_state(c, isakmp_sa, whack_sock);
+	struct state *st = ikev1_duplicate_state(c, isakmp_sa, SA_INITIATOR, whack_sock);
 	passert(c != NULL);
 
 	st->st_policy = policy;
@@ -636,7 +636,7 @@ void quick_outI1(struct fd *whack_sock,
 
 
 	st->st_v1_msgid.id = generate_msgid(isakmp_sa);
-	change_state(st, STATE_QUICK_I1); /* from STATE_UNDEFINED */
+	change_v1_state(st, STATE_QUICK_I1); /* from STATE_UNDEFINED */
 
 	binlog_refresh_state(st);
 
@@ -664,11 +664,8 @@ void quick_outI1(struct fd *whack_sock,
 	}
 
 	LLOG_JAMBUF(RC_LOG, st->st_logger, buf) {
-		jam(buf, "initiating Quick Mode IKEv1");
-		if (policy != LEMPTY) {
-			jam(buf, "+");
-			jam_policy(buf, policy);
-		}
+		jam(buf, "initiating Quick Mode ");
+		jam_connection_policies(buf, st->st_connection);
 		if (replacing != SOS_NOBODY) {
 			jam(buf, " to replace #%lu", replacing);
 		}
@@ -689,7 +686,7 @@ void quick_outI1(struct fd *whack_sock,
 	}
 
 	/* save for post crypto logging */
-	st->st_ipsec_pred = replacing;
+	st->st_v1_ipsec_pred = replacing;
 
 	if (policy & POLICY_PFS) {
 		submit_ke_and_nonce(st, st->st_pfs_group,
@@ -817,13 +814,12 @@ static stf_status quick_outI1_continue_tail(struct state *st,
 	{
 		lset_t pm = st->st_policy & (POLICY_ENCRYPT |
 					     POLICY_AUTHENTICATE |
-					     (can_do_IPcomp ? POLICY_COMPRESS : 0));
+					     POLICY_COMPRESS);
 		policy_buf pb;
 		dbg("emitting quick defaults using policy %s",
 		    str_policy(pm, &pb));
 
-		if (!ikev1_out_sa(&rbody,
-				  &ipsec_sadb[pm >> POLICY_IPSEC_SHIFT],
+		if (!ikev1_out_sa(&rbody, IKEv1_ipsec_db_sa(pm),
 				  st, false, false)) {
 			return STF_INTERNAL_ERROR;
 		}
@@ -884,15 +880,15 @@ static stf_status quick_outI1_continue_tail(struct state *st,
 	clear_retransmits(st);
 	start_retransmits(st);
 
-	if (st->st_ipsec_pred == SOS_NOBODY) {
+	if (st->st_v1_ipsec_pred == SOS_NOBODY) {
 		log_state(RC_NEW_V1_STATE + st->st_state->kind, st,
 			  "%s", st->st_state->story);
 	} else {
 		log_state(RC_NEW_V1_STATE + st->st_state->kind, st,
 			  "%s, to replace #%lu",
 			  st->st_state->story,
-			  st->st_ipsec_pred);
-		st->st_ipsec_pred = SOS_NOBODY;
+			  st->st_v1_ipsec_pred);
+		st->st_v1_ipsec_pred = SOS_NOBODY;
 	}
 
 	return STF_OK;
@@ -955,7 +951,7 @@ stf_status quick_inI1_outR1(struct state *p1st, struct msg_digest *md)
 
 		if (!decode_net_id(&IDci->payload.ipsec_id, &IDci->pbs,
 				   &remote_client, "peer client", p1st->st_logger))
-			return STF_FAIL + INVALID_ID_INFORMATION;
+			return STF_FAIL_v1N + v1N_INVALID_ID_INFORMATION;
 
 		/* for code overwriting above */
 		const ip_protocol *remote_protocol = protocol_by_ipproto(IDci->payload.ipsec_id.isaiid_protoid);
@@ -974,7 +970,7 @@ stf_status quick_inI1_outR1(struct state *p1st, struct msg_digest *md)
 		if (IDci->payload.ipsec_id.isaiid_idtype == ID_FQDN) {
 			log_state(RC_LOG_SERIOUS, p1st,
 				  "Applying workaround for MS-818043 NAT-T bug");
-			remote_client = selector_from_address_protocol_port(c->spd.that.host_addr,
+			remote_client = selector_from_address_protocol_port(c->remote->host.addr,
 									    remote_protocol,
 									    remote_port);
 		}
@@ -985,7 +981,7 @@ stf_status quick_inI1_outR1(struct state *p1st, struct msg_digest *md)
 
 		if (!decode_net_id(&IDcr->payload.ipsec_id, &IDcr->pbs,
 				   &local_client, "our client", p1st->st_logger))
-			return STF_FAIL + INVALID_ID_INFORMATION;
+			return STF_FAIL_v1N + v1N_INVALID_ID_INFORMATION;
 
 		/*
 		 * if there is a NATOA payload, then use it as
@@ -1021,11 +1017,11 @@ stf_status quick_inI1_outR1(struct state *p1st, struct msg_digest *md)
 		}
 	} else {
 		/* implicit IDci and IDcr: peer and self */
-		if (address_type(&c->spd.this.host_addr) != address_type(&c->spd.that.host_addr))
-			return STF_FAIL;
+		if (address_type(&c->local->host.addr) != address_type(&c->remote->host.addr))
+			return STF_FAIL_v1N;
 
-		local_client = selector_from_address(c->spd.this.host_addr);
-		remote_client = selector_from_address(c->spd.that.host_addr);
+		local_client = selector_from_address(c->local->host.addr);
+		remote_client = selector_from_address(c->remote->host.addr);
 	}
 
 	struct crypt_mac new_iv;
@@ -1088,17 +1084,17 @@ static stf_status quick_inI1_outR1_tail(struct state *p1st, struct msg_digest *m
 
 				struct end local = c->spd.this;
 				local.client = *local_client;
-				local.has_client = !selector_eq_address(*local_client, local.host_addr);
+				local.has_client = !selector_eq_address(*local_client, local.host->addr);
 				jam_end(buf, &local, NULL, LEFT_END, LEMPTY, oriented(c));
 
 				jam(buf, "...");
 
 				struct end remote = c->spd.that;
 				remote.client = *remote_client;
-				remote.has_client = !selector_eq_address(*remote_client, remote.host_addr);
+				remote.has_client = !selector_eq_address(*remote_client, remote.host->addr);
 				jam_end(buf, &remote, NULL, RIGHT_END, LEMPTY, oriented(c));
 			}
-			return STF_FAIL + INVALID_ID_INFORMATION;
+			return STF_FAIL_v1N + v1N_INVALID_ID_INFORMATION;
 		}
 
 		/* did we find a better connection? */
@@ -1110,9 +1106,9 @@ static stf_status quick_inI1_outR1_tail(struct state *p1st, struct msg_digest *m
 				/* Plain Road Warrior because no OPPO for IKEv1
 				 * instantiate, carrying over authenticated peer ID
 				 */
-				p = rw_instantiate(p, &c->spd.that.host_addr,
+				p = rw_instantiate(p, &c->remote->host.addr,
 						   remote_client,
-						   &c->spd.that.id);
+						   &c->remote->host.id);
 			}
 			/* temporarily bump up cur_debugging to get "using..." message
 			 * printed if we'd want it with new connection.
@@ -1132,11 +1128,11 @@ static stf_status quick_inI1_outR1_tail(struct state *p1st, struct msg_digest *m
 		/* fill in the client's true ip address/subnet */
 		dbg("client: %s  port wildcard: %s  virtual: %s",
 		    bool_str(c->spd.that.has_client),
-		    bool_str(c->spd.that.config->protoport.has_port_wildcard),
+		    bool_str(c->spd.that.config->client.protoport.has_port_wildcard),
 		    bool_str(is_virtual_connection(c)));
 
 		/* fill in the client's true port */
-		if (c->spd.that.config->protoport.has_port_wildcard) {
+		if (c->spd.that.config->client.protoport.has_port_wildcard) {
 			int port = selector_port(*remote_client).hport;
 			update_selector_hport(&c->spd.that.client, port);
 		}
@@ -1148,7 +1144,7 @@ static stf_status quick_inI1_outR1_tail(struct state *p1st, struct msg_digest *m
 			c->spd.that.has_client = true;
 			virtual_ip_delref(&c->spd.that.virt, HERE);
 
-			if (selector_eq_address(*remote_client, c->spd.that.host_addr)) {
+			if (selector_eq_address(*remote_client, c->remote->host.addr)) {
 				c->spd.that.has_client = false;
 			}
 
@@ -1174,7 +1170,7 @@ static stf_status quick_inI1_outR1_tail(struct state *p1st, struct msg_digest *m
 
 	/* create our new state */
 	{
-		struct state *const st = ikev1_duplicate_state(c, p1st, null_fd);
+		struct state *const st = ikev1_duplicate_state(c, p1st, SA_RESPONDER, null_fd);
 
 		/* first: fill in missing bits of our new state object
 		 * note: we don't copy over st_peer_pubkey, the public key
@@ -1190,7 +1186,7 @@ static stf_status quick_inI1_outR1_tail(struct state *p1st, struct msg_digest *m
 
 		switch_md_st(md, st, HERE);	/* feed back new state */
 
-		change_state(st, STATE_QUICK_R0);
+		change_v1_state(st, STATE_QUICK_R0);
 
 		binlog_refresh_state(st);
 
@@ -1202,8 +1198,7 @@ static stf_status quick_inI1_outR1_tail(struct state *p1st, struct msg_digest *m
 		 * the bridge, I think.  It will reflect the ISAKMP SA that we
 		 * are using.
 		 */
-		st->st_policy = (p1st->st_policy & POLICY_ID_AUTH_MASK) |
-				(c->policy & ~POLICY_ID_AUTH_MASK);
+		st->st_policy = c->policy;
 
 		if (p1st->hidden_variables.st_nat_traversal & NAT_T_DETECTED) {
 			/* ??? this partially overwrites what was done via hv */
@@ -1235,7 +1230,7 @@ static stf_status quick_inI1_outR1_tail(struct state *p1st, struct msg_digest *m
 			 *
 			 */
 			st->st_pfs_group = &unset_group;
-			RETURN_STF_FAILURE(parse_ipsec_sa_body(&in_pbs,
+			RETURN_STF_FAIL_v1NURE(parse_ipsec_sa_body(&in_pbs,
 							       &sapd->payload.
 							       sa,
 							       NULL,
@@ -1243,10 +1238,10 @@ static stf_status quick_inI1_outR1_tail(struct state *p1st, struct msg_digest *m
 		}
 
 		/* Ni in */
-		RETURN_STF_FAILURE(accept_v1_nonce(st->st_logger, md, &st->st_ni, "Ni"));
+		RETURN_STF_FAIL_v1NURE(accept_v1_nonce(st->st_logger, md, &st->st_ni, "Ni"));
 
 		/* [ KE ] in (for PFS) */
-		RETURN_STF_FAILURE(accept_PFS_KE(st, md, &st->st_gi,
+		RETURN_STF_FAIL_v1NURE(accept_PFS_KE(st, md, &st->st_gi,
 						 "Gi", "Quick Mode I1"));
 
 		passert(st->st_pfs_group != &unset_group);
@@ -1376,7 +1371,7 @@ static stf_status quick_inI1_outR1_continue12_tail(struct state *st, struct msg_
 	}
 
 	/* parse and accept body, this time recording our reply */
-	RETURN_STF_FAILURE(parse_ipsec_sa_body(&sapd->pbs,
+	RETURN_STF_FAIL_v1NURE(parse_ipsec_sa_body(&sapd->pbs,
 					       &sapd->payload.sa,
 					       &r_sa_pbs,
 					       false, st));
@@ -1386,7 +1381,7 @@ static stf_status quick_inI1_outR1_continue12_tail(struct state *st, struct msg_
 	if ((st->st_policy & POLICY_PFS) && st->st_pfs_group == NULL) {
 		log_state(RC_LOG_SERIOUS, st,
 			  "we require PFS but Quick I1 SA specifies no GROUP_DESCRIPTION");
-		return STF_FAIL + NO_PROPOSAL_CHOSEN; /* ??? */
+		return STF_FAIL_v1N + v1N_NO_PROPOSAL_CHOSEN; /* ??? */
 	}
 
 	log_state(RC_LOG, st,
@@ -1508,16 +1503,16 @@ stf_status quick_inR1_outI2(struct state *st, struct msg_digest *md)
 	{
 		struct payload_digest *const sa_pd = md->chain[ISAKMP_NEXT_SA];
 
-		RETURN_STF_FAILURE(parse_ipsec_sa_body(&sa_pd->pbs,
+		RETURN_STF_FAIL_v1NURE(parse_ipsec_sa_body(&sa_pd->pbs,
 						       &sa_pd->payload.sa,
 						       NULL, true, st));
 	}
 
 	/* Nr in */
-	RETURN_STF_FAILURE(accept_v1_nonce(st->st_logger, md, &st->st_nr, "Nr"));
+	RETURN_STF_FAIL_v1NURE(accept_v1_nonce(st->st_logger, md, &st->st_nr, "Nr"));
 
 	/* [ KE ] in (for PFS) */
-	RETURN_STF_FAILURE(accept_PFS_KE(st, md, &st->st_gr, "Gr",
+	RETURN_STF_FAIL_v1NURE(accept_PFS_KE(st, md, &st->st_gr, "Gr",
 					 "Quick Mode R1"));
 
 	if (st->st_pfs_group != NULL) {
@@ -1571,7 +1566,7 @@ stf_status quick_inR1_outI2_tail(struct state *st, struct msg_digest *md)
 					  c->spd.this.client.hport,
 					  selector_subnet(st->st_connection->spd.this.client),
 					  "our client", st->st_logger))
-				return STF_FAIL + INVALID_ID_INFORMATION;
+				return STF_FAIL_v1N + v1N_INVALID_ID_INFORMATION;
 
 			/* we checked elsewhere that we got two of them */
 			IDcr = IDci->next;
@@ -1584,7 +1579,7 @@ stf_status quick_inR1_outI2_tail(struct state *st, struct msg_digest *md)
 					  c->spd.that.client.hport,
 					  selector_subnet(st->st_connection->spd.that.client),
 					  "peer client", st->st_logger))
-				return STF_FAIL + INVALID_ID_INFORMATION;
+				return STF_FAIL_v1N + v1N_INVALID_ID_INFORMATION;
 
 			/*
 			 * if there is a NATOA payload, then use it as
@@ -1612,11 +1607,11 @@ stf_status quick_inR1_outI2_tail(struct state *st, struct msg_digest *md)
 			 * No IDci, IDcr: we must check that the
 			 * defaults match our proposal.
 			 */
-			if (!selector_eq_address(c->spd.this.client, c->spd.this.host_addr) ||
-			    !selector_eq_address(c->spd.that.client, c->spd.that.host_addr)) {
+			if (!selector_eq_address(c->spd.this.client, c->local->host.addr) ||
+			    !selector_eq_address(c->spd.that.client, c->remote->host.addr)) {
 				log_state(RC_LOG_SERIOUS, st,
 					  "IDci, IDcr payloads missing in message but default does not match proposal");
-				return STF_FAIL + INVALID_ID_INFORMATION;
+				return STF_FAIL_v1N + v1N_INVALID_ID_INFORMATION;
 			}
 		}
 	}
@@ -1701,11 +1696,11 @@ stf_status quick_inR1_outI2_tail(struct state *st, struct msg_digest *md)
 		return STF_INTERNAL_ERROR; /* ??? we may be partly committed */
 	}
 
-	set_newest_ipsec_sa("inR1_outI2", st);
+	set_newest_v1_ipsec_sa(__func__, st);
 
 	if (dpd_init(st) != STF_OK) {
 		delete_ipsec_sa(st);
-		return STF_FAIL;
+		return STF_FAIL_v1N;
 	}
 
 	return STF_OK;
@@ -1733,7 +1728,7 @@ stf_status quick_inI2(struct state *st, struct msg_digest *md UNUSED)
 	if (!install_ipsec_sa(st, false))
 		return STF_INTERNAL_ERROR;
 
-	set_newest_ipsec_sa("inI2", st);
+	set_newest_v1_ipsec_sa(__func__, st);
 
 	update_iv(st);  /* not actually used, but tidy */
 
@@ -1743,7 +1738,7 @@ stf_status quick_inI2(struct state *st, struct msg_digest *md UNUSED)
 	 */
 	if (dpd_init(st) != STF_OK) {
 		delete_ipsec_sa(st);
-		return STF_FAIL;
+		return STF_FAIL_v1N;
 	}
 
 	return STF_OK;
@@ -1764,61 +1759,119 @@ static bool is_virtual_net_used(struct connection *c,
 		case CK_PERMANENT:
 		case CK_TEMPLATE:
 		case CK_INSTANCE:
-			if ((selector_range_in_selector_range(*peer_net, d->spd.that.client) ||
-			     selector_range_in_selector_range(d->spd.that.client, *peer_net)) &&
-			    !same_id(&d->spd.that.id, peer_id))
-			{
-				id_buf idb;
-				connection_buf cbuf;
-				subnet_buf client;
-				llog(RC_LOG, c->logger,
-				     "Virtual IP %s overlaps with connection "PRI_CONNECTION" (kind=%s) '%s'",
-				     str_selector_subnet(peer_net, &client),
-				     pri_connection(d, &cbuf),
-				     enum_name(&connection_kind_names, d->kind),
-				     str_id(&d->spd.that.id, &idb));
 
-				if (!kernel_ops->overlap_supported) {
-					llog(RC_LOG, c->logger,
-					     "Kernel method '%s' does not support overlapping IP ranges",
-					     kernel_ops->kern_name);
-					return true;
-				}
-
-				if (LIN(POLICY_OVERLAPIP, c->policy & d->policy)) {
-					llog(RC_LOG, c->logger,
-					     "overlap is okay by mutual consent");
-
-					/*
-					 * Look for another overlap to report
-					 * on.
-					 */
-					break;
-				}
-
-				/* We're not allowed to overlap.  Carefully report. */
-
-				const struct connection *x =
-					LIN(POLICY_OVERLAPIP, c->policy) ? d :
-					LIN(POLICY_OVERLAPIP, d->policy) ? c :
-					NULL;
-
-				if (x == NULL) {
-					llog(RC_LOG, c->logger,
-					     "overlap is forbidden (neither agrees to overlap)");
-				} else {
-					llog(RC_LOG, c->logger,
-					     "overlap is forbidden ("PRI_CONNECTION" does not agree to overlap)",
-					     pri_connection(x, &cbuf));
-				}
-
-				/* ??? why is this a separate log line? */
-				llog(RC_LOG, c->logger,
-				     "Your ID is '%s'", str_id(peer_id, &idb));
-
-				return true; /* already used by another one */
+			if (d->kind == CK_TEMPLATE &&
+			    !d->remote->config->client.subnet.is_set) {
+				/*
+				 * For instance when the template''s
+				 * peer's protoport=udp/%any but
+				 * peers' subnet is not set.  The
+				 * peer's .client is constructed from
+				 * %any:udp/%any.
+				 *
+				 * Since this has to be narrowed, any
+				 * comparison is pointless.
+				 */
+				connection_buf dcb;
+				enum_buf kb;
+				dbg(" skipping %s "PRI_CONNECTION" as remote's %ssubnet is wild (not set)",
+				    str_enum_short(&connection_kind_names, d->kind, &kb),
+				    pri_connection(d, &dcb),
+				    d->remote->config->leftright);
+				continue;
 			}
-			break;
+
+			if (!selector_overlaps_selector(*peer_net, d->spd.that.client)) {
+				/*
+				 * For instance when PEER_NET is IPv6
+				 * and remote .client is IPv4 (but can
+				 * be pretty much anything that
+				 * doesn't intersect).
+				 */
+				connection_buf dcb;
+				enum_buf kb;
+				dbg(" skipping %s "PRI_CONNECTION" as there is no overlap",
+				    str_enum_short(&connection_kind_names, d->kind, &kb),
+				    pri_connection(d, &dcb));
+				continue;
+			}
+
+			if (same_id(&d->remote->host.id, peer_id)) {
+				/*
+				 * Assumed to be a replace?
+				 */
+				connection_buf dcb;
+				enum_buf kb;
+				id_buf idb;
+				dbg(" skipping %s "PRI_CONNECTION" as it has the same id: %s",
+				    str_enum_short(&connection_kind_names, d->kind, &kb),
+				    pri_connection(d, &dcb),
+				    str_id(&d->remote->host.id, &idb));
+				continue;
+			}
+
+			if (!kernel_ops->overlap_supported) {
+				connection_buf cbuf;
+				subnet_buf pcb, dcb;
+				llog(RC_LOG_SERIOUS, c->logger,
+				     "peer Virtual IP %s overlapping %s from "PRI_CONNECTION" is not supported by the kernel interface %s",
+				     str_selector_subnet(peer_net, &pcb),
+				     str_selector_subnet(&d->spd.that.client, &dcb),
+				     pri_connection(d, &cbuf),
+				     kernel_ops->interface_name);
+				return true;
+			}
+
+			if (POLICY_OVERLAPIP & c->policy & d->policy) {
+				connection_buf cbuf;
+				subnet_buf pcb, dcb;
+				llog(RC_LOG, c->logger,
+				     "peer Virtual IP %s overlapping %s from "PRI_CONNECTION" permitted by mutual consent (and kernel support)",
+				     str_selector_subnet(peer_net, &pcb),
+				     pri_connection(d, &cbuf),
+				     str_selector_subnet(&d->spd.that.client, &dcb));
+				/*
+				 * Look for another overlap to report
+				 * on.
+				 */
+				continue;
+			}
+
+			/*
+			 * We're not allowed to overlap.  Carefully
+			 * report.
+			 */
+
+			if (LIN(POLICY_OVERLAPIP, c->policy)) {
+				/* not C; must be D objecting */
+				connection_buf cbuf;
+				subnet_buf pcb, dcb;
+				llog(RC_LOG_SERIOUS, c->logger,
+				     "peer Virtual IP %s overlapping %s fobidden by "PRI_CONNECTION" policy",
+				     str_selector_subnet(peer_net, &pcb),
+				     pri_connection(d, &cbuf),
+				     str_selector_subnet(&d->spd.that.client, &dcb));
+			} else if (LIN(POLICY_OVERLAPIP, d->policy)) {
+				/* not D; must be C objecting */
+				connection_buf cbuf;
+				subnet_buf pcb, dcb;
+				llog(RC_LOG_SERIOUS, c->logger,
+				     "policy forbids peer Virtual IP %s overlapping %s from "PRI_CONNECTION"",
+				     str_selector_subnet(peer_net, &pcb),
+				     pri_connection(d, &cbuf),
+				     str_selector_subnet(&d->spd.that.client, &dcb));
+			} else {
+				/* must be both D and C objecting */
+				connection_buf cbuf;
+				subnet_buf pcb, dcb;
+				llog(RC_LOG_SERIOUS, c->logger,
+				     "peer Virtual IP %s overlapping %s from "PRI_CONNECTION" is forbidden (neither agrees)",
+				     str_selector_subnet(peer_net, &pcb),
+				     str_selector_subnet(&d->spd.that.client, &dcb),
+				     pri_connection(d, &cbuf));
+			}
+
+			return true; /* already used by another one */
 
 		case CK_GOING_AWAY:
 		default:
@@ -1868,7 +1921,7 @@ static struct connection *fc_try(const struct connection *c,
 	struct connection *best = NULL;
 	policy_prio_t best_prio = BOTTOM_PRIO;
 	const bool remote_is_host = selector_eq_address(*remote_client,
-							c->spd.that.host_addr);
+							c->remote->host.addr);
 
 	err_t virtualwhy = NULL;
 	FOR_EACH_HOST_PAIR_CONNECTION(local_address, remote_address, d) {
@@ -1877,7 +1930,7 @@ static struct connection *fc_try(const struct connection *c,
 			continue;
 		}
 
-		if (d->kind == CK_INSTANCE && d->spd.that.id.kind == ID_NULL) {
+		if (d->kind == CK_INSTANCE && d->remote->host.id.kind == ID_NULL) {
 			connection_buf cb;
 			dbg("skipping unauthenticated "PRI_CONNECTION" with ID_NULL",
 			    pri_connection(d, &cb));
@@ -1891,12 +1944,23 @@ static struct connection *fc_try(const struct connection *c,
 		dbg("  fc_try: looking at %s",
 		    str_selectors(&d->spd.this.client, &d->spd.that.client, &sb));
 
-		int wildcards, pathlen;
+		/*
+		 * ??? what should wildcards and pathlen default to?
+		 * Coverity Scan detected that they could be referenced without initialization.
+		 * This happens if the connaliases match.
+		 * This bug was introduced in 605c8010007.
+		 * For now, I've defaulted them to the largest values.
+		 */
+		int wildcards = MAX_WILDCARDS;
+		int pathlen = MAX_CA_PATH_LEN;
 
-		if (!(c->connalias != NULL && d->connalias != NULL && streq(c->connalias, d->connalias))) {
-			if (!(same_id(&c->spd.this.id, &d->spd.this.id) &&
-			      match_id("", &c->spd.that.id, &d->spd.that.id, &wildcards) &&
-			      trusted_ca_nss(c->remote->host.ca, d->remote->host.ca, &pathlen))) {
+		if (!(c->config->connalias != NULL &&
+		      d->config->connalias != NULL &&
+		      streq(c->config->connalias, d->config->connalias))) {
+			if (!(same_id(&c->local->host.id, &d->local->host.id) &&
+			      match_id("", &c->remote->host.id, &d->remote->host.id, &wildcards) &&
+			      trusted_ca(ASN1(c->remote->config->host.ca),
+					 ASN1(d->remote->config->host.ca), &pathlen))) {
 				continue;
 			}
 		}
@@ -1910,7 +1974,7 @@ static struct connection *fc_try(const struct connection *c,
 		      d->spd.that.client.ipproto == remote_protocol &&
 		      (d->spd.this.client.hport == 0 ||
 		       d->spd.this.client.hport == local_port) &&
-		      (d->spd.that.config->protoport.has_port_wildcard ||
+		      (d->spd.that.config->client.protoport.has_port_wildcard ||
 		       d->spd.that.client.hport == remote_port))) {
 			continue;
 		}
@@ -1978,12 +2042,12 @@ static struct connection *fc_try(const struct connection *c,
 
 				virtualwhy = check_virtual_net_allowed(d,
 								       selector_subnet(*remote_client),
-								       sr->that.host_addr);
+								       sr->that.host->addr);
 
 				if (is_virtual_sr(sr) &&
 				    (virtualwhy != NULL ||
 				     is_virtual_net_used(d, remote_client,
-							 &sr->that.id))) {
+							 &sr->that.host->id))) {
 					dbg("   virtual net not allowed");
 					continue;
 				}
@@ -2046,7 +2110,7 @@ static struct connection *fc_try_oppo(const struct connection *c,
 			continue;
 		}
 
-		if (d->kind == CK_INSTANCE && d->spd.that.id.kind == ID_NULL) {
+		if (d->kind == CK_INSTANCE && d->remote->host.id.kind == ID_NULL) {
 			connection_buf cb;
 			dbg("skipping unauthenticated "PRI_CONNECTION" with ID_NULL",
 			    pri_connection(d, &cb));
@@ -2057,9 +2121,9 @@ static struct connection *fc_try_oppo(const struct connection *c,
 			continue;
 
 		int wildcards, pathlen;
-		if (!(same_id(&c->spd.this.id, &d->spd.this.id) &&
-		      match_id("", &c->spd.that.id, &d->spd.that.id, &wildcards) &&
-		      trusted_ca_nss(c->remote->host.ca, d->remote->host.ca, &pathlen))) {
+		if (!(same_id(&c->local->host.id, &d->local->host.id) &&
+		      match_id("", &c->remote->host.id, &d->remote->host.id, &wildcards) &&
+		      trusted_ca(ASN1(c->remote->config->host.ca), ASN1(d->remote->config->host.ca), &pathlen))) {
 			continue;
 		}
 
@@ -2073,7 +2137,7 @@ static struct connection *fc_try_oppo(const struct connection *c,
 			 d->spd.this.client.hport != local_port) ||
 			d->spd.that.client.ipproto != remote_protocol ||
 			(d->spd.that.client.hport != remote_port &&
-			 !d->spd.that.config->protoport.has_port_wildcard))
+			 !d->spd.that.config->client.protoport.has_port_wildcard))
 			continue;
 
 		/*
@@ -2206,7 +2270,7 @@ struct connection *find_v1_client_connection(struct connection *const c,
 		 * If so, the caller must have passed NULL for it
 		 * and earlier references would be wrong (segfault).
 		 */
-		d = fc_try(c, c->spd.this.host_addr, c->spd.that.host_addr,
+		d = fc_try(c, c->local->host.addr, c->remote->host.addr,
 			   local_client, remote_client);
 
 		dbg("  fc_try %s gives %s", c->name, (d ? d->name : "none"));
@@ -2223,9 +2287,9 @@ struct connection *find_v1_client_connection(struct connection *const c,
 		for (const struct spd_route *sra = &c->spd;
 		     sra != NULL && !address_is_specified(local_address);
 		     sra = sra->spd_next) {
-			FOR_EACH_HOST_PAIR_CONNECTION(sra->this.host_addr,
+			FOR_EACH_HOST_PAIR_CONNECTION(sra->this.host->addr,
 						      unset_address, ignore) {
-				local_address = sra->this.host_addr;
+				local_address = sra->this.host->addr;
 				selector_buf s2;
 				selector_buf d2;
 				DBG_log("  checking hostpair %s -> %s",

@@ -21,6 +21,7 @@ struct crypt_mac;
 struct hash_desc;
 struct payload_digest;
 struct ikev2_ipseckey_dns;
+struct hash_signature;
 enum payload_security;
 
 typedef stf_status crypto_transition_fn(struct state *st, struct msg_digest *md,
@@ -28,21 +29,18 @@ typedef stf_status crypto_transition_fn(struct state *st, struct msg_digest *md,
 
 void ikev2_process_packet(struct msg_digest *mdp);
 
-void process_protected_v2_message(struct ike_sa *ike, struct state *st,
-				  struct msg_digest *md);
+void process_protected_v2_message(struct ike_sa *ike, struct msg_digest *md);
 
 typedef stf_status ikev2_state_transition_fn(struct ike_sa *ike,
 					     struct child_sa *child, /* could be NULL */
 					     struct msg_digest *md /* could be NULL */);
 
-extern void complete_v2_state_transition(struct state *st,
+extern void complete_v2_state_transition(struct ike_sa *ike,
 					 struct msg_digest *mdp,
 					 stf_status result);
 
 void schedule_reinitiate_v2_ike_sa_init(struct ike_sa *ike,
 					stf_status (*resume)(struct ike_sa *ike));
-
-extern void ikev2_log_parentSA(const struct state *st);
 
 extern bool ikev2_calculate_rsa_hash(struct ike_sa *ike,
 				     const struct crypt_mac *idhash,
@@ -50,25 +48,18 @@ extern bool ikev2_calculate_rsa_hash(struct ike_sa *ike,
 				     chunk_t *no_ppk_auth /* optional output */,
 				     const struct hash_desc *hash_algo);
 
-extern bool ikev2_emit_psk_auth(enum keyword_authby authby,
+struct crypt_mac ikev2_rsa_sha1_hash(const struct crypt_mac *hash);
+
+extern bool ikev2_emit_psk_auth(enum keyword_auth authby,
 				const struct ike_sa *ike,
 				const struct crypt_mac *idhash,
-				pb_stream *a_pbs);
+				pb_stream *a_pbs,
+				const struct hash_signature *auth_sig);
 
-extern bool ikev2_create_psk_auth(enum keyword_authby authby,
+extern bool ikev2_create_psk_auth(enum keyword_auth authby,
 				  const struct ike_sa *ike,
 				  const struct crypt_mac *idhash,
 				  chunk_t *additional_auth /* output */);
-
-diag_t v2_authsig_and_log_using_RSA_pubkey(struct ike_sa *ike,
-					   const struct crypt_mac *idhash,
-					   shunk_t signature,
-					   const struct hash_desc *hash_algo);
-
-diag_t v2_authsig_and_log_using_ECDSA_pubkey(struct ike_sa *ike,
-					     const struct crypt_mac *idhash,
-					     shunk_t signature,
-					     const struct hash_desc *hash_algo);
 
 extern void ikev2_derive_child_keys(struct ike_sa *ike, struct child_sa *child);
 
@@ -89,13 +80,15 @@ struct v2_state_transition {
 	const char *const story;	/* state transition story (not state_story[]) */
 	const enum state_kind state;
 	const enum state_kind next_state;
-	const enum isakmp_xchg_type recv_type;
-	enum message_role recv_role;
 	const lset_t flags;
 
 	/*
-	 * During a successful state transition is an out going
-	 * message expected and, if so, is it a request or response.
+	 * The message type being exchanged.
+	 *
+	 * Incomming message must match RECV_ROLE.
+	 *
+	 * If the transition succeeds, outgoing message must match
+	 * SEND_ROLE.
 	 *
 	 * Old code had a simple flag (SMF2_SEND) and then tried to
 	 * reverse engineer this value from the incoming message.
@@ -107,9 +100,13 @@ struct v2_state_transition {
 	 * things out.  While perhaps it is possible to make all this
 	 * work, spelling it out seems clearer.
 	 */
-	enum message_role send;
+	const enum isakmp_xchg_type exchange;
+	enum message_role recv_role;
+	enum message_role send_role;
 
 	/*
+	 * The message contents.
+	 *
 	 * These field names, what ever they are, should exactly match
 	 * equivalent struct payload_summary fields found in struct
 	 * msg_digest.
@@ -119,15 +116,21 @@ struct v2_state_transition {
 
 	const enum event_type timeout_event;
 	ikev2_state_transition_fn *const processor;
+
+	/*
+	 * When non-NULL, use this to log the IKE SA's successful
+	 * state transition.
+	 */
+	void (*llog_success)(struct ike_sa *ike);
 };
 
 void v2_ike_sa_established(struct ike_sa *ike);
+void llog_v2_ike_sa_established(struct ike_sa *ike, struct child_sa *larval);
 
 extern bool emit_v2KE(chunk_t g, const struct dh_desc *group, pb_stream *outs);
 
 extern void init_ikev2(void);
 
-void jam_v2_ike_details(struct jambuf *buf, struct state *st);
 void v2_event_sa_rekey(struct state *st);
 void v2_event_sa_reauth(struct state *st);
 void v2_event_sa_replace(struct state *st);
@@ -137,8 +140,7 @@ struct payload_summary ikev2_decode_payloads(struct logger *log,
 					     pb_stream *in_pbs,
 					     enum next_payload_types_ikev2 np);
 
-void v2_dispatch(struct ike_sa *ike, struct state *st,
-		 struct msg_digest *md,
+void v2_dispatch(struct ike_sa *ike, struct msg_digest *md,
 		 const struct v2_state_transition *transition);
 
 bool accept_v2_nonce(struct logger *logger, struct msg_digest *md,
@@ -171,10 +173,12 @@ bool negotiate_hash_algo_from_notification(const struct pbs_in *payload_pbs,
  */
 
 bool v2_notification_fatal(v2_notification_t n);
-stf_status stf_status_from_v2_notification(v2_notification_t n);
 
 bool already_has_larval_v2_child(struct ike_sa *ike, const struct connection *c);
 
-void ikev2_child_emancipate(struct ike_sa *old_ike, struct child_sa *new_ike);
+void llog_v2_success_story(struct ike_sa *ike);
+void llog_v2_success_exchange(struct ike_sa *ike);
+void llog_v2_success_story_details(struct ike_sa *ike);
+void ldbg_v2_success(struct ike_sa *ike);
 
 #endif

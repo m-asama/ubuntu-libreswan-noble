@@ -250,7 +250,7 @@ void llog(lset_t rc_flags,
 	  const char *format, ...) PRINTF_LIKE(3);
 
 void llog_va_list(lset_t rc_flags, const struct logger *logger,
-		 const char *message, va_list ap) PRINTF_LIKE_VA(3);
+		  const char *message, va_list ap) VPRINTF_LIKE(3);
 
 void jambuf_to_logger(struct jambuf *buf, const struct logger *logger, lset_t rc_flags);
 
@@ -259,6 +259,15 @@ void jambuf_to_logger(struct jambuf *buf, const struct logger *logger, lset_t rc
 		for (jam_logger_prefix_rc(BUF, LOGGER, RC_FLAGS);	\
 		     BUF != NULL;					\
 		     jambuf_to_logger(BUF, (LOGGER), RC_FLAGS), BUF = NULL)
+
+void llog_dump(lset_t rc_flags,
+	       const struct logger *log,
+	       const void *p, size_t len);
+#define llog_dump_hunk(RC_FLAGS, LOGGER, HUNK)				\
+	{								\
+		const typeof(HUNK) *hunk_ = &(HUNK); /* evaluate once */ \
+		llog_dump(RC_FLAGS, LOGGER, hunk_->ptr, hunk_->len);	\
+	}
 
 /*
  * Wrap <message> in a prefix and suffix where the suffix contains
@@ -323,30 +332,55 @@ void fatal_errno(enum pluto_exit_code rc, const struct logger *logger,
 
 extern lset_t cur_debugging;	/* current debugging level */
 
-#define DBGP(cond)	(cur_debugging & (cond))
-
 #define DEBUG_PREFIX "| "
 
-#define DBG(cond, action)	{ if (DBGP(cond)) { action; } }
-#define DBGF(COND, MESSAGE, ...) { if (DBGP(COND)) { DBG_log(MESSAGE,##__VA_ARGS__); } }
-#define dbg(MESSAGE, ...) { if (DBGP(DBG_BASE)) { DBG_log(MESSAGE,##__VA_ARGS__); } }
+#define DBGP(cond)	(cur_debugging & (cond))
 
-#define ldbg(LOGGER, FMT, ...)					\
+#define DBGF(COND, MESSAGE, ...)				\
 	{							\
-		if (DBGP(DBG_BASE)) {				\
-			llog(DEBUG_STREAM, (LOGGER),		\
-			     FMT, ##__VA_ARGS__);		\
+		if (DBGP(COND)) {				\
+			DBG_log(MESSAGE, ##__VA_ARGS__);	\
 		}						\
 	}
 
+#define dbg(MESSAGE, ...)					\
+	{							\
+		if (DBGP(DBG_BASE)) {				\
+			DBG_log(MESSAGE, ##__VA_ARGS__);	\
+		}						\
+	}
+
+#define ldbg(LOGGER, MESSAGE, ...)			\
+	{						\
+		if (DBGP(DBG_BASE)) {			\
+			llog(DEBUG_STREAM, (LOGGER),	\
+			     MESSAGE, ##__VA_ARGS__);	\
+		}					\
+	}
+
+#define LDBGP(LOGGER, COND, BUF)					\
+	/* allocate the buffer */					\
+	for (char buf_[LOG_WIDTH],					\
+		     *dbgp_ = (DBGP(COND) ? buf_ : NULL);		\
+	     dbgp_ != NULL;						\
+	     dbgp_ = NULL)						\
+		/* create the jambuf_; no prefix; use jambuf_ */	\
+		for (struct jambuf jambuf_ = ARRAY_AS_JAMBUF(buf_),	\
+			     *BUF = &jambuf_;				\
+		     BUF != NULL;					\
+		     BUF = NULL,					\
+			     jambuf_to_logger(&jambuf_, LOGGER, DEBUG_STREAM))
+
+#define LDBG(LOGGER, BUF) LDBGP(LOGGER, DBG_BASE, BUF)
+
 /* DBG_*() are unconditional */
 void DBG_log(const char *message, ...) PRINTF_LIKE(1);
-void DBG_va_list(const char *message, va_list ap) PRINTF_LIKE_VA(1);
+void DBG_va_list(const char *message, va_list ap) VPRINTF_LIKE(1);
 void DBG_dump(const char *label, const void *p, size_t len);
-#define DBG_dump_hunk(LABEL, HUNK)				\
-	{							\
-		typeof(HUNK) hunk_ = HUNK; /* evaluate once */	\
-		DBG_dump(LABEL, hunk_.ptr, hunk_.len);		\
+#define DBG_dump_hunk(LABEL, HUNK)					\
+	{								\
+		const typeof(HUNK) *hunk_ = &(HUNK); /* evaluate once */ \
+		DBG_dump(LABEL, hunk_->ptr, hunk_->len);		\
 	}
 #define DBG_dump_thing(LABEL, THING) DBG_dump(LABEL, &(THING), sizeof(THING))
 
@@ -432,14 +466,7 @@ extern void llog_pexpect(const struct logger *logger, where_t where,
 		assertion__; /* result */				\
 	})
 
-/*
- * older: message does not reach whack
- */
-
 #define pexpect(ASSERTION)  PEXPECT(&global_logger, ASSERTION)
-#define log_pexpect(WHERE, FMT, ...) llog_pexpect(&global_logger, WHERE, FMT,##__VA_ARGS__)
-#define pexpect_fail llog_pexpect
-#define llog_pexpect_fail llog_pexpect
 
 /* for a switch statement */
 

@@ -123,37 +123,15 @@ static const x501rdn_t x501rdns[] = {
 
 #define RETURN_IF_ERR(f) { err_t ugh = (f); if (ugh != NULL) return ugh; }
 
-static err_t unwrap(enum asn1_type ty, chunk_t *container, chunk_t *contents)
+static err_t init_rdn(asn1_t dn, /* input (copy) */
+		      asn1_t *rdn, /* output */
+		      asn1_t *attribute, /* output */
+		      bool *more) /* output */
 {
-	if (container->len == 0)
-		return "missing ASN1 type";
-
-	if (container->ptr[0] != ty)
-		return "unexpected ASN1 type";
-
-	size_t sz = asn1_length(container);
-	if (sz == ASN1_INVALID_LENGTH)
-		return "invalid ASN1 length";
-
-	if (sz > container->len)
-		return "ASN1 length larger than space";
-
-	contents->ptr = container->ptr;
-	contents->len = sz;
-	container->ptr += sz;
-	container->len -= sz;
-	return NULL;
-}
-
-static err_t init_rdn(chunk_t dn, /* input (copy) */
-		chunk_t *rdn, /* output */
-		chunk_t *attribute, /* output */
-		bool *more) /* output */
-{
-	*attribute = EMPTY_CHUNK;
+	*attribute = (asn1_t) NULL_HUNK;
 
 	/* a DN is a SEQUENCE OF RDNs */
-	RETURN_IF_ERR(unwrap(ASN1_SEQUENCE, &dn, rdn));
+	RETURN_IF_ERR(unwrap_asn1_tlv(&dn, ASN1_SEQUENCE, rdn));
 
 	/* the whole DN should be this ASN1_SEQUENCE */
 	if (dn.len != 0)
@@ -166,12 +144,12 @@ static err_t init_rdn(chunk_t dn, /* input (copy) */
 /*
  * Fetches the next RDN in a DN
  */
-static err_t get_next_rdn(chunk_t *rdn,	/* input/output */
-			  chunk_t *attribute, /* input/output */
-			  chunk_t *oid /* output */,
-			  chunk_t *value_ber,		/* output */
+static err_t get_next_rdn(asn1_t *rdn,	/* input/output */
+			  asn1_t *attribute, /* input/output */
+			  asn1_t *oid /* output */,
+			  asn1_t *value_ber,		/* output */
 			  enum asn1_type *value_type,	/* output */
-			  chunk_t *value_content,	/* output */
+			  asn1_t *value_content,	/* output */
 			  bool *more) /* output */
 {
 	/* if all attributes have been parsed, get next rdn */
@@ -180,16 +158,16 @@ static err_t get_next_rdn(chunk_t *rdn,	/* input/output */
 		 * An RDN is a SET OF attributeTypeAndValue.
 		 * Strip off the ASN1_set wrapper.
 		 */
-		RETURN_IF_ERR(unwrap(ASN1_SET, rdn, attribute));
+		RETURN_IF_ERR(unwrap_asn1_tlv(rdn, ASN1_SET, attribute));
 	}
 
 	/* An attributeTypeAndValue is a SEQUENCE */
-	chunk_t body;
-	RETURN_IF_ERR(unwrap(ASN1_SEQUENCE, attribute, &body));
+	asn1_t body;
+	RETURN_IF_ERR(unwrap_asn1_tlv(attribute, ASN1_SEQUENCE, &body));
 
 	/* extract oid from body */
 
-	RETURN_IF_ERR(unwrap(ASN1_OID, &body, oid));
+	RETURN_IF_ERR(unwrap_asn1_tlv(&body, ASN1_OID, oid));
 
 	/* extract string value and its type from body */
 
@@ -197,7 +175,7 @@ static err_t get_next_rdn(chunk_t *rdn,	/* input/output */
 		return "no room for string's type";
 
 	*value_ber = body;
-	*value_type = body.ptr[0];
+	RETURN_IF_ERR(unwrap_asn1_type(&body, value_type));
 
 	/* ??? what types of string are legitimate? */
 	switch(*value_type) {
@@ -212,7 +190,9 @@ static err_t get_next_rdn(chunk_t *rdn,	/* input/output */
 		return "unexpected ASN1 string type";
 	}
 
-	RETURN_IF_ERR(unwrap(*value_type, &body, value_content));
+	size_t length;
+	RETURN_IF_ERR(unwrap_asn1_length(&body, &length));
+	RETURN_IF_ERR(unwrap_asn1_value(&body, length, value_content));
 
 	if (body.len != 0)
 		return "crap after OID and value pair of RDN";
@@ -225,32 +205,36 @@ static err_t get_next_rdn(chunk_t *rdn,	/* input/output */
 /*
  * Count the number of wildcard RDNs in a distinguished name; -1 signifies error.
  */
-int dn_count_wildcards(chunk_t dn)
+bool dn_has_wildcards(asn1_t dn)
 {
-	chunk_t rdn;
-	chunk_t attribute;
+	asn1_t rdn;
+	asn1_t attribute;
 	bool more;
-	int wildcards = 0;
 
 	err_t ugh = init_rdn(dn, &rdn, &attribute, &more);
-	if (ugh != NULL)
-		return -1;
+	if (ugh != NULL) {
+		return false;
+	}
 
 	while (more) {
-		chunk_t oid;
-		chunk_t value_ber;
+		asn1_t oid;
+		asn1_t value_ber;
 		enum asn1_type value_type;
-		chunk_t value_content;
+		asn1_t value_content;
 		ugh = get_next_rdn(&rdn, &attribute, &oid,
 				   &value_ber, &value_type, &value_content,
 				   &more);
-		if (ugh != NULL)
-			return -1;
+		if (ugh != NULL) {
+			return false;
+		}
 
-		if (value_content.len == 1 && value_content.ptr[0] == '*')
-			wildcards++;	/* we have found a wildcard RDN */
+		if (value_content.len == 1 &&
+		    *(const char*)value_content.ptr == '*') {
+			return true;	/* we have found a wildcard RDN */
+		}
 	}
-	return wildcards;
+
+	return false;
 }
 
 /*
@@ -286,20 +270,20 @@ int dn_count_wildcards(chunk_t dn)
  * See also NSS bug 1709676.
  */
 
-static err_t format_dn(struct jambuf *buf, chunk_t dn,
+static err_t format_dn(struct jambuf *buf, asn1_t dn,
 		       jam_bytes_fn *jam_bytes, bool nss_compatible)
 {
-	chunk_t rdn;
-	chunk_t attribute;
+	asn1_t rdn;
+	asn1_t attribute;
 	bool more;
 
 	RETURN_IF_ERR(init_rdn(dn, &rdn, &attribute, &more));
 
 	for (bool first = true; more; first = false) {
-		chunk_t oid;
-		chunk_t value_ber;
+		asn1_t oid;
+		asn1_t value_ber;
 		enum asn1_type value_type;
-		chunk_t value_content;
+		asn1_t value_content;
 		RETURN_IF_ERR(get_next_rdn(&rdn, &attribute, &oid,
 					   &value_ber, &value_type, &value_content,
 					   &more));
@@ -551,7 +535,7 @@ static err_t format_dn(struct jambuf *buf, chunk_t dn,
  * into LDAP-style human-readable ASCII format
  */
 
-void jam_raw_dn(struct jambuf *buf, chunk_t dn, jam_bytes_fn *jam_bytes,
+void jam_raw_dn(struct jambuf *buf, asn1_t dn, jam_bytes_fn *jam_bytes,
 		bool nss_compatible)
 {
 	/* save start in case things screw up */
@@ -570,14 +554,14 @@ void jam_raw_dn(struct jambuf *buf, chunk_t dn, jam_bytes_fn *jam_bytes,
 	}
 }
 
-err_t parse_dn(chunk_t dn)
+err_t parse_dn(asn1_t dn)
 {
 	dn_buf dnb;
 	struct jambuf buf = ARRAY_AS_JAMBUF(dnb.buf);
 	return format_dn(&buf, dn, jam_raw_bytes, true/*nss_compatible*/);
 }
 
-void jam_dn_or_null(struct jambuf *buf, chunk_t dn, const char *null_dn,
+void jam_dn_or_null(struct jambuf *buf, asn1_t dn, const char *null_dn,
 		    jam_bytes_fn *jam_bytes)
 {
 	if (dn.ptr == NULL) {
@@ -587,19 +571,19 @@ void jam_dn_or_null(struct jambuf *buf, chunk_t dn, const char *null_dn,
 	}
 }
 
-const char *str_dn_or_null(chunk_t dn, const char *null_dn, dn_buf *dst)
+const char *str_dn_or_null(asn1_t dn, const char *null_dn, dn_buf *dst)
 {
 	struct jambuf buf = ARRAY_AS_JAMBUF(dst->buf);
 	jam_dn_or_null(&buf, dn, null_dn, jam_sanitized_bytes);
 	return dst->buf;
 }
 
-void jam_dn(struct jambuf *buf, chunk_t dn, jam_bytes_fn *jam_bytes)
+void jam_dn(struct jambuf *buf, asn1_t dn, jam_bytes_fn *jam_bytes)
 {
 	jam_dn_or_null(buf, dn, "(empty)", jam_bytes);
 }
 
-const char *str_dn(chunk_t dn, dn_buf *dst)
+const char *str_dn(asn1_t dn, dn_buf *dst)
 {
 	struct jambuf buf = ARRAY_AS_JAMBUF(dst->buf);
 	jam_dn(&buf, dn, jam_sanitized_bytes);
@@ -665,16 +649,19 @@ err_t atodn(const char *src, chunk_t *dn)
 	 * insert type and operand length before the operand already in the buffer
 	 * Note: on buffer overflow this returns from atodn
 	 */
-#	define END_OBJ(ty) { \
-		size_t len = dn_ptr - *--patchpointer; \
-		unsigned char len_buf[ASN1_MAX_LEN_LEN + 1] = { ty }; \
-		chunk_t obj_len = { len_buf + 1, 0 }; \
-		code_asn1_length(len, &obj_len); \
-		if (dn_redline - dn_ptr < (ptrdiff_t)obj_len.len + 1) \
-			return "DN overflow"; \
+#	define END_OBJ(ty)						\
+	{								\
+		size_t len = dn_ptr - *--patchpointer;			\
+		unsigned char len_buf[1 + sizeof(len)] = { ty };	\
+		chunk_t obj_len = { len_buf + 1, 0 };			\
+		/* only handles up to 4 bytes */			\
+		code_asn1_length(len, &obj_len);			\
+		passert(obj_len.len <= sizeof(len_buf));		\
+		if (dn_redline - dn_ptr < (ptrdiff_t)obj_len.len + 1)	\
+			return "DN overflow";				\
 		memmove(*patchpointer + obj_len.len + 1, *patchpointer, len); \
-		memcpy(*patchpointer, len_buf, obj_len.len + 1); \
-		dn_ptr += obj_len.len + 1; \
+		memcpy(*patchpointer, len_buf, obj_len.len + 1);	\
+		dn_ptr += obj_len.len + 1;				\
 	}
 
 	START_OBJ();	/* 0 ASN1_SEQUENCE */
@@ -827,7 +814,7 @@ err_t atodn(const char *src, chunk_t *dn)
 
 			unsigned char *ns = patchpointer[-1];	/* name operand start */
 			enum asn1_type t = (op->type == ASN1_PRINTABLESTRING &&
-					    !is_printablestring(chunk2(ns, dn_ptr - ns)) ?
+					    !is_asn1_printablestring(shunk2(ns, dn_ptr - ns)) ?
 					    ASN1_T61STRING : op->type);
 
 			END_OBJ(t);	/* 3 value */
@@ -854,7 +841,7 @@ err_t atodn(const char *src, chunk_t *dn)
  * compare two distinguished names by
  * comparing the individual RDNs
  */
-bool same_dn(chunk_t a, chunk_t b)
+bool same_dn(asn1_t a, asn1_t b)
 {
 	return match_dn(a, b, NULL);	/* degenerate case of match_dn() */
 }
@@ -864,10 +851,10 @@ bool same_dn(chunk_t a, chunk_t b)
  * A single '*' character designates a wildcard RDN in DN b.
  * If wildcards is NULL, exact match is required.
  */
-bool match_dn(chunk_t a, chunk_t b, int *wildcards)
+bool match_dn(asn1_t a, asn1_t b, int *wildcards)
 {
-	chunk_t rdn_a, rdn_b;
-	chunk_t attribute_a, attribute_b;
+	asn1_t rdn_a, rdn_b;
+	asn1_t attribute_a, attribute_b;
 	bool more_a, more_b;
 
 	if (wildcards != NULL) {
@@ -907,10 +894,10 @@ bool match_dn(chunk_t a, chunk_t b, int *wildcards)
 		 * Parse next RDNs and check for errors
 		 * but don't report errors.
 		 */
-		chunk_t oid_a, oid_b;
-		chunk_t value_ber_a, value_ber_b;
+		asn1_t oid_a, oid_b;
+		asn1_t value_ber_a, value_ber_b;
 		enum asn1_type value_type_a, value_type_b;
-		chunk_t value_content_a, value_content_b;
+		asn1_t value_content_a, value_content_b;
 
 		{
 			err_t ua = get_next_rdn(&rdn_a, &attribute_a, &oid_a,
@@ -938,7 +925,7 @@ bool match_dn(chunk_t a, chunk_t b, int *wildcards)
 		/* ??? this does not care whether types match.  Should it? */
 		if (wildcards != NULL &&
 		    value_content_b.len == 1 &&
-		    value_content_b.ptr[0] == '*') {
+		    *(const char *)value_content_b.ptr == '*') {
 			(*wildcards)++;
 			continue;
 		}
@@ -953,9 +940,11 @@ bool match_dn(chunk_t a, chunk_t b, int *wildcards)
 		 */
 		if (value_type_a != value_type_b ||
 		    value_type_a == ASN1_PRINTABLESTRING) {
-			unsigned char or = 0x00;
-			for (size_t i = 0; i != value_content_a.len; i++)
-				or |= value_content_a.ptr[i] | value_content_b.ptr[i];
+			uint8_t or = 0x00;
+			for (size_t i = 0; i != value_content_a.len; i++) {
+				or |= ((const uint8_t*)value_content_a.ptr)[i];
+				or |= ((const uint8_t*)value_content_b.ptr)[i];
+			}
 			if (or & 0x80)
 				return false;
 		}
@@ -994,7 +983,9 @@ bool match_dn(chunk_t a, chunk_t b, int *wildcards)
 			dn_buf abuf;
 			dn_buf bbuf;
 			dbg("while comparing A='%s'<=>'%s'=B with a wildcard count of %d, %s had too few RDNs",
-			    str_dn(a, &abuf), str_dn(b, &bbuf), *wildcards,
+			    str_dn(a, &abuf),
+			    str_dn(b, &bbuf),
+			    *wildcards,
 			    (more_a ? "B" : "A"));
 		}
 		return false;
@@ -1002,6 +993,132 @@ bool match_dn(chunk_t a, chunk_t b, int *wildcards)
 
 	/* the two DNs match! */
 	return true;
+}
+
+/*
+ * match an equal number of RDNs, in any order
+ * if wildcards != NULL, wildcard matches are enabled
+ */
+
+static bool match_rdn(const CERTRDN *const rdn_a, const CERTRDN *const rdn_b, bool *const has_wild)
+{
+	if (rdn_a == NULL || rdn_b == NULL)
+		return false;
+
+	int matched = 0;
+	int ava_num = 0;
+
+	CERTAVA *const *avas_b;
+	for (avas_b = rdn_b->avas; *avas_b != NULL; avas_b++) {
+		CERTAVA *const ava_b = *avas_b;
+		const SECOidTag tag_b = CERT_GetAVATag(ava_b);
+
+		ava_num++;
+
+		CERTAVA *const *avas_a;
+		for (avas_a = rdn_a->avas; *avas_a != NULL; avas_a++) {
+			CERTAVA *const ava_a = *avas_a;
+
+			if (CERT_GetAVATag(ava_a) == tag_b) {
+				SECItem *val_b = CERT_DecodeAVAValue(&ava_b->value);
+
+				/* XXX Can CERT_DecodeAVAValue() return NULL? No man page :( */
+				if (val_b != NULL) {
+					if (has_wild != NULL &&
+					    val_b->len == 1 &&
+					    val_b->data[0] == '*') {
+						*has_wild = true;
+						matched++;
+						SECITEM_FreeItem(val_b, PR_TRUE);
+						break;
+					}
+					SECITEM_FreeItem(val_b, PR_TRUE);
+				}
+				if (CERT_CompareAVA(ava_a, ava_b) == SECEqual) {
+					matched++;
+					break;
+				}
+			}
+		}
+	}
+
+	return matched > 0 && matched == ava_num;
+}
+
+static bool match_dn_unordered(const char *prefix, asn1_t a, asn1_t b, int *const wildcards)
+{
+	dn_buf a_dnbuf = { "", };
+	dn_buf b_dnbuf = { "", };
+
+
+	/*
+	 * Escape the ASN.1 into RFC-1485 (actually RFC-4514 and
+	 * printable ASCII) so that that it is suitable for NSS's
+	 * CERT_AsciiToName().
+	 */
+	const char *abuf = str_dn(a, &a_dnbuf); /* RFC1485 for NSS */
+	const char *bbuf = str_dn(b, &b_dnbuf); /* RFC1485 for NSS */
+
+	/*
+	 * ABUF and BBUF, set by dntoa(), contain an RFC 1485(?)
+	 * encoded string and that can contain UTF-8 (i.e.,
+	 * !isprint()).  Strip that out before logging.
+	 */
+	dbg("%smatching unordered DNs A: '%s' B: '%s'", prefix, abuf, bbuf);
+
+	CERTName *const a_name = CERT_AsciiToName(abuf);
+	CERTName *const b_name = CERT_AsciiToName(bbuf);
+
+	if (a_name == NULL || b_name == NULL) {
+		/* NULL is ignored; see NSS commit 206 */
+		CERT_DestroyName(a_name);
+		CERT_DestroyName(b_name);
+		return false;
+	}
+
+	int rdn_num = 0;
+	int matched = 0;
+	CERTRDN *const *rdns_b;
+	for (rdns_b = b_name->rdns; *rdns_b != NULL; rdns_b++) {
+		CERTRDN *const rdn_b = *rdns_b;
+
+		rdn_num++;
+
+		CERTRDN *const *rdns_a;
+		for (rdns_a = a_name->rdns; *rdns_a != NULL; rdns_a++) {
+			CERTRDN *const rdn_a = *rdns_a;
+			bool has_wild = false;
+
+			if (match_rdn(rdn_a, rdn_b,
+				      wildcards != NULL ? &has_wild : NULL)) {
+				matched++;
+				if (wildcards != NULL && has_wild)
+					(*wildcards)++;
+				break;
+			}
+		}
+	}
+
+	CERT_DestroyName(a_name);
+	CERT_DestroyName(b_name);
+	dbg("%s%s matched: %d, rdn_num: %d, wc %d",
+	    prefix, __func__, matched, rdn_num, wildcards ? *wildcards : 0);
+
+	return matched > 0 && rdn_num > 0 && matched == rdn_num;
+}
+
+bool match_dn_any_order_wild(const char *prefix, asn1_t a, asn1_t b, int *wildcards)
+{
+	bool ret = match_dn(a, b, wildcards);
+
+	if (!ret) {
+		dbg("%s%s: not an exact match, now checking any RDN order with %d wildcards",
+		    prefix, __func__, *wildcards);
+		/* recount wildcards */
+		*wildcards = 0;
+		ret = match_dn_unordered(prefix, a, b, wildcards);
+	}
+	return ret;
 }
 
 /*

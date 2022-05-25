@@ -91,7 +91,7 @@ static void ipsecconf_default_values(struct starter_config *cfg)
 	SOPT(KBF_KEEPALIVE, 0);                  /* config setup */
 	SOPT(KBF_DDOS_IKE_THRESHOLD, DEFAULT_IKE_SA_DDOS_THRESHOLD);
 	SOPT(KBF_MAX_HALFOPEN_IKE, DEFAULT_MAXIMUM_HALFOPEN_IKE_SA);
-	SOPT(KBF_SHUNTLIFETIME, PLUTO_SHUNT_LIFE_DURATION_DEFAULT);
+	SOPT(KBF_SHUNTLIFETIME_MS, PLUTO_SHUNT_LIFE_DURATION_DEFAULT * 1000);
 	/* Don't inflict BSI requirements on everyone */
 	SOPT(KBF_SEEDBITS, 0);
 	SOPT(KBF_DROP_OPPO_NULL, false);
@@ -102,8 +102,8 @@ static void ipsecconf_default_values(struct starter_config *cfg)
 	SOPT(KBF_DDOS_MODE, DDOS_AUTO);
 
 	SOPT(KBF_OCSP_CACHE_SIZE, OCSP_DEFAULT_CACHE_SIZE);
-	SOPT(KBF_OCSP_CACHE_MIN, OCSP_DEFAULT_CACHE_MIN_AGE);
-	SOPT(KBF_OCSP_CACHE_MAX, OCSP_DEFAULT_CACHE_MAX_AGE);
+	SOPT(KBF_OCSP_CACHE_MIN_AGE_MS, OCSP_DEFAULT_CACHE_MIN_AGE * 1000);
+	SOPT(KBF_OCSP_CACHE_MAX_AGE_MS, OCSP_DEFAULT_CACHE_MAX_AGE * 1000);
 	SOPT(KBF_OCSP_METHOD, OCSP_METHOD_GET);
 	SOPT(KBF_OCSP_TIMEOUT, OCSP_DEFAULT_TIMEOUT);
 
@@ -155,15 +155,15 @@ static void ipsecconf_default_values(struct starter_config *cfg)
 	DOPT(KNCF_XAUTHFAIL, XAUTHFAIL_HARD);
 
 	DOPT(KNCF_NIC_OFFLOAD, yna_auto);
-	DOPT(KNCF_IKELIFETIME, IKE_SA_LIFETIME_DEFAULT);
+	DOPT(KNCF_IKELIFETIME_MS, IKE_SA_LIFETIME_DEFAULT * 1000);
 
 	DOPT(KNCF_REPLAY_WINDOW, IPSEC_SA_DEFAULT_REPLAY_WINDOW);
 
-	DOPT(KNCF_RETRANSMIT_TIMEOUT, RETRANSMIT_TIMEOUT_DEFAULT);
+	DOPT(KNCF_RETRANSMIT_TIMEOUT_MS, RETRANSMIT_TIMEOUT_DEFAULT * 1000);
 	DOPT(KNCF_RETRANSMIT_INTERVAL_MS, RETRANSMIT_INTERVAL_DEFAULT_MS);
 
-	DOPT(KNCF_SALIFETIME, IPSEC_SA_LIFETIME_DEFAULT);
-	DOPT(KNCF_REKEYMARGIN, SA_REPLACEMENT_MARGIN_DEFAULT);
+	DOPT(KNCF_SALIFETIME_MS, IPSEC_SA_LIFETIME_DEFAULT * 1000);
+	DOPT(KNCF_REKEYMARGIN_MS, SA_REPLACEMENT_MARGIN_DEFAULT * 1000);
 	DOPT(KNCF_REKEYFUZZ, SA_REPLACEMENT_FUZZ_DEFAULT);
 
 	DOPT(KNCF_KEYINGTRIES, SA_REPLACEMENT_RETRIES_DEFAULT);
@@ -177,29 +177,28 @@ static void ipsecconf_default_values(struct starter_config *cfg)
 # undef DOPT
 
 	d->ike_version = IKEv2;
-	d->policy =
-		POLICY_TUNNEL |
-		POLICY_ECDSA | POLICY_RSASIG | POLICY_RSASIG_v1_5 | /* authby= */
-		POLICY_ENCRYPT | POLICY_PFS |
-		POLICY_IKE_FRAG_ALLOW |      /* ike_frag=yes */
-		POLICY_ESN_NO | POLICY_ESN_YES; /* esn=either */
-
+	d->policy = (POLICY_TUNNEL |
+		     POLICY_ENCRYPT | POLICY_PFS |
+		     /* ike_frag=yes */ POLICY_IKE_FRAG_ALLOW |
+		     /* esn=either */ POLICY_ESN_NO | POLICY_ESN_YES);
+	d->authby = AUTHBY_NONE; /* blank goes to defaults */
 	d->prospective_shunt = SHUNT_UNSET;
 	d->negotiation_shunt = SHUNT_UNSET;
 	d->failure_shunt = SHUNT_UNSET;
 
-	d->sighash_policy =
-		POL_SIGHASH_SHA2_256 | POL_SIGHASH_SHA2_384 | POL_SIGHASH_SHA2_512;
+	d->sighash_policy = POL_SIGHASH_DEFAULTS;
 
-	d->left.host_family = &ipv4_info;
-	d->left.addr = ipv4_info.address.any;
+	d->left.leftright = "left";
+	d->left.host_family = NULL;
+	d->left.addr = unset_address;
 	d->left.nexttype = KH_NOTSET;
-	d->left.nexthop = ipv4_info.address.any;
+	d->left.nexthop = unset_address;
 
-	d->right.host_family = &ipv4_info;
-	d->right.addr = ipv4_info.address.any;
+	d->right.leftright = "right";
+	d->right.host_family = NULL;
+	d->right.addr = unset_address;
 	d->right.nexttype = KH_NOTSET;
-	d->right.nexthop = ipv4_info.address.any;
+	d->right.nexthop = unset_address;
 
 	d->xfrm_if_id = UINT32_MAX;
 
@@ -208,9 +207,6 @@ static void ipsecconf_default_values(struct starter_config *cfg)
 	d->right.key_from_DNS_on_demand = false;
 
 	d->state = STATE_LOADED;
-
-	d->left.authby = AUTHBY_UNSET;
-	d->right.authby = AUTHBY_UNSET;
 
 	d->left.updown = clone_str(DEFAULT_UPDOWN, "conn default left updown");
 	d->right.updown = clone_str(DEFAULT_UPDOWN, "conn default right updown");
@@ -411,31 +407,14 @@ static bool load_setup(struct starter_config *cfg,
 
 static bool validate_end(struct starter_conn *conn_st,
 			 struct starter_end *end,
-			 const char *leftright,
 			 starter_errors_t *perrl,
 			 struct logger *logger)
 {
+	const char *leftright = end->leftright;
 	err_t er = NULL;
 	bool err = false;
 
-	/*
-	 * TODO:
-	 * The address family default should come in either via
-	 * a config setup option, or via gai.conf / RFC3484
-	 * For now, %defaultroute and %any means IPv4 only
-	 */
-	const struct ip_info *hostfam = aftoinfo(conn_st->options[KNCF_HOSTADDRFAMILY]);
-	if (hostfam == NULL) {
-		const char *ips = end->strings[KNCF_IP];
-		hostfam = &ipv4_info;
-		if (ips != NULL &&
-		    (strchr(ips, ':') != NULL ||
-		     streq(ips, "%defaultroute6") ||
-		     streq(ips, "%any6"))) {
-			hostfam = &ipv6_info;
-		}
-	}
-	pexpect(hostfam == &ipv4_info || hostfam == &ipv6_info); /* i.e., not NULL */
+	pexpect(end->host_family == &ipv4_info || end->host_family == &ipv6_info); /* i.e., not NULL */
 
 #  define ERR_FOUND(...) { starter_error_append(perrl, __VA_ARGS__); err = true; }
 
@@ -446,7 +425,7 @@ static bool validate_end(struct starter_conn *conn_st,
 	end->addrtype = end->options[KNCF_IP];
 	switch (end->addrtype) {
 	case KH_ANY:
-		end->addr = hostfam->address.any;
+		end->addr = unset_address;
 		break;
 
 	case KH_IFACE:
@@ -460,21 +439,23 @@ static bool validate_end(struct starter_conn *conn_st,
 		if (end->strings[KSCF_IP][0] == '%') {
 			pfree(end->iface);
 			end->iface = clone_str(end->strings[KSCF_IP] + 1, "KH_IPADDR end->iface");
-			if (!starter_iface_find(end->iface, hostfam,
-					       &end->addr,
-					       &end->nexthop))
+			if (!starter_iface_find(end->iface,
+						end->host_family,
+						&end->addr,
+						&end->nexthop))
 				conn_st->state = STATE_INVALID;
 			/* not numeric, so set the type to the iface type */
 			end->addrtype = KH_IFACE;
 			break;
 		}
 
-		er = ttoaddress_num(shunk1(end->strings[KNCF_IP]), hostfam, &end->addr);
+		er = ttoaddress_num(shunk1(end->strings[KNCF_IP]),
+				    end->host_family, &end->addr);
 		if (er != NULL) {
 			/* not an IP address, so set the type to the string */
 			end->addrtype = KH_IPHOSTNAME;
 		} else {
-			hostfam = address_type(&end->addr);
+			pexpect(end->host_family == address_type(&end->addr));
 		}
 
 		if (end->id == NULL) {
@@ -511,9 +492,6 @@ static bool validate_end(struct starter_conn *conn_st,
 		/* cannot error out here, it might be a partial also= conn */
 		break;
 	}
-
-	/* now that HOSTFAM has been pined down */
-	end->host_family = hostfam;
 
 	if (end->strings_set[KSCF_VTI_IP]) {
 		const char *value = end->strings[KSCF_VTI_IP];
@@ -560,7 +538,7 @@ static bool validate_end(struct starter_conn *conn_st,
 	 * validate the KSCF_NEXTHOP; set nexthop address to
 	 * something consistent, by default
 	 */
-	end->nexthop = hostfam->address.any;
+	end->nexthop = end->host_family->address.unspec;
 	if (end->strings_set[KSCF_NEXTHOP]) {
 		char *value = end->strings[KSCF_NEXTHOP];
 
@@ -569,16 +547,20 @@ static bool validate_end(struct starter_conn *conn_st,
 		} else {
 			ip_address nexthop = unset_address;
 #ifdef USE_DNSSEC
-			if (ttoaddress_num(shunk1(value), hostfam, &nexthop) != NULL) {
+			if (ttoaddress_num(shunk1(value),
+					   end->host_family, &nexthop) != NULL) {
 				starter_log(LOG_LEVEL_DEBUG,
 					    "Calling unbound_resolve() for %snexthop value",
 					    leftright);
-				if (!unbound_resolve(value, hostfam, &nexthop, logger))
+				if (!unbound_resolve(value,
+						     end->host_family,
+						     &nexthop, logger))
 					ERR_FOUND("bad value for %snexthop=%s\n",
 						  leftright, value);
 			}
 #else
-			err_t e = ttoaddress_dns(shunk1(value), hostfam, &nexthop);
+			err_t e = ttoaddress_dns(shunk1(value),
+						 end->host_family, &nexthop);
 			if (e != NULL) {
 				ERR_FOUND("bad value for %snexthop=%s [%s]",
 					  leftright, value, e);
@@ -588,7 +570,7 @@ static bool validate_end(struct starter_conn *conn_st,
 			end->nexttype = KH_IPADDR;
 		}
 	} else {
-		end->nexthop = hostfam->address.any;
+		end->nexthop = end->host_family->address.unspec;
 
 		if (end->addrtype == KH_DEFAULTROUTE) {
 			end->nexttype = KH_DEFAULTROUTE;
@@ -772,10 +754,209 @@ static bool validate_end(struct starter_conn *conn_st,
  *        value is considered acceptable.
  * @return bool TRUE if unsuccessful
  */
+
+static bool translate_field(struct starter_conn *conn,
+			    const struct section_list *sl,
+			    enum keyword_set assigned_value,
+			    starter_errors_t *perrl,
+			    const struct kw_list *kw,
+			    const char *leftright,
+			    ksf *the_strings,
+			    str_set *set_strings,
+			    unsigned str_floor,
+			    unsigned str_roof,
+			    knf *the_options,
+			    int_set *set_options,
+			    unsigned opt_floor,
+			    unsigned opt_roof)
+{
+	bool serious_err = false;
+	unsigned int field = kw->keyword.keydef->field;
+
+	assert(kw->keyword.keydef != NULL);
+
+	switch (kw->keyword.keydef->type) {
+	case kt_string:
+	case kt_filename:
+	case kt_dirname:
+	case kt_bitstring:
+	case kt_ipaddr:
+	case kt_range:
+	case kt_subnet:
+	case kt_idtype:
+		/* all treated as strings for now, even loose enums */
+		assert(field < str_roof);
+
+		if ((*set_strings)[field] == k_set) {
+			char tmp_err[512];
+
+			snprintf(tmp_err, sizeof(tmp_err),
+				 "duplicate key '%s%s' in conn %s while processing def %s",
+				 leftright, kw->keyword.keydef->keyname,
+				 conn->name,
+				 sl->name);
+
+			starter_log(LOG_LEVEL_INFO, "%s", tmp_err);
+			starter_error_append(perrl, "%s", tmp_err);
+
+			/* only fatal if we try to change values */
+			if (kw->keyword.string == NULL ||
+			    (*the_strings)[field] == NULL ||
+			    !streq(kw->keyword.string,
+				   (*the_strings)[field]))
+			{
+				serious_err = true;
+				break;
+			}
+		}
+		pfreeany((*the_strings)[field]);
+
+		if (kw->string == NULL) {
+			starter_error_append(perrl, "Invalid %s value",
+					     kw->keyword.keydef->keyname);
+			serious_err = true;
+			break;
+		}
+
+		(*the_strings)[field] = clone_str(kw->string, "kt_idtype kw->string");
+		(*set_strings)[field] = assigned_value;
+		break;
+
+	case kt_appendstring:
+	case kt_appendlist:
+		/* implicitly, this field can have multiple values */
+		assert(str_floor <= field && field < str_roof);
+		if ((*the_strings)[field] == NULL) {
+			(*the_strings)[field] = clone_str(kw->string, "kt_appendlist kw->string");
+		} else {
+			char *s = (*the_strings)[field];
+			size_t old_len = strlen(s);	/* excludes '\0' */
+			size_t new_len = strlen(kw->string);
+			char *n = alloc_bytes(old_len + 1 + new_len + 1, "kt_appendlist");
+
+			memcpy(n, s, old_len);
+			n[old_len] = ' ';
+			memcpy(n + old_len + 1, kw->string, new_len + 1);	/* includes '\0' */
+			(*the_strings)[field] = n;
+			pfree(s);
+		}
+		(*set_strings)[field] = true;
+		break;
+
+	case kt_rsasigkey:
+	case kt_loose_enum:
+		assert(field <= KSCF_last_loose);
+
+		if ((*set_options)[field] == k_set) {
+			char tmp_err[512];
+
+			snprintf(tmp_err, sizeof(tmp_err),
+				 "duplicate key '%s%s' in conn %s while processing def %s",
+				 leftright, kw->keyword.keydef->keyname,
+				 conn->name,
+				 sl->name);
+
+			starter_log(LOG_LEVEL_INFO, "%s", tmp_err);
+			starter_error_append(perrl, "%s", tmp_err);
+
+			/* only fatal if we try to change values */
+			if ((*the_options)[field] != (int)kw->number ||
+			    !((*the_options)[field] ==
+			      LOOSE_ENUM_OTHER &&
+			      kw->number == LOOSE_ENUM_OTHER &&
+			      kw->keyword.string != NULL &&
+			      (*the_strings)[field] != NULL &&
+			      streq(kw->keyword.string,
+				    (*the_strings)[field])))
+			{
+				serious_err = true;
+				break;
+			}
+		}
+
+		(*the_options)[field] = kw->number;
+		if (kw->number == LOOSE_ENUM_OTHER) {
+			assert(kw->keyword.string != NULL);
+			pfreeany((*the_strings)[field]);
+			(*the_strings)[field] = clone_str(
+				kw->keyword.string, "kt_loose_enum kw->keyword.string");
+		}
+		(*set_options)[field] = assigned_value;
+		break;
+
+	case kt_list:
+	case kt_lset:
+	case kt_bool:
+	case kt_invertbool:
+	case kt_enum:
+	case kt_number:
+	case kt_time:
+	case kt_percent:
+		/* all treated as a number for now */
+		assert(opt_floor <= field && field < opt_roof);
+
+		if ((*set_options)[field] == k_set) {
+			char tmp_err[512];
+
+			snprintf(tmp_err, sizeof(tmp_err),
+				 "duplicate key '%s%s' in conn %s while processing def %s",
+				 leftright, kw->keyword.keydef->keyname,
+				 conn->name,
+				 sl->name);
+			starter_log(LOG_LEVEL_INFO, "%s", tmp_err);
+			starter_error_append(perrl, "%s", tmp_err);
+			/* only fatal if we try to change values */
+			if ((*the_options)[field] != (int)kw->number) {
+				serious_err = true;
+				break;
+			}
+		}
+
+		(*the_options)[field] = kw->number;
+		(*set_options)[field] = assigned_value;
+		break;
+
+	case kt_comment:
+		break;
+
+	case kt_obsolete:
+		starter_log(LOG_LEVEL_INFO,
+			    "Warning: obsolete keyword '%s' ignored",
+			    kw->keyword.keydef->keyname);
+		break;
+
+	case kt_obsolete_quiet:
+		starter_log(LOG_LEVEL_ERR,
+			    "Warning: obsolete keyword '%s' ignored",
+			    kw->keyword.keydef->keyname);
+		break;
+	}
+	return serious_err;
+}
+
+static bool translate_leftright(struct starter_conn *conn,
+				const struct section_list *sl,
+				enum keyword_set assigned_value,
+				starter_errors_t *perrl,
+				const struct kw_list *kw,
+				struct starter_end *this)
+{
+	return translate_field(conn, sl, assigned_value, perrl, kw,
+			       /*leftright*/this->leftright,
+			       /*the_strings*/&this->strings,
+			       /*set_strings*/&this->strings_set,
+			       /*str_floor*/KSCF_last_loose + 1,
+			       /*str_roof*/KSCF_last_leftright + 1,
+			       /*the_options*/&this->options,
+			       /*set_options*/&this->options_set,
+			       /*opt_floor*/KSCF_last_loose + 1,
+			       /*opt_roof*/KNCF_last_leftright + 1);
+}
+
 static bool translate_conn(struct starter_conn *conn,
-		    const struct section_list *sl,
-		    enum keyword_set assigned_value,
-		    starter_errors_t *perrl)
+			   const struct section_list *sl,
+			   enum keyword_set assigned_value,
+			   starter_errors_t *perrl)
 {
 	/* note: not all errors are considered serious */
 	bool serious_err = false;
@@ -793,198 +974,31 @@ static bool translate_conn(struct starter_conn *conn,
 			continue;
 		}
 
-		ksf *the_strings;
-		str_set *set_strings;
-		unsigned str_floor, str_roof;
-
-		knf *the_options;
-		int_set *set_options;
-		unsigned opt_floor, opt_roof;
-
 		if (kw->keyword.keydef->validity & kv_leftright) {
-			struct starter_end *this = kw->keyword.keyleft ?
-				&conn->left : &conn->right;
-
-			the_strings = &this->strings;
-			set_strings = &this->strings_set;
-			str_floor = KSCF_last_loose + 1;
-			str_roof = KSCF_last_leftright + 1;
-
-			the_options = &this->options;
-			set_options = &this->options_set;
-			opt_floor = KSCF_last_loose + 1;
-			opt_roof = KNCF_last_leftright + 1;
+			if (kw->keyword.keyleft) {
+				serious_err |=
+					translate_leftright(conn, sl, assigned_value,
+							    perrl, kw,
+							    &conn->left);
+			}
+			if (kw->keyword.keyright) {
+				serious_err |=
+					translate_leftright(conn, sl, assigned_value,
+							    perrl, kw,
+							    &conn->right);
+			}
 		} else {
-			the_strings = &conn->strings;
-			set_strings = &conn->strings_set;
-			str_floor = KSCF_last_leftright + 1;
-			str_roof = KSCF_ROOF;
-
-			the_options = &conn->options;
-			set_options = &conn->options_set;
-			opt_floor = KNCF_last_leftright + 1;
-			opt_roof = KNCF_ROOF;
-		}
-
-		unsigned int field = kw->keyword.keydef->field;
-
-		assert(kw->keyword.keydef != NULL);
-
-		switch (kw->keyword.keydef->type) {
-		case kt_string:
-		case kt_filename:
-		case kt_dirname:
-		case kt_bitstring:
-		case kt_ipaddr:
-		case kt_range:
-		case kt_subnet:
-		case kt_idtype:
-			/* all treated as strings for now, even loose enums */
-			assert(field < str_roof);
-
-			if ((*set_strings)[field] == k_set) {
-				char tmp_err[512];
-
-				snprintf(tmp_err, sizeof(tmp_err),
-					 "duplicate key '%s' in conn %s while processing def %s",
-					 kw->keyword.keydef->keyname,
-					 conn->name,
-					 sl->name);
-
-				starter_log(LOG_LEVEL_INFO, "%s", tmp_err);
-				starter_error_append(perrl, "%s", tmp_err);
-
-				/* only fatal if we try to change values */
-				if (kw->keyword.string == NULL ||
-				    (*the_strings)[field] == NULL ||
-				    !streq(kw->keyword.string,
-					   (*the_strings)[field]))
-				{
-					serious_err = true;
-					break;
-				}
-			}
-			pfreeany((*the_strings)[field]);
-
-			if (kw->string == NULL) {
-				starter_error_append(perrl, "Invalid %s value",
-					 kw->keyword.keydef->keyname);
-				serious_err = true;
-				break;
-			}
-
-			(*the_strings)[field] = clone_str(kw->string, "kt_idtype kw->string");
-			(*set_strings)[field] = assigned_value;
-			break;
-
-		case kt_appendstring:
-		case kt_appendlist:
-			/* implicitly, this field can have multiple values */
-			assert(str_floor <= field && field < str_roof);
-			if ((*the_strings)[field] == NULL) {
-				(*the_strings)[field] = clone_str(kw->string, "kt_appendlist kw->string");
-			} else {
-				char *s = (*the_strings)[field];
-				size_t old_len = strlen(s);	/* excludes '\0' */
-				size_t new_len = strlen(kw->string);
-				char *n = alloc_bytes(old_len + 1 + new_len + 1, "kt_appendlist");
-
-				memcpy(n, s, old_len);
-				n[old_len] = ' ';
-				memcpy(n + old_len + 1, kw->string, new_len + 1);	/* includes '\0' */
-				(*the_strings)[field] = n;
-				pfree(s);
-			}
-			(*set_strings)[field] = true;
-			break;
-
-		case kt_rsasigkey:
-		case kt_loose_enum:
-			assert(field <= KSCF_last_loose);
-
-			if ((*set_options)[field] == k_set) {
-				char tmp_err[512];
-
-				snprintf(tmp_err, sizeof(tmp_err),
-					 "duplicate key '%s' in conn %s while processing def %s",
-					 kw->keyword.keydef->keyname,
-					 conn->name,
-					 sl->name);
-
-				starter_log(LOG_LEVEL_INFO, "%s", tmp_err);
-				starter_error_append(perrl, "%s", tmp_err);
-
-				/* only fatal if we try to change values */
-				if ((*the_options)[field] != (int)kw->number ||
-				    !((*the_options)[field] ==
-					LOOSE_ENUM_OTHER &&
-				      kw->number == LOOSE_ENUM_OTHER &&
-				      kw->keyword.string != NULL &&
-				      (*the_strings)[field] != NULL &&
-				      streq(kw->keyword.string,
-					     (*the_strings)[field])))
-				{
-					serious_err = true;
-					break;
-				}
-			}
-
-			(*the_options)[field] = kw->number;
-			if (kw->number == LOOSE_ENUM_OTHER) {
-				assert(kw->keyword.string != NULL);
-				pfreeany((*the_strings)[field]);
-				(*the_strings)[field] = clone_str(
-					kw->keyword.string, "kt_loose_enum kw->keyword.string");
-			}
-			(*set_options)[field] = assigned_value;
-			break;
-
-		case kt_list:
-		case kt_lset:
-		case kt_bool:
-		case kt_invertbool:
-		case kt_enum:
-		case kt_number:
-		case kt_time:
-		case kt_percent:
-			/* all treated as a number for now */
-			assert(opt_floor <= field && field < opt_roof);
-
-			if ((*set_options)[field] == k_set) {
-				char tmp_err[512];
-
-				snprintf(tmp_err, sizeof(tmp_err),
-					 "duplicate key '%s' in conn %s while processing def %s",
-					 kw->keyword.keydef->keyname,
-					 conn->name,
-					 sl->name);
-				starter_log(LOG_LEVEL_INFO, "%s", tmp_err);
-				starter_error_append(perrl, "%s", tmp_err);
-				/* only fatal if we try to change values */
-				if ((*the_options)[field] != (int)kw->number) {
-					serious_err = true;
-					break;
-				}
-			}
-
-			(*the_options)[field] = kw->number;
-			(*set_options)[field] = assigned_value;
-			break;
-
-		case kt_comment:
-			break;
-
-		case kt_obsolete:
-			starter_log(LOG_LEVEL_INFO,
-				    "Warning: obsolete keyword '%s' ignored",
-				    kw->keyword.keydef->keyname);
-			break;
-
-		case kt_obsolete_quiet:
-			starter_log(LOG_LEVEL_ERR,
-				    "Warning: obsolete keyword '%s' ignored",
-				    kw->keyword.keydef->keyname);
-			break;
+			serious_err |=
+				translate_field(conn, sl, assigned_value, perrl, kw,
+						/*leftright*/"",
+						/*the_strings*/&conn->strings,
+						/*set_strings*/&conn->strings_set,
+						/*str_floor*/KSCF_last_leftright + 1,
+						/*str_roof*/KSCF_ROOF,
+						/*the_options*/&conn->options,
+						/*set_options*/&conn->options_set,
+						/*opt_floor*/KNCF_last_leftright + 1,
+						/*opt_roof*/KNCF_ROOF);
 		}
 	}
 	return serious_err;
@@ -1167,23 +1181,26 @@ static bool load_conn(struct starter_conn *conn,
 			break;
 
 		case KS_PASSTHROUGH:
-			conn->policy &=
-				~(POLICY_ENCRYPT | POLICY_AUTHENTICATE |
-				  POLICY_TUNNEL | POLICY_RSASIG);
+			conn->policy &= ~(POLICY_ENCRYPT |
+					  POLICY_AUTHENTICATE |
+					  POLICY_TUNNEL);
+			conn->authby = AUTHBY_NONE;
 			conn->prospective_shunt = SHUNT_PASS;
 			break;
 
 		case KS_DROP:
-			conn->policy &=
-				~(POLICY_ENCRYPT | POLICY_AUTHENTICATE |
-				  POLICY_TUNNEL | POLICY_RSASIG);
+			conn->policy &= ~(POLICY_ENCRYPT |
+					  POLICY_AUTHENTICATE |
+					  POLICY_TUNNEL);
+			conn->authby = AUTHBY_NONE;
 			conn->prospective_shunt = SHUNT_DROP;
 			break;
 
 		case KS_REJECT:
-			conn->policy &=
-				~(POLICY_ENCRYPT | POLICY_AUTHENTICATE |
-				  POLICY_TUNNEL | POLICY_RSASIG);
+			conn->policy &= ~(POLICY_ENCRYPT |
+					  POLICY_AUTHENTICATE |
+					  POLICY_TUNNEL);
+			conn->authby = AUTHBY_NONE;
 			conn->prospective_shunt = SHUNT_REJECT;
 			break;
 		}
@@ -1220,13 +1237,6 @@ static bool load_conn(struct starter_conn *conn,
 
 	KW_POLICY_FLAG(KNCF_COMPRESS, POLICY_COMPRESS);
 	KW_POLICY_FLAG(KNCF_PFS, POLICY_PFS);
-
-	/* reset authby= flags */
-	if (conn->strings_set[KSCF_AUTHBY]) {
-
-		conn->policy &= ~POLICY_ID_AUTH_MASK;
-		conn->sighash_policy = LEMPTY;
-	}
 
 	KW_POLICY_NEGATIVE_FLAG(KNCF_IKEPAD, POLICY_NO_IKEPAD);
 
@@ -1418,80 +1428,95 @@ static bool load_conn(struct starter_conn *conn,
 		}
 	}
 
-	/* read in the authby string and translate to policy bits
-	 * this is the symmetric (left+right) version
-	 * there is also leftauthby/rightauthby version stored in 'end'
+	/*
+	 * Read in the authby= string and translate to policy bits.
+	 *
+	 * This is the symmetric (left+right) version.  There is also
+	 * leftauth=/rightauth= version stored in 'end'
 	 *
 	 * authby=secret|rsasig|null|never|rsa-HASH
 	 *
-	 * using authby=rsasig results in legacy POLICY_RSASIG_v1_5 and RSA_PSS
+	 * using authby=rsasig results in both RSASIG_v1_5 and RSA_PSS
 	 *
-	 * HASH needs to use full syntax - eg sha2_256 and not sha256, to avoid
-	 * confusion with sha3_256
+	 * HASH needs to use full syntax - eg sha2_256 and not sha256,
+	 * to avoid confusion with sha3_256
 	 */
 	if (conn->strings_set[KSCF_AUTHBY]) {
-		char *val = strtok(conn->strings[KSCF_AUTHBY], ", ");
 
 		conn->sighash_policy = LEMPTY;
-		conn->policy &= ~POLICY_ID_AUTH_MASK;
-		conn->policy &= ~POLICY_RSASIG_v1_5;
+		conn->authby = (struct authby) {0};
 
-		while (val != NULL) {
+		shunk_t curseby = shunk1(conn->strings[KSCF_AUTHBY]);
+		while (true) {
+
+			shunk_t val = shunk_token(&curseby, NULL/*delim*/, ", ");
+
+			if (val.ptr == NULL) {
+				break;
+			}
+#if 0
+			if (val.len == 0) {
+				/* ignore empty fields? */
+				continue;
+			}
+#endif
+
 			/* Supported for IKEv1 and IKEv2 */
-			if (streq(val, "secret")) {
-				conn->policy |= POLICY_PSK;
-			} else if (streq(val, "rsasig") || streq(val, "rsa")) {
-				conn->policy |= POLICY_RSASIG;
-				conn->policy |= POLICY_RSASIG_v1_5;
+			if (hunk_streq(val, "secret")) {
+				conn->authby.psk = true;;
+			} else if (hunk_streq(val, "rsasig") ||
+				   hunk_streq(val, "rsa")) {
+				conn->authby.rsasig = true;
+				conn->authby.rsasig_v1_5 = true;
 				conn->sighash_policy |= POL_SIGHASH_SHA2_256;
 				conn->sighash_policy |= POL_SIGHASH_SHA2_384;
 				conn->sighash_policy |= POL_SIGHASH_SHA2_512;
-			} else if (streq(val, "never")) {
-				conn->policy |= POLICY_AUTH_NEVER;
+			} else if (hunk_streq(val, "never")) {
+				conn->authby.never = true;
 			/* everything else is only supported for IKEv2 */
 			} else if (conn->ike_version == IKEv1) {
 				starter_error_append(perrl, "ikev1 connection must use authby= of rsasig, secret or never");
 				return true;
-			} else if (streq(val, "null")) {
-				conn->policy |= POLICY_AUTH_NULL;
-			} else if (streq(val, "rsa-sha1")) {
-				conn->policy |= POLICY_RSASIG;
-				conn->policy |= POLICY_RSASIG_v1_5;
-			} else if (streq(val, "rsa-sha2")) {
-				conn->policy |= POLICY_RSASIG;
+			} else if (hunk_streq(val, "null")) {
+				conn->authby.null = true;
+			} else if (hunk_streq(val, "rsa-sha1")) {
+				conn->authby.rsasig_v1_5 = true;
+			} else if (hunk_streq(val, "rsa-sha2")) {
+				conn->authby.rsasig = true;
 				conn->sighash_policy |= POL_SIGHASH_SHA2_256;
 				conn->sighash_policy |= POL_SIGHASH_SHA2_384;
 				conn->sighash_policy |= POL_SIGHASH_SHA2_512;
-			} else if (streq(val, "rsa-sha2_256")) {
+			} else if (hunk_streq(val, "rsa-sha2_256")) {
+				conn->authby.rsasig = true;
 				conn->sighash_policy |= POL_SIGHASH_SHA2_256;
-			} else if (streq(val, "rsa-sha2_384")) {
-				conn->policy |= POLICY_RSASIG;
+			} else if (hunk_streq(val, "rsa-sha2_384")) {
+				conn->authby.rsasig = true;
 				conn->sighash_policy |= POL_SIGHASH_SHA2_384;
-			} else if (streq(val, "rsa-sha2_512")) {
-				conn->policy |= POLICY_RSASIG;
+			} else if (hunk_streq(val, "rsa-sha2_512")) {
+				conn->authby.rsasig = true;
 				conn->sighash_policy |= POL_SIGHASH_SHA2_512;
-			} else if (streq(val, "ecdsa") || streq(val, "ecdsa-sha2")) {
-				conn->policy |= POLICY_ECDSA;
+			} else if (hunk_streq(val, "ecdsa") ||
+				   hunk_streq(val, "ecdsa-sha2")) {
+				conn->authby.ecdsa = true;
 				conn->sighash_policy |= POL_SIGHASH_SHA2_256;
 				conn->sighash_policy |= POL_SIGHASH_SHA2_384;
 				conn->sighash_policy |= POL_SIGHASH_SHA2_512;
-			} else if (streq(val, "ecdsa-sha2_256")) {
-				conn->policy |= POLICY_ECDSA;
+			} else if (hunk_streq(val, "ecdsa-sha2_256")) {
+				conn->authby.ecdsa = true;
 				conn->sighash_policy |= POL_SIGHASH_SHA2_256;
-			} else if (streq(val, "ecdsa-sha2_384")) {
-				conn->policy |= POLICY_ECDSA;
+			} else if (hunk_streq(val, "ecdsa-sha2_384")) {
+				conn->authby.ecdsa = true;
 				conn->sighash_policy |= POL_SIGHASH_SHA2_384;
-			} else if (streq(val, "ecdsa-sha2_512")) {
-				conn->policy |= POLICY_ECDSA;
+			} else if (hunk_streq(val, "ecdsa-sha2_512")) {
+				conn->authby.ecdsa = true;
 				conn->sighash_policy |= POL_SIGHASH_SHA2_512;
-			} else if (streq(val, "ecdsa-sha1")) {
+			} else if (hunk_streq(val, "ecdsa-sha1")) {
 				starter_error_append(perrl, "authby=ecdsa cannot use sha1, only sha2");
 				return true;
 			} else {
 				starter_error_append(perrl, "connection authby= value is unknown");
 				return true;
 			}
-			val = strtok(NULL, ", ");
 		}
 	}
 
@@ -1501,7 +1526,6 @@ static bool load_conn(struct starter_conn *conn,
 	 */
 	if (NEVER_NEGOTIATE(conn->policy)) {
 		/* remove IPsec related options */
-		conn->ike_version = 0;
 		conn->policy &= (~(POLICY_PFS |
 				   POLICY_COMPRESS |
 				   POLICY_ESN_NO |
@@ -1513,8 +1537,42 @@ static bool load_conn(struct starter_conn *conn,
 				   POLICY_IKE_FRAG_FORCE));
 	}
 
-	err |= validate_end(conn, &conn->left, "left", perrl, logger);
-	err |= validate_end(conn, &conn->right, "right", perrl, logger);
+	/*
+	 * TODO:
+	 * The address family default should come in either via
+	 * a config setup option, or via gai.conf / RFC3484
+	 * For now, %defaultroute and %any means IPv4 only
+	 */
+
+	const struct ip_info *afi = aftoinfo(conn->options[KNCF_HOSTADDRFAMILY]);
+	if (afi == NULL) {
+		FOR_EACH_THING(end, &conn->left, &conn->right) {
+			FOR_EACH_THING(ips,
+				       end->strings[KNCF_IP],
+				       end->strings[KNCF_NEXTHOP]) {
+				if (ips == NULL) {
+					continue;
+				}
+				/* IPv6 like address */
+				if (strchr(ips, ':') != NULL ||
+				    streq(ips, "%defaultroute6") ||
+				    streq(ips, "%any6")) {
+					afi = &ipv6_info;
+					break;
+				}
+			}
+			if (afi != NULL) {
+				break;
+			}
+		}
+	}
+	if (afi == NULL) {
+		afi = &ipv4_info;
+	}
+	conn->left.host_family = conn->right.host_family = afi;
+
+	err |= validate_end(conn, &conn->left, perrl, logger);
+	err |= validate_end(conn, &conn->right, perrl, logger);
 
 	/*
 	 * TODO:

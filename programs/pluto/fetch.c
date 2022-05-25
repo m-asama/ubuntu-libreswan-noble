@@ -323,12 +323,13 @@ static err_t fetch_asn1_blob(const char *url, chunk_t *blob, struct logger *logg
 		return ugh;
 	}
 
-	if (is_asn1(*blob)) {
+	ugh = asn1_ok(ASN1(*blob));
+	if (ugh == NULL) {
 		dbg("  fetched blob coded in DER format");
 	} else {
 		ugh = pemtobin(blob);
 		if (ugh != NULL) {
-		} else if (is_asn1(*blob)) {
+		} else if (asn1_ok(ASN1(*blob)) == NULL) {
 			dbg("  fetched blob coded in PEM format");
 		} else {
 			ugh = "Blob coded in unknown format (within PEM)";
@@ -357,7 +358,7 @@ static bool insert_crl_nss(chunk_t blob, chunk_t issuer, const char *url, struct
 		ret = true;
 		LLOG_JAMBUF(RC_LOG, logger, buf) {
 			jam(buf, "imported CRL for '");
-			jam_dn(buf, issuer, jam_sanitized_bytes);
+			jam_dn(buf, ASN1(issuer), jam_sanitized_bytes);
 			jam(buf, "' from: %s", url);
 		}
 	}
@@ -380,7 +381,7 @@ static bool fetch_crl(chunk_t issuer_dn, const char *url, struct logger *logger)
 	chunk_t blob = empty_chunk; /* must free */
 	err_t ugh = fetch_asn1_blob(url, &blob, logger);
 	if (ugh != NULL) {
-		dbg("fetch failed:  %s", ugh);
+		dbg("CRL: fetch failed:  %s", ugh);
 		return false;
 	}
 
@@ -400,7 +401,7 @@ static bool fetch_crl(chunk_t issuer_dn, const char *url, struct logger *logger)
  * fetch_crl() can process, redundant fetches will be merged.
  */
 
-void check_crls(struct logger *logger)
+static void check_crls(struct logger *logger)
 {
 	/*
 	 * Shallow - contents point into existing structures.
@@ -437,7 +438,7 @@ void check_crls(struct logger *logger)
 		if (n->crl != NULL) {
 			chunk_t issuer = same_secitem_as_chunk(n->crl->crl.derName);
 			/* XXX: URL can be null, gets filled in later */
-			add_crl_fetch_request(issuer, shunk1(n->crl->url), &requests, logger);
+			add_crl_fetch_request(ASN1(issuer), shunk1(n->crl->url), &requests, logger);
 		}
 	}
 
@@ -464,7 +465,7 @@ void check_crls(struct logger *logger)
 		     !CERT_LIST_END(node, certs);
 		     node = CERT_LIST_NEXT(node)) {
 			chunk_t issuer = same_secitem_as_chunk(node->cert->derSubject);
-			add_crl_fetch_request(issuer, null_shunk, &requests, logger);
+			add_crl_fetch_request(ASN1(issuer), null_shunk, &requests, logger);
 		}
 	}
 
@@ -477,22 +478,23 @@ void check_crls(struct logger *logger)
 
 	submit_crl_fetch_requests(&requests, logger);
 
-	dbg("releasing cert list in %s()", __func__);
+	dbg("CRL: releasing cert list in %s()", __func__);
 	if (certs != NULL) {
 		CERT_DestroyCertList(certs);
 	}
 
-	dbg("releasing crl list in %s()", __func__);
+	dbg("CRL: releasing crl list in %s()", __func__);
 	PORT_FreeArena(crl_list->arena, PR_FALSE);
 }
 
 static void *fetch_thread(void *arg UNUSED)
 {
-	dbg("fetch thread started");
+	dbg("CRL: fetch thread started");
 	/* XXX: on thread so no whack */
 	struct logger *logger = string_logger(null_fd, HERE, "crl thread: "); /* must free */
 	process_crl_fetch_requests(fetch_crl, logger);
 	free_logger(&logger, HERE);
+	dbg("CRL: fetch thread stopped");
 	return NULL;
 }
 
@@ -509,7 +511,7 @@ void start_crl_fetch_helper(struct logger *logger)
 	 */
 	init_oneshot_timer(EVENT_CHECK_CRLS, check_crls);
 	if (deltasecs(crl_check_interval) <= 0) {
-		dbg("CRL checking disabled");
+		dbg("CRL: checking disabled");
 		return;
 	}
 

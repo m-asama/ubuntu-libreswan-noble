@@ -93,14 +93,14 @@ bool ocsp_post = false;
 char *curl_iface = NULL;
 long curl_timeout = -1;
 
-SECItem same_chunk_as_dercert_secitem(chunk_t chunk)
+SECItem same_shunk_as_dercert_secitem(shunk_t shunk)
 {
-	return same_chunk_as_secitem(chunk, siDERCertBuffer);
+	return same_shunk_as_secitem(shunk, siDERCertBuffer);
 }
 
 static const char *dntoasi(dn_buf *dst, SECItem si)
 {
-	return str_dn(same_secitem_as_chunk(si), dst);
+	return str_dn(same_secitem_as_shunk(si), dst);
 }
 
 /*
@@ -120,7 +120,7 @@ bool match_requested_ca(const generalName_t *requested_ca, chunk_t our_ca,
 	while (requested_ca != NULL) {
 		int pathlen;
 
-		if (trusted_ca_nss(our_ca, requested_ca->name, &pathlen) &&
+		if (trusted_ca(ASN1(our_ca), ASN1(requested_ca->name), &pathlen) &&
 		    pathlen < *our_pathlen)
 			*our_pathlen = pathlen;
 		requested_ca = requested_ca->next;
@@ -188,7 +188,7 @@ static void same_nss_gn_as_pluto_gn(CERTGeneralName *nss_gn,
  * This very well could end up being condensed into
  * an NSS call or two. TBD.
  */
-bool trusted_ca_nss(chunk_t a, chunk_t b, int *pathlen)
+bool trusted_ca(asn1_t a, asn1_t b, int *pathlen)
 {
 	if (DBGP(DBG_BASE)) {
 		if (a.ptr != NULL) {
@@ -237,7 +237,7 @@ bool trusted_ca_nss(chunk_t a, chunk_t b, int *pathlen)
 	CERTCertificate *cacert = NULL;
 
 	while ((*pathlen)++ < MAX_CA_PATH_LEN) {
-		SECItem a_dn = same_chunk_as_dercert_secitem(a);
+		SECItem a_dn = same_shunk_as_dercert_secitem(a);
 		cacert = CERT_FindCertByName(handle, &a_dn);
 
 		/* cacert not found or self-signed root cacert => exit */
@@ -246,7 +246,7 @@ bool trusted_ca_nss(chunk_t a, chunk_t b, int *pathlen)
 		}
 
 		/* does the issuer of CA a match CA b? */
-		chunk_t i_dn = same_secitem_as_chunk(cacert->derIssuer);
+		asn1_t i_dn = same_secitem_as_shunk(cacert->derIssuer);
 		match = same_dn(i_dn, b);
 
 		if (match) {
@@ -277,7 +277,9 @@ void select_nss_cert_id(CERTCertificate *cert, struct id *end_id)
 {
 	if (end_id->kind == ID_FROMCERT) {
 		dbg("setting ID to ID_DER_ASN1_DN: \'%s\'", cert->subjectName);
-		end_id->name = clone_secitem_as_chunk(cert->derSubject, "cert id");
+		chunk_t name = clone_secitem_as_chunk(cert->derSubject, "cert id");
+		end_id->name = ASN1(name);
+		end_id->scratch = name.ptr;
 		end_id->kind = ID_DER_ASN1_DN;
 	}
 }
@@ -289,7 +291,7 @@ generalName_t *collect_rw_ca_candidates(struct msg_digest *md)
 
 #if 0
 		/* REMOTE==%any so d can never be an instance */
-		if (d->kind == CK_INSTANCE && d->spd.that.id.kind == ID_NULL) {
+		if (d->kind == CK_INSTANCE && d->remote->host.id.kind == ID_NULL) {
 			connection_buf cb;
 			dbg("skipping unauthenticated "PRI_CONNECTION" with ID_NULL",
 			    pri_connection(d, &cb));
@@ -304,7 +306,7 @@ generalName_t *collect_rw_ca_candidates(struct msg_digest *md)
 		/* we require a road warrior connection */
 		if (d->kind != CK_TEMPLATE ||
 		    (d->policy & POLICY_OPPORTUNISTIC) ||
-		    d->remote->host.ca.ptr == NULL) {
+		    d->remote->config->host.ca.ptr == NULL) {
 			continue;
 		}
 
@@ -313,12 +315,12 @@ generalName_t *collect_rw_ca_candidates(struct msg_digest *md)
 				/* prepend a new gn for D */
 				gn = alloc_thing(generalName_t, "generalName");
 				gn->kind = GN_DIRECTORY_NAME;
-				gn->name = d->remote->host.ca;
+				gn->name = d->remote->config->host.ca;
 				gn->next = top;
 				top = gn;
 				break;
 			}
-			if (same_dn(gn->name, d->remote->host.ca)) {
+			if (same_dn(ASN1(gn->name), ASN1(d->remote->config->host.ca))) {
 				/* D's CA already in list */
 				break;
 			}
@@ -337,7 +339,7 @@ static void gntoid(struct id *id, const generalName_t *gn, struct logger *logger
 	switch (gn->kind) {
 	case GN_DNS_NAME:	/* ID type: ID_FQDN */
 		id->kind = ID_FQDN;
-		id->name = gn->name;
+		id->name = ASN1(gn->name);
 		break;
 	case GN_IP_ADDRESS:	/* ID type: ID_IPV4_ADDR */
 	{
@@ -357,15 +359,15 @@ static void gntoid(struct id *id, const generalName_t *gn, struct logger *logger
 	}
 	case GN_RFC822_NAME:	/* ID type: ID_USER_FQDN */
 		id->kind = ID_USER_FQDN;
-		id->name = gn->name;
+		id->name = ASN1(gn->name);
 		break;
 	case GN_DIRECTORY_NAME:
 		id->kind = ID_DER_ASN1_DN;
-		id->name = gn->name;
+		id->name = ASN1(gn->name);
 		break;
 	default:
 		id->kind = ID_NONE;
-		id->name = EMPTY_CHUNK;
+		id->name = null_shunk;
 		break;
 	}
 }
@@ -406,7 +408,7 @@ static diag_t create_cert_subjectdn_pubkey(CERTCertificate *cert,
 {
 	struct id id = {
 		.kind = ID_DER_ASN1_DN,
-		.name = same_secitem_as_chunk(cert->derSubject),
+		.name = same_secitem_as_shunk(cert->derSubject),
 	};
 	return create_pubkey_from_cert(&id, cert, pk, logger);
 }
@@ -556,18 +558,18 @@ int get_auth_chain(chunk_t *out_chain, int chain_max,
  */
 bool find_crl_fetch_dn(chunk_t *issuer_dn, struct connection *c)
 {
-	if (c->remote->host.ca.ptr != NULL && c->remote->host.ca.len > 0) {
-		*issuer_dn = c->remote->host.ca;
+	if (c->remote->config->host.ca.ptr != NULL && c->remote->config->host.ca.len > 0) {
+		*issuer_dn = c->remote->config->host.ca;
 		return true;
 	}
 
-	if (c->remote->host.cert.nss_cert != NULL) {
-		*issuer_dn = same_secitem_as_chunk(c->remote->host.cert.nss_cert->derIssuer);
+	if (c->remote->config->host.cert.nss_cert != NULL) {
+		*issuer_dn = same_secitem_as_chunk(c->remote->config->host.cert.nss_cert->derIssuer);
 		return true;
 	}
 
-	if (c->local->host.ca.ptr != NULL && c->local->host.ca.len > 0) {
-		*issuer_dn = c->local->host.ca;
+	if (c->local->config->host.ca.ptr != NULL && c->local->config->host.ca.len > 0) {
+		*issuer_dn = c->local->config->host.ca;
 		return true;
 	}
 
@@ -607,13 +609,14 @@ diag_t match_end_cert_id(const struct certs *certs,
 
 	case ID_FROMCERT:
 	{
-		chunk_t end_cert_der_subject = same_secitem_as_chunk(end_cert->derSubject);
+		asn1_t end_cert_der_subject = same_secitem_as_shunk(end_cert->derSubject);
 		/* adopt ID from CERT (the CERT has been verified) */
 		if (DBGP(DBG_BASE)) {
 			id_buf idb;
 			dn_buf dnb;
 			DBG_log("ID_DER_ASN1_DN '%s' does not need further ID verification; stomping on peer_id with '%s'",
-				str_id(peer_id, &idb), str_dn(end_cert_der_subject, &dnb));
+				str_id(peer_id, &idb),
+				str_dn(end_cert_der_subject, &dnb));
 		}
 		/* provide replacement */
 		*cert_id = (struct id) {
@@ -626,7 +629,7 @@ diag_t match_end_cert_id(const struct certs *certs,
 
 	case ID_DER_ASN1_DN:
 	{
-		chunk_t end_cert_der_subject = same_secitem_as_chunk(end_cert->derSubject);
+		asn1_t end_cert_der_subject = same_secitem_as_shunk(end_cert->derSubject);
 		if (DBGP(DBG_BASE)) {
 			/*
 			 * Dump .derSubject as an RFC 1485 string.
@@ -643,7 +646,8 @@ diag_t match_end_cert_id(const struct certs *certs,
 		}
 
 		int wildcards;
-		bool m = match_dn_any_order_wild("", end_cert_der_subject,
+		bool m = match_dn_any_order_wild("",
+						 end_cert_der_subject,
 						 peer_id->name,
 						 &wildcards);
 		if (!m) {
@@ -764,7 +768,7 @@ bool v1_decode_certs(struct msg_digest *md)
 	struct root_certs *root_certs = root_certs_addref(HERE); /* must-release */
 	struct verified_certs certs = find_and_verify_certs(st->st_logger, st->st_ike_version,
 							    cert_payloads, &rev_opts,
-							    root_certs, &c->spd.that.id);
+							    root_certs, &c->remote->host.id);
 	root_certs_delref(&root_certs, HERE);
 
 	/* either something went wrong, or there were no certs */
@@ -783,7 +787,7 @@ bool v1_decode_certs(struct msg_digest *md)
 			chunk_t fdn = empty_chunk;
 			if (find_crl_fetch_dn(&fdn, c)) {
 				/* FDN contains issuer_dn */
-				submit_crl_fetch_request(fdn, st->st_logger);
+				submit_crl_fetch_request(ASN1(fdn), st->st_logger);
 			}
 		}
 #endif
@@ -833,23 +837,17 @@ static void decode_certificate_request(struct state *st, enum ike_cert_type cert
 	switch (cert_type) {
 	case CERT_X509_SIGNATURE:
 	{
-#if 0
-		shunk_t ca_name = pbs_in_left_as_shunk(pbs);
-#else
-		chunk_t ca_name = {
-			.len = pbs_left(pbs),
-			.ptr = pbs_left(pbs) > 0 ? pbs->cur : NULL
-		};
-#endif
+		asn1_t ca_name = pbs_in_left_as_shunk(pbs);
 
 		if (DBGP(DBG_BASE)) {
 			DBG_dump_hunk("CR", ca_name);
 		}
 
 		if (ca_name.len > 0) {
-			if (!is_asn1(ca_name)) {
+			err_t e = asn1_ok(ca_name);
+			if (e != NULL) {
 				llog(RC_LOG_SERIOUS, st->st_logger,
-				     "ignoring CERTREQ payload that is not ASN1");
+				     "ignoring CERTREQ payload that is not ASN1: %s", e);
 				return;
 			}
 
@@ -931,23 +929,32 @@ static chunk_t ikev2_hash_ca_keys(x509cert_t *ca_chain)
 }
 #endif
 
-/* instead of ikev2_hash_ca_keys use this for now. A single key hash. */
-static chunk_t ikev2_hash_nss_cert_key(CERTCertificate *cert,
-				       struct logger *logger)
+/*
+ * Look for the existence of a non-expiring preloaded public key.
+ */
+bool remote_has_preloaded_pubkey(const struct state *st)
 {
-	unsigned char sighash[SHA1_DIGEST_SIZE];
-	zero(&sighash);
+	const struct connection *c = st->st_connection;
 
-/* TODO: This should use SHA1 even if USE_SHA1 is disabled for IKE/IPsec */
-	struct crypt_hash *ctx = crypt_hash_init("SHA-1 of Certificate Public Key",
-						 &ike_alg_hash_sha1, logger);
-	crypt_hash_digest_bytes(ctx, "pubkey",
-				cert->derPublicKey.data,
-				cert->derPublicKey.len);
-	crypt_hash_final_bytes(&ctx, sighash, sizeof(sighash));
-	chunk_t result = clone_bytes_as_chunk(sighash, SHA1_DIGEST_SIZE, "pkey hash");
+	/* do not consider rw connections since
+	 * the peer's identity must be known
+	 */
+	if (c->kind == CK_PERMANENT) {
+		/* look for a matching RSA public key */
+		for (const struct pubkey_list *p = pluto_pubkeys; p != NULL;
+		     p = p->next) {
+			const struct pubkey *key = p->key;
 
-	return result;
+			if ((key->type == &pubkey_type_rsa ||
+			     key->type == &pubkey_type_ecdsa) &&
+			    same_id(&c->remote->host.id, &key->id) &&
+			    is_realtime_epoch(key->until_time)) {
+				/* found a preloaded public key */
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 bool ikev1_ship_CERT(enum ike_cert_type type, shunk_t cert, pb_stream *outs)
@@ -982,269 +989,6 @@ bool ikev1_build_and_ship_CR(enum ike_cert_type type,
 
 	close_output_pbs(&cr_pbs);
 	return true;
-}
-
-bool ikev2_build_and_ship_CR(enum ike_cert_type type,
-			     chunk_t ca,
-			     pb_stream *outs)
-{
-	/*
-	 * CERT_GetDefaultCertDB() simply returns the contents of a
-	 * static variable set by NSS_Initialize().  It doesn't check
-	 * the value and doesn't set PR error.  Short of calling
-	 * CERT_SetDefaultCertDB(NULL), the value can never be NULL.
-	 */
-	CERTCertDBHandle *handle = CERT_GetDefaultCertDB();
-	passert(handle != NULL);
-
-	pb_stream cr_pbs;
-	struct ikev2_certreq cr_hd = {
-		.isacertreq_critical =  ISAKMP_PAYLOAD_NONCRITICAL,
-		.isacertreq_enc = type,
-	};
-
-	/* build CR header */
-	if (!out_struct(&cr_hd, &ikev2_certificate_req_desc, outs, &cr_pbs))
-		return false;
-	/*
-	 * The Certificate Encoding field has the same values as those defined
-	 * in Section 3.6.  The Certification Authority field contains an
-	 * indicator of trusted authorities for this certificate type.  The
-	 * Certification Authority value is a concatenated list of SHA-1 hashes
-	 * of the public keys of trusted Certification Authorities (CAs).  Each
-	 * is encoded as the SHA-1 hash of the Subject Public Key Info element
-	 * (see section 4.1.2.7 of [PKIX]) from each Trust Anchor certificate.
-	 * The 20-octet hashes are concatenated and included with no other
-	 * formatting.
-	 *
-	 * How are multiple trusted CAs chosen?
-	 */
-
-	if (ca.ptr != NULL) {
-		SECItem caname = same_chunk_as_dercert_secitem(ca);
-
-		CERTCertificate *cacert =
-			CERT_FindCertByName(handle, &caname);
-
-		if (cacert != NULL && CERT_IsCACert(cacert, NULL)) {
-			dbg("located CA cert %s for CERTREQ", cacert->subjectName);
-			/*
-			 * build CR body containing the concatenated SHA-1 hashes of the
-			 * CA's public key. This function currently only uses a single CA
-			 * and should support more in the future
-			 * */
-			chunk_t cr_full_hash = ikev2_hash_nss_cert_key(cacert,
-								       outs->outs_logger);
-
-			if (!out_hunk(cr_full_hash, &cr_pbs, "CA cert public key hash")) {
-				free_chunk_content(&cr_full_hash);
-				return false;
-			}
-			free_chunk_content(&cr_full_hash);
-		} else {
-			LSWDBGP(DBG_BASE, buf) {
-				jam(buf, "NSS: locating CA cert \'");
-				jam_dn(buf, ca, jam_sanitized_bytes);
-				jam(buf, "\' for CERTREQ using CERT_FindCertByName() failed: ");
-				jam_nss_error_code(buf, PR_GetError());
-			}
-		}
-	}
-	/*
-	 * can it be empty?
-	 * this function's returns need fixing
-	 * */
-	close_output_pbs(&cr_pbs);
-	return true;
-}
-
-/*
- * For IKEv2, returns TRUE if we should be sending a cert
- */
-bool ikev2_send_cert_decision(const struct ike_sa *ike)
-{
-	const struct connection *c = ike->sa.st_connection;
-	const struct end *this = &c->spd.this;
-
-	dbg("IKEv2 CERT: send a certificate?");
-
-	bool sendit = false;
-
-	if (ike->sa.st_peer_wants_null) {
-		/* XXX: only ever true on responder */
-		/* ??? should we log something?  All others do. */
-	} else if (LDISJOINT(c->policy, POLICY_ECDSA | POLICY_RSASIG)) {
-		policy_buf pb;
-		dbg("IKEv2 CERT: policy does not have RSASIG or ECDSA: %s",
-		    str_policy(c->policy & POLICY_ID_AUTH_MASK, &pb));
-	} else if (this->host->config->cert.nss_cert == NULL) {
-		dbg("IKEv2 CERT: no certificate to send");
-	} else if (c->local->host.sendcert == CERT_SENDIFASKED &&
-		   ike->sa.st_requested_ca != NULL) {
-		dbg("IKEv2 CERT: OK to send requested certificate");
-		sendit = true;
-	} else if (c->local->host.sendcert == CERT_ALWAYSSEND) {
-		dbg("IKEv2 CERT: OK to send a certificate (always)");
-		sendit = true;
-	} else {
-		dbg("IKEv2 CERT: no cert requested or we don't want to send");
-	}
-	return sendit;
-}
-
-stf_status ikev2_send_certreq(struct state *st, struct msg_digest *md,
-			      pb_stream *outpbs)
-{
-	if (st->st_connection->kind == CK_PERMANENT) {
-		dbg("connection->kind is CK_PERMANENT so send CERTREQ");
-
-		if (!ikev2_build_and_ship_CR(CERT_X509_SIGNATURE,
-					     st->st_connection->remote->host.ca,
-					     outpbs))
-			return STF_INTERNAL_ERROR;
-	} else {
-		dbg("connection->kind is not CK_PERMANENT (instance), so collect CAs");
-
-		generalName_t *gn = collect_rw_ca_candidates(md);
-
-		if (gn != NULL) {
-			dbg("connection is RW, lookup CA candidates");
-
-			for (generalName_t *ca = gn; ca != NULL; ca = ca->next) {
-				if (!ikev2_build_and_ship_CR(CERT_X509_SIGNATURE,
-							     ca->name, outpbs)) {
-					free_generalNames(gn, false);
-					return STF_INTERNAL_ERROR;
-				}
-			}
-			free_generalNames(gn, false);
-		} else {
-			dbg("not a roadwarrior instance, sending empty CA in CERTREQ");
-			if (!ikev2_build_and_ship_CR(CERT_X509_SIGNATURE,
-					       EMPTY_CHUNK,
-					       outpbs))
-				return STF_INTERNAL_ERROR;
-		}
-	}
-	return STF_OK;
-}
-
-bool ikev2_send_certreq_INIT_decision(const struct state *st,
-				      enum sa_role role)
-{
-	dbg("IKEv2 CERTREQ: send a cert request?");
-
-	if (role != SA_INITIATOR) {
-		dbg("IKEv2 CERTREQ: not the original initiator");
-		return false;
-	}
-
-	const struct connection *c = st->st_connection;
-
-	if ((c->policy & POLICY_ID_AUTH_MASK) == POLICY_PSK || (c->policy & POLICY_ID_AUTH_MASK) == POLICY_AUTH_NULL) {
-		dbg("IKEv2 CERTREQ: authby=secret and authby=null do not require CERTREQ");
-		return false;
-	}
-
-	if (has_preloaded_public_key(st)) {
-		dbg("IKEv2 CERTREQ: public key already known");
-		return false;
-	}
-
-	if (c->remote->host.ca.ptr == NULL || c->remote->host.ca.len < 1) {
-		dbg("IKEv2 CERTREQ: no CA DN known to send");
-		return false;
-	}
-
-	dbg("IKEv2 CERTREQ: OK to send a certificate request");
-
-	return true;
-}
-
-/* Send v2 CERT and possible CERTREQ (which should be separated eventually) */
-stf_status ikev2_send_cert(const struct connection *c, struct pbs_out *outpbs)
-{
-	const struct cert *mycert = c->local->host.cert.nss_cert != NULL ? &c->local->host.cert : NULL;
-	bool send_authcerts = c->send_ca != CA_SEND_NONE;
-	bool send_full_chain = send_authcerts && c->send_ca == CA_SEND_ALL;
-
-	if (impair.send_pkcs7_thingie) {
-		llog(RC_LOG, outpbs->outs_logger, "IMPAIR: sending cert as PKCS7 blob");
-		passert(mycert != NULL);
-		SECItem *pkcs7 = nss_pkcs7_blob(mycert, send_full_chain);
-		if (!pexpect(pkcs7 != NULL)) {
-			return STF_INTERNAL_ERROR;
-		}
-		struct ikev2_cert pkcs7_hdr = {
-			.isac_critical = build_ikev2_critical(false, outpbs->outs_logger),
-			.isac_enc = CERT_PKCS7_WRAPPED_X509,
-		};
-		pb_stream cert_pbs;
-		if (!out_struct(&pkcs7_hdr, &ikev2_certificate_desc,
-				outpbs, &cert_pbs) ||
-		    !out_hunk(same_secitem_as_chunk(*pkcs7), &cert_pbs, "PKCS7")) {
-			SECITEM_FreeItem(pkcs7, PR_TRUE);
-			return STF_INTERNAL_ERROR;
-		}
-		close_output_pbs(&cert_pbs);
-		SECITEM_FreeItem(pkcs7, PR_TRUE);
-		return STF_OK;
-	}
-
-	/*****
-	 * From here on, if send_authcerts, we are obligated to:
-	 * free_auth_chain(auth_chain, chain_len);
-	 *****/
-
-	chunk_t auth_chain[MAX_CA_PATH_LEN] = { { NULL, 0 } };
-	int chain_len = 0;
-
-	if (send_authcerts) {
-		chain_len = get_auth_chain(auth_chain, MAX_CA_PATH_LEN,
-					   mycert,
-					   send_full_chain ? true : false);
-	}
-
-	const struct ikev2_cert certhdr = {
-		.isac_critical = build_ikev2_critical(false, outpbs->outs_logger),
-		.isac_enc = cert_ike_type(mycert),
-	};
-
-	/*   send own (Initiator CERT) */
-	{
-		pb_stream cert_pbs;
-
-		dbg("sending [CERT] of certificate: %s", cert_nickname(mycert));
-
-		if (!out_struct(&certhdr, &ikev2_certificate_desc,
-				outpbs, &cert_pbs) ||
-		    !out_hunk(cert_der(mycert), &cert_pbs, "CERT")) {
-			free_auth_chain(auth_chain, chain_len);
-			return STF_INTERNAL_ERROR;
-		}
-
-		close_output_pbs(&cert_pbs);
-	}
-
-	/* send optional chain CERTs */
-	{
-		for (int i = 0; i < chain_len ; i++) {
-			pb_stream cert_pbs;
-
-			dbg("sending an authcert");
-
-			if (!out_struct(&certhdr, &ikev2_certificate_desc,
-				outpbs, &cert_pbs) ||
-			    !out_hunk(auth_chain[i], &cert_pbs, "CERT"))
-			{
-				free_auth_chain(auth_chain, chain_len);
-				return STF_INTERNAL_ERROR;
-			}
-			close_output_pbs(&cert_pbs);
-		}
-	}
-	free_auth_chain(auth_chain, chain_len);
-	return STF_OK;
 }
 
 static bool cert_has_private_key(CERTCertificate *cert, struct logger *logger)

@@ -329,24 +329,30 @@ static void DBG_lease(bool verbose, const struct ip_pool *pool, const struct lea
  *   ??? This constitutes a leak.
  */
 
-static bool can_reuse_lease(const struct connection *c)
+static bool client_can_reuse_lease(const struct connection *c)
 {
 	/*
-	 * Cannot share with PSK - it either uses GroupID or
-	 * a non-unique ID_IP* due to clients using pre-NAT IP address
+	 * Cannot share with clients that can authenticate using PSK -
+	 * it either uses GroupID or a non-unique ID_IP* due to
+	 * clients using pre-NAT IP address
 	 */
-	if (((c->policy & POLICY_PSK) != LEMPTY) ||
-	    c->spd.that.host->config->authby == AUTHBY_PSK)
+	if (c->remote->config->host.authby.psk ||
+	    c->remote->config->host.auth == AUTH_PSK)
 		return false;
 
-	/* Cannot share with NULL authentication */
-	if (((c->policy & POLICY_AUTH_NULL) != LEMPTY) ||
-	    c->spd.that.host->config->authby == AUTHBY_NULL)
+	/*
+	 * Cannot share with clients that can authenticate using NULL.
+	 * Just a bad idea.
+	 */
+	if (c->remote->config->host.authby.null ||
+	    c->remote->config->host.auth == AUTH_NULL)
 		return false;
 
 	/* Cannot share NULL/NONE ID. Also cannot share ID_IP* due to NAT and dynamic IP */
-	if (c->spd.that.id.kind == ID_NULL || c->spd.that.id.kind == ID_NONE ||
-	    c->spd.that.id.kind == ID_IPV4_ADDR || c->spd.that.id.kind == ID_IPV6_ADDR)
+	if (c->remote->host.id.kind == ID_NULL ||
+	    c->remote->host.id.kind == ID_NONE ||
+	    c->remote->host.id.kind == ID_IPV4_ADDR ||
+	    c->remote->host.id.kind == ID_IPV6_ADDR)
 		return false;
 
 	/* If uniqueids=false - this can mean multiple clients on the same ID & CERT */
@@ -386,7 +392,7 @@ static struct lease *connection_lease(struct connection *c)
 	uintmax_t offset;
 	err_t err = address_to_range_offset(pool->r, prefix, &offset);
 	if (err != NULL) {
-		pexpect_fail(c->logger, HERE, "offset of address in range failed: %s", err);
+		llog_pexpect(c->logger, HERE, "offset of address in range failed: %s", err);
 		return NULL;
 	}
 	passert(pool->nr_leases <= pool->size);
@@ -525,8 +531,8 @@ err_t lease_that_address(struct connection *c, const struct state *st)
 	}
 
 	struct ip_pool *pool = c->pool;
-	const struct id *that_id = &c->spd.that.id;
-	bool reusable = can_reuse_lease(c);
+	const struct id *that_id = &c->remote->host.id;
+	bool reusable = client_can_reuse_lease(c);
 
 	id_buf that_idb;
 	char thatstr[sizeof(id_buf) + MAX_XAUTH_USERNAME_LEN];
@@ -642,7 +648,7 @@ err_t lease_that_address(struct connection *c, const struct state *st)
 	ip_address ia;
 	err_t err = pool_lease_to_address(pool, new_lease, &ia);
 	if (err != NULL) {
-		llog_pexpect_fail(st->st_logger, HERE, "%s", err);
+		llog_pexpect(st->st_logger, HERE, "%s", err);
 	}
 	c->spd.that.has_lease = true;
 	c->spd.that.has_client = true;
@@ -785,7 +791,7 @@ diag_t install_addresspool(const ip_range pool_range, struct ip_pool **pool)
 
 	/* can't start at 0 */
 	ip_address start = range_start(pool_range);
-	if (address_is_any(start)) {
+	if (!address_is_specified(start)) {
 		range_buf rb;
 		return diag("address pool %s starts at address zero",
 			    str_range(&pool_range, &rb));
@@ -832,7 +838,7 @@ void show_addresspool_status(struct show *s)
 	show_separator(s);
 #define CHECK(A, B)							\
 	if ((A) != (B)) {						\
-		pexpect_fail(show_logger(s), HERE,			\
+		llog_pexpect(show_logger(s), HERE,			\
 			     "" #A " (%u) does not match " #B " (%u)",	\
 			     A, B);					\
 	}
@@ -852,7 +858,7 @@ void show_addresspool_status(struct show *s)
 			ip_address lease_ip;
 			err_t err = pool_lease_to_address(pool, lease, &lease_ip);
 			if (err != NULL) {
-				llog_pexpect_fail(show_logger(s), HERE, "%s", err);
+				llog_pexpect(show_logger(s), HERE, "%s", err);
 			}
 			address_buf lease_ipb;
 			const char *lease_str = str_address(&lease_ip, &lease_ipb);

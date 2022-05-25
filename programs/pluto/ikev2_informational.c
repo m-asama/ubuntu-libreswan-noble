@@ -127,8 +127,8 @@ stf_status process_v2_INFORMATIONAL_request(struct ike_sa *ike,
 	 * If we received NAT detection payloads as per MOBIKE, send answers
 	 */
 
-	struct v2_payload response;
-	if (!open_v2_payload("information exchange reply packet",
+	struct v2_message response;
+	if (!open_v2_message("information exchange reply packet",
 			     ike, ike->sa.st_logger,
 			     md/*response*/, ISAKMP_v2_INFORMATIONAL,
 			     reply_buffer, sizeof(reply_buffer), &response,
@@ -140,14 +140,30 @@ stf_status process_v2_INFORMATIONAL_request(struct ike_sa *ike,
 
 	if (md->chain[ISAKMP_NEXT_v2N] != NULL) {
 		if (!process_v2N_requests(ike, md, response.pbs)) {
-			return STF_FAIL + v2N_INVALID_SYNTAX;
+			record_v2N_response(ike->sa.st_logger, ike, md,
+					    v2N_INVALID_SYNTAX, NULL, ENCRYPTED_PAYLOAD);
+			/*
+			 * STF_FATAL will send the recorded message
+			 * and then kill the IKE SA.  Should it
+			 * instead zombify the IKE SA so that
+			 * retransmits get a response?
+			 */
+			return STF_FATAL;
 		}
 	}
 
 	bool del_ike = false;
 	if (md->chain[ISAKMP_NEXT_v2D] != NULL) {
 		if (!process_v2D_requests(&del_ike, ike, md, response.pbs)) {
-			return STF_FAIL + v2N_INVALID_SYNTAX;
+			record_v2N_response(ike->sa.st_logger, ike, md,
+					    v2N_INVALID_SYNTAX, NULL, ENCRYPTED_PAYLOAD);
+			/*
+			 * STF_FATAL will send the recorded message
+			 * and then kill the IKE SA.  Should it
+			 * instead zombify the IKE SA so that
+			 * retransmits get a response?
+			 */
+ 			return STF_FATAL;
 		}
 	}
 
@@ -170,43 +186,19 @@ stf_status process_v2_INFORMATIONAL_request(struct ike_sa *ike,
 	 * Close up the packet and send it.
 	 */
 
-	/* ??? should we support fragmenting?  Maybe one day. */
-	if (!close_and_record_v2_payload(&response)) {
+	if (!close_and_record_v2_message(&response)) {
 		return STF_INTERNAL_ERROR;
 	}
 
 	/*
-	 * ... now we can delete the IKE SA if we want to.
-	 * The response is hopefully empty.
+	 * ... now we can delete the IKE SA if we want to.  The
+	 * response is hopefully empty.
 	 */
 	if (del_ike) {
 		/*
-		 * Record 'n' send the message inline.  Should be
-		 * handling this better.  Perhaps signaling the death
-		 * by returning STF_ZOMBIFY?  The IKE SA should
-		 * linger so that it can sink retransmits.
-		 *
-		 * Since the IKE SA is about to disappear the update
-		 * isn't needed but what ever (i.e., be consistent).
+		 * Complete the transtion; but then wipe us out.
 		 */
-		send_recorded_v2_message(ike, "v2_INFORMATIONAL IKE SA Delete response",
-					 MESSAGE_RESPONSE);
-		dbg_v2_msgid(ike, &ike->sa,
-			     "XXX: in %s() hacking around record 'n' send as calling delete_ike_family() inline",
-			     __func__);
-		v2_msgid_update_sent(ike, &ike->sa, md, MESSAGE_RESPONSE);
-		/*
-		 * Danger!
-		 *
-		 * The call to delete_ike_family() deletes this IKE
-		 * SA.  Signal this up the chain by returning
-		 * STF_SKIP_COMPLETE_STATE_TRANSITION.
-		 *
-		 * Killing .v1_st is an extra safety net.
-		 */
-		delete_ike_family(&ike, DONT_SEND_DELETE);
-		pexpect(ike == NULL);
-		return STF_SKIP_COMPLETE_STATE_TRANSITION;
+		return STF_V2_RESPONDER_DELETE_IKE_FAMILY;
 	}
 
 	mobike_possibly_send_recorded(ike, md);
@@ -232,9 +224,6 @@ stf_status process_v2_INFORMATIONAL_request(struct ike_sa *ike,
 		dbg("received an INFORMATIONAL liveness check request");
 		pstats_ike_dpd_replied++;
 	}
-
-	/* authenticated decrypted request - It's alive, alive! */
-	ike->sa.st_v2_last_liveness = mononow();
 
 	return STF_OK;
 }
@@ -295,9 +284,6 @@ stf_status process_v2_INFORMATIONAL_response(struct ike_sa *ike,
 		dbg("received an INFORMATIONAL liveness check response");
 		pstats_ike_dpd_recv++;
 	}
-
-	/* authenticated decrypted response - It's alive, alive! */
-	ike->sa.st_v2_last_liveness = mononow();
 
 	return STF_OK;
 }

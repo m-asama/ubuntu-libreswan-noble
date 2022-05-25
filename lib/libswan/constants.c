@@ -37,6 +37,7 @@
 #include "enum_names.h"
 #include "lswlog.h"
 #include "ip_said.h"		/* for SPI_PASS et.al. */
+#include "secrets.h"		/* for enum privae_key_kind */
 
 const char *bool_str(bool b)
 {
@@ -168,42 +169,6 @@ enum_names ike_version_names = {
 	0, IKEv2,
 	ARRAY_REF(ike_version_name),
 	"IKE", /* prefix */
-	NULL,
-};
-
-static const char *const ike_version_liveness_name[] = {
-	"DPD",
-	"liveness",
-};
-
-enum_names ike_version_liveness_names = {
-	IKEv1, IKEv2,
-	ARRAY_REF(ike_version_liveness_name),
-	NULL, /* prefix */
-	NULL,
-};
-
-static const char *const ike_version_child_name[] = {
-	"IPsec",
-	"CHILD",
-};
-
-enum_names ike_version_child_names = {
-	IKEv1, IKEv2,
-	ARRAY_REF(ike_version_child_name),
-	NULL, /* prefix */
-	NULL,
-};
-
-static const char *const ike_version_ike_name[] = {
-	"ISAKMP",
-	"IKE",
-};
-
-enum_names ike_version_ike_names = {
-	IKEv1, IKEv2,
-	ARRAY_REF(ike_version_ike_name),
-	NULL, /* prefix */
 	NULL,
 };
 
@@ -1498,29 +1463,27 @@ enum_names ikev2_cp_type_names = {
 };
 
 /* ikev2 auth methods */
-static const char *const ikev2_auth_name[] = {
-	"IKEv2_AUTH_RESERVED", /* 0 */
-	"IKEv2_AUTH_RSA", /* 1 */
-	"IKEv2_AUTH_SHARED",
-	"IKEv2_AUTH_DSA(UNUSED)",
-	"IKEv2_AUTH_UNUSED_4",
-	"IKEv2_AUTH_UNUSED_5",
-	"IKEv2_AUTH_UNUSED_6",
-	"IKEv2_AUTH_UNUSED_7",
-	"IKEv2_AUTH_UNUSED_8",
-	"IKEv2_AUTH_ECDSA_P256",
-	"IKEv2_AUTH_ECDSA_P384",
-	"IKEv2_AUTH_ECDSA_P521",
-	"IKEv2_AUTH_GSPM", /* 12 - RFC 6467 */
-	"IKEv2_AUTH_NULL",
-	"IKEv2_AUTH_DIGSIG", /* 14 - RFC 7427 */
+static const char *const ikev2_auth_method_name[] = {
+#define E(S) [S] = #S
+	E(IKEv2_AUTH_RESERVED),
+	E(IKEv2_AUTH_RSA),
+	[IKEv2_AUTH_PSK] = "IKEv2_AUTH_SHARED",
+	E(IKEv2_AUTH_DSS_DIGITAL_SIGNATURE),
+	/* 4 - 8 unassigned */
+	E(IKEv2_AUTH_ECDSA_SHA2_256_P256),
+	E(IKEv2_AUTH_ECDSA_SHA2_384_P384),
+	E(IKEv2_AUTH_ECDSA_SHA2_512_P521),
+	E(IKEv2_AUTH_GENERIC_SECURE_PASSWORD_AUTHENTICATION_METHOD), /* 12 - RFC 6467 */
+	E(IKEv2_AUTH_NULL),
+	E(IKEv2_AUTH_DIGSIG), /* 14 - RFC 7427 */
+#undef E
 };
 
-enum_names ikev2_auth_names = {
+enum_names ikev2_auth_method_names = {
 	IKEv2_AUTH_RESERVED,
 	IKEv2_AUTH_DIGSIG,
-	ARRAY_REF(ikev2_auth_name),
-	NULL, /* prefix */
+	ARRAY_REF(ikev2_auth_method_name),
+	"IKEv2_AUTH_", /* prefix */
 	NULL
 };
 
@@ -1593,137 +1556,138 @@ static enum_names oakley_group_type_names = {
 };
 
 /* Notify message type -- RFC2408 3.14.1 */
-static const char *const ikev1_notify_name[] = {
-	"INVALID_PAYLOAD_TYPE", /* 1 */
-	"DOI_NOT_SUPPORTED",
-	"SITUATION_NOT_SUPPORTED",
-	"INVALID_COOKIE",
-	"INVALID_MAJOR_VERSION",
-	"INVALID_MINOR_VERSION",
-	"INVALID_EXCHANGE_TYPE",
-	"INVALID_FLAGS",
-	"INVALID_MESSAGE_ID",
-	"INVALID_PROTOCOL_ID",
-	"INVALID_SPI",
-	"INVALID_TRANSFORM_ID",
-	"ATTRIBUTES_NOT_SUPPORTED",
-	"NO_PROPOSAL_CHOSEN",
-	"BAD_PROPOSAL_SYNTAX",
-	"PAYLOAD_MALFORMED",
-	"INVALID_KEY_INFORMATION",
-	"INVALID_ID_INFORMATION",
-	"INVALID_CERT_ENCODING",
-	"INVALID_CERTIFICATE",
-	"CERT_TYPE_UNSUPPORTED",
-	"INVALID_CERT_AUTHORITY",
-	"INVALID_HASH_INFORMATION",
-	"AUTHENTICATION_FAILED",
-	"INVALID_SIGNATURE",
-	"ADDRESS_NOTIFICATION",
-	"NOTIFY_SA_LIFETIME",
-	"CERTIFICATE_UNAVAILABLE",
-	"UNSUPPORTED_EXCHANGE_TYPE",
-	"UNEQUAL_PAYLOAD_LENGTHS",
+static const char *const v1_notification_name[] = {
+	"v1N_INVALID_PAYLOAD_TYPE", /* 1 */
+	"v1N_DOI_NOT_SUPPORTED",
+	"v1N_SITUATION_NOT_SUPPORTED",
+	"v1N_INVALID_COOKIE",
+	"v1N_INVALID_MAJOR_VERSION",
+	"v1N_INVALID_MINOR_VERSION",
+	"v1N_INVALID_EXCHANGE_TYPE",
+	"v1N_INVALID_FLAGS",
+	"v1N_INVALID_MESSAGE_ID",
+	"v1N_INVALID_PROTOCOL_ID",
+	"v1N_INVALID_SPI",
+	"v1N_INVALID_TRANSFORM_ID",
+	"v1N_ATTRIBUTES_NOT_SUPPORTED",
+	"v1N_NO_PROPOSAL_CHOSEN",
+	"v1N_BAD_PROPOSAL_SYNTAX",
+	"v1N_PAYLOAD_MALFORMED",
+	"v1N_INVALID_KEY_INFORMATION",
+	"v1N_INVALID_ID_INFORMATION",
+	"v1N_INVALID_CERT_ENCODING",
+	"v1N_INVALID_CERTIFICATE",
+	"v1N_CERT_TYPE_UNSUPPORTED",
+	"v1N_INVALID_CERT_AUTHORITY",
+	"v1N_INVALID_HASH_INFORMATION",
+	"v1N_AUTHENTICATION_FAILED",
+	"v1N_INVALID_SIGNATURE",
+	"v1N_ADDRESS_NOTIFICATION",
+	"v1N_NOTIFY_SA_LIFETIME",
+	"v1N_CERTIFICATE_UNAVAILABLE",
+	"v1N_UNSUPPORTED_EXCHANGE_TYPE",
+	"v1N_UNEQUAL_PAYLOAD_LENGTHS",
 };
 
-static const char *const ikev1_notify_status_name[] = {
-	"CONNECTED", /* 16384 */
+static const char *const v1_notification_connected_name[] = {
+	"v1N_CONNECTED", /* 16384 */
 };
 
-static const char *const ikev1_ipsec_notify_name[] = {
-	"IPSEC_RESPONDER_LIFETIME", /* 24576 */
-	"IPSEC_REPLAY_STATUS",
-	"IPSEC_INITIAL_CONTACT",
+static const char *const v1_notification_ipsec_name[] = {
+	"v1N_IPSEC_RESPONDER_LIFETIME", /* 24576 */
+	"v1N_IPSEC_REPLAY_STATUS",
+	"v1N_IPSEC_INITIAL_CONTACT",
 };
 
-static const char *const ikev1_notify_cisco_chatter_name[] = {
-	"ISAKMP_N_CISCO_HELLO", /* 30000 */
-	"ISAKMP_N_CISCO_WWTEBR",
-	"ISAKMP_N_CISCO_SHUT_UP",
+static const char *const v1_notification_cisco_chatter_name[] = {
+	"v1N_ISAKMP_N_CISCO_HELLO", /* 30000 */
+	"v1N_ISAKMP_N_CISCO_WWTEBR",
+	"v1N_ISAKMP_N_CISCO_SHUT_UP",
 };
 
-static const char *const ikev1_notify_ios_alives_name[] = {
-	"ISAKMP_N_IOS_KEEP_ALIVE_REQ", /* 32768 */
-	"ISAKMP_N_IOS_KEEP_ALIVE_ACK",
+static const char *const v1_notification_ios_alives_name[] = {
+	"v1N_ISAKMP_N_IOS_KEEP_ALIVE_REQ", /* 32768 */
+	"v1N_ISAKMP_N_IOS_KEEP_ALIVE_ACK",
 };
 
-static const char *const ikev1_notify_dpd_name[] = {
-	"R_U_THERE", /* 36136 */
-	"R_U_THERE_ACK",
+static const char *const v1_notification_dpd_name[] = {
+	"v1N_R_U_THERE", /* 36136 */
+	"v1N_R_U_THERE_ACK",
 };
 
-static const char *const ikev1_notify_juniper_name[] = {
+static const char *const v1_notification_juniper_name[] = {
 	/* Next Hop Tunnel Binding */
-	"NETSCREEN_NHTB_INFORM", /* 40001 */
+	"v1N_NETSCREEN_NHTB_INFORM", /* 40001 */
 };
 
-static const char *const ikev1_notify_cisco_more_name[] = {
-	"ISAKMP_N_CISCO_LOAD_BALANCE", /* 40501 */
-	"ISAKMP_N_CISCO_UNKNOWN_40502",
-	"ISAKMP_N_CISCO_PRESHARED_KEY_HASH",
+static const char *const v1_notification_cisco_more_name[] = {
+	"v1N_ISAKMP_N_CISCO_LOAD_BALANCE", /* 40501 */
+	"v1N_ISAKMP_N_CISCO_UNKNOWN_40502",
+	"v1N_ISAKMP_N_CISCO_PRESHARED_KEY_HASH",
 };
 
-static enum_names ikev1_notify_cisco_more_names = {
-	ISAKMP_N_CISCO_LOAD_BALANCE,
-	ISAKMP_N_CISCO_PRESHARED_KEY_HASH,
-	ARRAY_REF(ikev1_notify_cisco_more_name),
+static enum_names v1_notification_cisco_more_names = {
+	v1N_ISAKMP_N_CISCO_LOAD_BALANCE,
+	v1N_ISAKMP_N_CISCO_PRESHARED_KEY_HASH,
+	ARRAY_REF(v1_notification_cisco_more_name),
 	NULL, /* prefix */
-	NULL
+	NULL, /* next */
 };
 
-static enum_names ikev1_notify_juniper_names = {
-	NETSCREEN_NHTB_INFORM,
-	NETSCREEN_NHTB_INFORM,
-	ARRAY_REF(ikev1_notify_juniper_name),
+static enum_names v1_notification_juniper_names = {
+	v1N_NETSCREEN_NHTB_INFORM,
+	v1N_NETSCREEN_NHTB_INFORM,
+	ARRAY_REF(v1_notification_juniper_name),
 	NULL, /* prefix */
-	&ikev1_notify_cisco_more_names
+	&v1_notification_cisco_more_names
 };
 
-static enum_names ikev1_notify_dpd_names = {
-	R_U_THERE, R_U_THERE_ACK,
-	ARRAY_REF(ikev1_notify_dpd_name),
+static enum_names v1_notification_dpd_names = {
+	v1N_R_U_THERE,
+	v1N_R_U_THERE_ACK,
+	ARRAY_REF(v1_notification_dpd_name),
 	NULL, /* prefix */
-	&ikev1_notify_juniper_names
+	&v1_notification_juniper_names
 };
 
-static enum_names ikev1_notify_ios_alives_names = {
-	ISAKMP_N_IOS_KEEP_ALIVE_REQ,
-	ISAKMP_N_IOS_KEEP_ALIVE_ACK,
-	ARRAY_REF(ikev1_notify_ios_alives_name),
+static enum_names v1_notification_ios_alives_names = {
+	v1N_ISAKMP_N_IOS_KEEP_ALIVE_REQ,
+	v1N_ISAKMP_N_IOS_KEEP_ALIVE_ACK,
+	ARRAY_REF(v1_notification_ios_alives_name),
 	NULL, /* prefix */
-	&ikev1_notify_dpd_names
+	&v1_notification_dpd_names
 };
 
-static enum_names ikev1_notify_cisco_chatter_names = {
-	ISAKMP_N_CISCO_HELLO,
-	ISAKMP_N_CISCO_SHUT_UP,
-	ARRAY_REF(ikev1_notify_cisco_chatter_name),
+static enum_names v1_notification_cisco_chatter_names = {
+	v1N_ISAKMP_N_CISCO_HELLO,
+	v1N_ISAKMP_N_CISCO_SHUT_UP,
+	ARRAY_REF(v1_notification_cisco_chatter_name),
 	NULL, /* prefix */
-	&ikev1_notify_ios_alives_names
+	&v1_notification_ios_alives_names
 };
 
-static enum_names ikev1_ipsec_notify_names = {
-	IPSEC_RESPONDER_LIFETIME,
-	IPSEC_INITIAL_CONTACT,
-	ARRAY_REF(ikev1_ipsec_notify_name),
+static enum_names v1_notification_ipsec_names = {
+	v1N_IPSEC_RESPONDER_LIFETIME,
+	v1N_IPSEC_INITIAL_CONTACT,
+	ARRAY_REF(v1_notification_ipsec_name),
 	NULL, /* prefix */
-	&ikev1_notify_cisco_chatter_names
+	&v1_notification_cisco_chatter_names
 };
 
-static enum_names ikev1_notify_status_names = {
-	CONNECTED,
-	CONNECTED,
-	ARRAY_REF(ikev1_notify_status_name),
+static enum_names v1_notification_connected_names = {
+	v1N_CONNECTED,
+	v1N_CONNECTED,
+	ARRAY_REF(v1_notification_connected_name),
 	NULL, /* prefix */
-	&ikev1_ipsec_notify_names
+	&v1_notification_ipsec_names
 };
 
-enum_names ikev1_notify_names = {
-	INVALID_PAYLOAD_TYPE,
-	UNEQUAL_PAYLOAD_LENGTHS,
-	ARRAY_REF(ikev1_notify_name),
-	NULL, /* prefix */
-	&ikev1_notify_status_names
+enum_names v1_notification_names = {
+	v1N_INVALID_PAYLOAD_TYPE,
+	v1N_UNEQUAL_PAYLOAD_LENGTHS,
+	ARRAY_REF(v1_notification_name),
+	"v1N_", /* prefix */
+	&v1_notification_connected_names
 };
 
 static const char *const ikev2_notify_name_private[] = {
@@ -2091,8 +2055,8 @@ static const char *const ikev2_trans_type_integ_name[] = {
 };
 
 enum_names ikev2_trans_type_integ_names = {
-	IKEv2_AUTH_NONE,
-	IKEv2_AUTH_HMAC_SHA2_512_256,
+	IKEv2_INTEG_NONE,
+	IKEv2_INTEG_HMAC_SHA2_512_256,
 	ARRAY_REF(ikev2_trans_type_integ_name),
 	"AUTH_", /* prefix */
 	NULL
@@ -2166,7 +2130,7 @@ static const char *const pkk_name[] = {
 	"PKK_INVALID",
 };
 
-enum_names pkk_names = {
+enum_names private_key_kind_names = {
 	PKK_PSK,
 	PKK_INVALID,
 	ARRAY_REF(pkk_name),
@@ -2210,6 +2174,50 @@ enum_names ikev2_redirect_gw_names = {
 	"GW_",	/* prefix */
 	NULL
 };
+
+/* EAP - RFC 3748 */
+static const char *const eap_code_name[] = {
+	"EAP_CODE_REQUEST",
+	"EAP_CODE_RESPONSE",
+	"EAP_CODE_SUCCESS",
+	"EAP_CODE_FAILURE",
+};
+
+enum_names eap_code_names = {
+	EAP_CODE_REQUEST,
+	EAP_CODE_FAILURE,
+	ARRAY_REF(eap_code_name),
+	"EAP_CODE_",	/* prefix */
+	NULL
+};
+
+static const char *const eap_type_name[] = {
+	"EAP_TYPE_TLS",
+};
+
+enum_names eap_type_names = {
+	EAP_TYPE_TLS,
+	EAP_TYPE_TLS,
+	ARRAY_REF(eap_type_name),
+	"EAP_TYPE_",	/* prefix */
+	NULL
+};
+
+/* EAP-TLS Flag BITS */
+static const char *const eaptls_flag_name[] = {
+	"EAPTLS_FLAG_START",
+	"EAPTLS_FLAG_MORE",
+	"EAPTLS_FLAG_LENGTH",
+};
+
+const struct enum_names eaptls_flag_names = {
+	EAPTLS_FLAGS_START_IX,
+	EAPTLS_FLAGS_LENGTH_IX,
+	ARRAY_REF(eaptls_flag_name),
+	"EAPTLS_FLAG_", /* prefix */
+	NULL, /* next */
+};
+
 
 /* magic SPI values (specific to Libreswan */
 
@@ -2647,38 +2655,6 @@ size_t jam_enum_enum_short(struct jambuf *buf, enum_enum_names *een,
 	return jam_enum_short(buf, en, val);
 }
 
-const char sparse_end[] = "end of sparse names";
-
-/* look up enum names in a sparse_names */
-const char *sparse_name(sparse_names sd, unsigned long val)
-{
-	const struct sparse_name *p;
-
-	for (p = sd; p->name != sparse_end; p++)
-		if (p->val == val)
-			return p->name;
-
-	return NULL;
-}
-
-/*
- * find or construct a string to describe an sparse value
- *
- * Result may be in STATIC buffer -- NOT RE-ENTRANT!
- */
-const char *sparse_val_show(sparse_names sd, unsigned long val)
-{
-	const char *p = sparse_name(sd, val);
-
-	if (p == NULL) {
-		static esb_buf b;	/* STATIC!! */
-
-		snprintf(b.buf, sizeof(b.buf), "%lu??", val);
-		p = b.buf;
-	}
-	return p;
-}
-
 /* registry of enum_names: allows consistency checking at startup */
 static const enum_names *en_checklist[] = {
 	&version_names,
@@ -2714,10 +2690,10 @@ static const enum_names *en_checklist[] = {
 	&oakley_auth_names,
 	&ikev2_cp_attribute_type_names,
 	&ikev2_cp_type_names,
-	&ikev2_auth_names,
+	&ikev2_auth_method_names,
 	&oakley_group_names,
 	&oakley_group_type_names,
-	&ikev1_notify_names,
+	&v1_notification_names,
 	&v2_notification_names,
 	&ikev2_ts_type_names,
 	&attr_msg_type_names,
@@ -2730,19 +2706,18 @@ static const enum_names *en_checklist[] = {
 	&ikev2_trans_type_esn_names,
 	&ikev2_trans_type_names,
 	&ikev2_trans_attr_descs,
-	&pkk_names,
+	&private_key_kind_names,
 	&ikev2_ppk_id_type_names,
 	&ikev2_redirect_gw_names,
 	&ip_protocol_id_names,
 	&ike_version_names,
-	&ike_version_liveness_names,
-	&ike_version_ike_names,
-	&ike_version_child_names,
 	&payload_flag_names,
 	&oakley_attr_bit_names,
 	&global_timer_names,
 	&event_type_names,
 	&policy_spi_names,
+	&eaptls_flag_names,
+	&pluto_exit_code_names,
 };
 
 void check_enum_names(enum_names *checklist[], size_t tl)

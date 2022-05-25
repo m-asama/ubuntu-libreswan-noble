@@ -230,8 +230,7 @@ void close_log(void)
  * - text is a human-readable annotation
  */
 
-static void whack_va_list(enum rc_type rc, const struct fd *whackfd,
-			  const char *message, va_list args) PRINTF_LIKE_VA(3);
+VPRINTF_LIKE(3)
 static void whack_va_list(enum rc_type rc, const struct fd *whackfd,
 			  const char *message, va_list args)
 {
@@ -283,7 +282,7 @@ static unsigned log_limit(void)
 	}
 }
 
-PRINTF_LIKE_VA(3)
+VPRINTF_LIKE(3)
 static void rate_log_raw(const char *prefix,
 			 struct logger *logger,
 			 const char *message,
@@ -360,6 +359,9 @@ void jambuf_to_logger(struct jambuf *buf, const struct logger *logger, lset_t rc
 		log_raw(LOG_WARNING, "", buf);
 		break;
 	case WHACK_STREAM:
+		if (DBGP(DBG_BASE)) {
+			log_raw(LOG_DEBUG, "|] ", buf);
+		}
 		log_whacks(rc, logger, buf);
 		break;
 	case ERROR_STREAM:
@@ -616,15 +618,22 @@ struct logger *string_logger(struct fd *whackfd, where_t where, const char *fmt,
 	return l;
 }
 
+void release_whack(struct logger *logger, where_t where)
+{
+	ldbg(logger, "releasing whack "PRI_FD" for "PRI_WHERE,
+	     pri_fd(logger->object_whackfd), pri_where(where));
+	fd_delref_where(&logger->global_whackfd, where);
+	fd_delref_where(&logger->object_whackfd, where);
+}
+
 void free_logger(struct logger **logp, where_t where)
 {
-	dbg_free("logger", *logp, where);
-	fd_delref_where(&(*logp)->global_whackfd, where);
-	fd_delref_where(&(*logp)->object_whackfd, where);
+	release_whack(*logp, where);
 	/*
 	 * For instance the string allocated by clone_logger().  More
 	 * complex objects are freed by other means.
 	 */
+	dbg_free("logger", *logp, where);
 	if ((*logp)->object_vec->free_object) {
 		pfree((void*) (*logp)->object);
 	}

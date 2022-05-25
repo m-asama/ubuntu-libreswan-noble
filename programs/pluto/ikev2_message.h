@@ -27,9 +27,9 @@ struct state;
 struct end;
 struct v2_incoming_fragments;
 
-pb_stream open_v2_message(struct pbs_out *reply,
-			  struct ike_sa *ike, struct msg_digest *md,
-			  enum isakmp_xchg_type exchange_type);
+/*
+ * Outgoing messages.
+ */
 
 struct v2SK_payload {
 	/* public */
@@ -46,20 +46,43 @@ struct v2SK_payload {
 	chunk_t integrity;
 };
 
-struct v2SK_payload open_v2SK_payload(struct logger *logger,
-				      struct pbs_out *container,
-				      struct ike_sa *st);
-bool close_v2SK_payload(struct v2SK_payload *sk);
-
-stf_status encrypt_v2SK_payload(struct v2SK_payload *sk);
-
-stf_status record_v2SK_message(struct pbs_out *msg,
-			       struct v2SK_payload *sk,
-			       const char *what,
-			       enum message_role message);
+bool encrypt_v2SK_payload(struct v2SK_payload *sk);
 
 uint8_t build_ikev2_critical(bool impair, struct logger *logger);
 
+enum payload_security {
+	ENCRYPTED_PAYLOAD = 1,
+	UNENCRYPTED_PAYLOAD,
+};
+
+struct v2_message {
+	/* CONTAINS POINTERS to SELF; pass by ref */
+	struct logger *logger;
+	struct pbs_out *pbs; /* where to put message (POINTER!); either .BODY or .SK */
+	/* internal fields */
+	enum payload_security security;
+	struct ike_sa *ike;
+	struct pbs_out message;
+	struct pbs_out body;
+	enum message_role role;
+	const char *story;
+	struct v2SK_payload sk; /* optional */
+};
+
+bool open_v2_message(const char *story,
+		     struct ike_sa *ike, struct logger *logger,
+		     struct msg_digest *request_md, enum isakmp_xchg_type exchange_type,
+		     uint8_t *buffer, size_t sizeof_buffer,
+		     struct v2_message *message,
+		     enum payload_security security);
+
+bool close_v2_message(struct v2_message *message);
+
+bool close_and_record_v2_message(struct v2_message *message);
+
+/*
+ * Incoming Messages.
+ */
 enum  collected_fragment {
 	FRAGMENT_IGNORED,
 	FRAGMENTS_MISSING,
@@ -75,34 +98,5 @@ bool ikev2_decrypt_msg(struct ike_sa *ike, struct msg_digest *md);
 
 struct ikev2_id build_v2_id_payload(const struct end *end, shunk_t *body,
 				    const char *what, struct logger *logger);
-
-/*
- * Make sending small messages easy.
- */
-
-enum payload_security {
-	ENCRYPTED_PAYLOAD = 1,
-	UNENCRYPTED_PAYLOAD,
-};
-
-struct v2_payload {
-	/* CONTAINS POINTERS to SELF; pass by ref */
-	struct logger *logger;
-	struct pbs_out *pbs; /* where to put message (POINTER!) */
-	enum payload_security security;
-	struct ike_sa *ike;
-	struct pbs_out message;
-	struct pbs_out body;
-	enum message_role role;
-	const char *story;
-	struct v2SK_payload sk; /* optional */
-};
-
-bool open_v2_payload(const char *story,
-		     struct ike_sa *ike, struct logger *logger,
-		     struct msg_digest *request_md, enum isakmp_xchg_type exchange_type,
-		     uint8_t *buffer, size_t sizeof_buffer, struct v2_payload *payload,
-		     enum payload_security security);
-bool close_and_record_v2_payload(struct v2_payload *payload);
 
 #endif

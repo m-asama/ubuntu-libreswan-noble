@@ -49,13 +49,13 @@ static bool add_mobike_response_payloads(shunk_t cookie2, struct msg_digest *md,
 					 struct pbs_out *pbs, struct ike_sa *ike);
 
 /* can an established state initiate or respond to mobike probe */
-static bool mobike_check_established(struct state *st)
+static bool mobike_check_established(struct ike_sa *ike)
 {
-	struct connection *c = st->st_connection;
+	struct connection *c = ike->sa.st_connection;
 	bool ret = (LIN(POLICY_MOBIKE, c->policy) &&
-		    st->st_ike_seen_v2n_mobike_supported &&
-		    st->st_ike_sent_v2n_mobike_supported &&
-		    IS_IKE_SA_ESTABLISHED(st));
+		    ike->sa.st_ike_seen_v2n_mobike_supported &&
+		    ike->sa.st_ike_sent_v2n_mobike_supported &&
+		    IS_IKE_SA_ESTABLISHED(&ike->sa));
 
 	return ret;
 }
@@ -63,7 +63,7 @@ static bool mobike_check_established(struct state *st)
 bool process_v2N_mobike_requests(struct ike_sa *ike, struct msg_digest *md,
 				 struct pbs_out *pbs)
 {
-	if (!mobike_check_established(&ike->sa)) {
+	if (!mobike_check_established(ike)) {
 		return true;
 	}
 
@@ -147,7 +147,7 @@ bool process_v2N_mobike_requests(struct ike_sa *ike, struct msg_digest *md,
 
 void process_v2N_mobike_responses(struct ike_sa *ike, struct msg_digest *md)
 {
-	bool may_mobike = mobike_check_established(&ike->sa);
+	bool may_mobike = mobike_check_established(ike);
 	if (!may_mobike) {
 		dbg("MOBIKE response: not updating IPsec SA");
 		return;
@@ -179,7 +179,7 @@ void process_v2N_mobike_responses(struct ike_sa *ike, struct msg_digest *md)
 
 void mobike_possibly_send_recorded(struct ike_sa *ike, struct msg_digest *md)
 {
-	if (mobike_check_established(&ike->sa) &&
+	if (mobike_check_established(ike) &&
 	    !LHAS(ike->sa.hidden_variables.st_nat_traversal, NATED_HOST) &&
 	    !endpoint_eq_endpoint(md->sender, ike->sa.st_remote_endpoint)) {
 		/* swap out the remote-endpoint; restored below */
@@ -212,8 +212,7 @@ bool add_mobike_response_payloads(shunk_t cookie2, struct msg_digest *md,
 		(cookie2.len == 0 || emit_v2N_hunk(v2N_COOKIE2, cookie2, pbs)));
 }
 
-#ifdef KERNEL_XFRM
-static payload_emitter_fn add_mobike_payloads;
+static payload_emitter_fn add_mobike_payloads; /* type check */
 static bool add_mobike_payloads(struct state *st, pb_stream *pbs)
 {
 	ip_endpoint local_endpoint = st->st_mobike_local_endpoint;
@@ -222,32 +221,40 @@ static bool add_mobike_payloads(struct state *st, pb_stream *pbs)
 		ikev2_out_natd(&local_endpoint, &remote_endpoint,
 			       &st->st_ike_spis, pbs);
 }
-#endif
 
 void record_newaddr(ip_address *ip, char *a_type)
 {
 	address_buf ip_str;
 	dbg("XFRM RTM_NEWADDR %s %s", str_address(ip, &ip_str), a_type);
-	struct state_filter sf = { .where = HERE, };
+	struct state_filter sf = {
+		.ike_version = IKEv2,
+		.where = HERE,
+	};
 	while (next_state_new2old(&sf)) {
-		struct state *st = sf.st;
 
-		if (!mobike_check_established(st))
+		if (!IS_IKE_SA(sf.st)) {
 			continue;
+		}
 
-		if (address_is_specified(st->st_deleted_local_addr)) {
+		struct ike_sa *ike = pexpect_ike_sa(sf.st);
+		if (!mobike_check_established(ike)) {
+			continue;
+		}
+
+		if (address_is_specified(ike->sa.st_deleted_local_addr)) {
 			/*
 			 * A work around for delay between new address
 			 * and new route A better fix would be listen
 			 * to RTM_NEWROUTE, RTM_DELROUTE
 			 */
-			if (st->st_v2_addr_change_event == NULL) {
+			if (ike->sa.st_v2_addr_change_event == NULL) {
 				event_schedule(EVENT_v2_ADDR_CHANGE,
-					       RTM_NEWADDR_ROUTE_DELAY, st);
+					       RTM_NEWADDR_ROUTE_DELAY,
+					       &ike->sa);
 			} else {
 				address_buf b;
-				dbg("#%lu MOBIKE ignore address %s change pending previous",
-				    st->st_serialno, str_address_sensitive(ip, &b));
+				dbg(PRI_SO" MOBIKE ignore address %s change pending previous",
+				    ike->sa.st_serialno, str_address_sensitive(ip, &b));
 			}
 		}
 	}
@@ -257,99 +264,151 @@ void record_deladdr(ip_address *ip, char *a_type)
 {
 	address_buf ip_str;
 	dbg("XFRM RTM_DELADDR %s %s", str_address(ip, &ip_str), a_type);
-	struct state_filter sf = { .where = HERE, };
+	struct state_filter sf = {
+		.ike_version = IKEv2,
+		.where = HERE,
+	};
 	while (next_state_new2old(&sf)) {
-		struct state *st = sf.st;
 
-		if (!mobike_check_established(st))
+		if (!IS_IKE_SA(sf.st)) {
 			continue;
+		}
 
-		ip_address local_address = endpoint_address(st->st_interface->local_endpoint);
+		struct ike_sa *ike = pexpect_ike_sa(sf.st);
+
+		if (!mobike_check_established(ike)) {
+			continue;
+		}
+
+		ip_address local_address = endpoint_address(ike->sa.st_interface->local_endpoint);
 		/* ignore port */
-		if (sameaddr(ip, &local_address)) {
-			ip_address ip_p = st->st_deleted_local_addr;
-			st->st_deleted_local_addr = local_address;
-			struct state *cst = state_by_serialno(st->st_connection->newest_ipsec_sa);
-			migration_down(cst->st_connection, cst);
-			unroute_connection(st->st_connection);
+		if (!sameaddr(ip, &local_address)) {
+			continue;
+		}
 
-			event_delete(EVENT_v2_LIVENESS, cst);
+		ip_address ip_p = ike->sa.st_deleted_local_addr;
+		ike->sa.st_deleted_local_addr = local_address;
+		struct child_sa *child = child_sa_by_serialno(ike->sa.st_connection->newest_ipsec_sa);
+		if (child == NULL) {
+			llog_pexpect(ike->sa.st_logger, HERE,
+				     "newest Child SA "PRI_SO" lost",
+				     pri_so(ike->sa.st_connection->newest_ipsec_sa));
+			continue;
+		}
 
-			if (st->st_v2_addr_change_event == NULL) {
-				event_schedule(EVENT_v2_ADDR_CHANGE, deltatime(0), st);
-			} else {
-				ipstr_buf o, n;
-				dbg("#%lu MOBIKE new RTM_DELADDR %s pending previous %s",
-				    st->st_serialno, ipstr(ip, &n), ipstr(&ip_p, &o));
-			}
+		migration_down(child);
+		unroute_connection(ike->sa.st_connection);
+
+		event_delete(EVENT_v2_LIVENESS, &child->sa);
+
+		if (ike->sa.st_v2_addr_change_event == NULL) {
+			event_schedule(EVENT_v2_ADDR_CHANGE, deltatime(0), &ike->sa);
+		} else {
+			ipstr_buf o, n;
+			dbg(PRI_SO" MOBIKE new RTM_DELADDR %s pending previous %s",
+			    ike->sa.st_serialno, ipstr(ip, &n), ipstr(&ip_p, &o));
 		}
 	}
 }
 
-#ifdef KERNEL_XFRM
-static void initiate_mobike_probe(struct state *st, struct starter_end *this,
-				  struct iface_endpoint *new_iface)
+static void record_n_send_v2_mobike_probe_request(struct ike_sa *ike)
 {
-	struct ike_sa *ike = ike_sa(st, HERE);
+	/*
+	 * 3.5.  Changing Addresses in IPsec SAs
+	 * https://datatracker.ietf.org/doc/html/rfc4555#section-3.5
+	 *
+	 *   The description in the rest of this section assumes that the
+	 *   initiator has already decided what the new addresses should be.  When
+	 *   this decision has been made, the initiator:
+	 *
+	 * This code path was triggered by the kernel detecting
+	 * an address change.  Does that mean the decision has been
+	 * made?
+	 *
+	 *   o  Updates the IKE_SA with the new addresses, and sets the
+	 *      "pending_update" flag in the IKE_SA.
+	 *
+	 * Here the caller switches things, and then switches things
+	 * back.
+	 *
+	 *   o  If there are outstanding IKEv2 requests (requests for which the
+	 *      initiator has not yet received a reply), continues retransmitting
+	 *      them using the addresses in the IKE_SA (the new addresses).
+	 *
+	 * Unfortunately, not implemented.
+	 *
+	 *   o  When the window size allows, sends an INFORMATIONAL request
+	 *      containing the UPDATE_SA_ADDRESSES notification (which does not
+	 *      contain any data), and clears the "pending_update" flag.  The
+	 *      request will be as follows:
+	 *
+	 * The message is always sent.
+	 *
+	 * If there's a message outstanding the below will likely
+	 * pexpect().
+	 */
+
+	dbg_v2_msgid(ike, "record'n'send MOBIKE probe request");
+	v2_msgid_start(ike, NULL/*md*/);
+	stf_status e = record_v2_informational_request("mobike informational request",
+						       ike, &ike->sa/*sender*/,
+						       add_mobike_payloads);
+	if (e != STF_OK) {
+		return;
+	}
+	v2_msgid_finish(ike, NULL/*md*/);
+	send_recorded_v2_message(ike, "mobike informational request",
+				 MESSAGE_REQUEST);
+}
+
+static void initiate_mobike_probe(struct ike_sa *ike,
+				  struct iface_endpoint *new_iface,
+				  ip_address new_nexthop)
+{
 	/*
 	 * caveat: could a CP initiator find an address received
 	 * from the pool as a new source address?
 	 */
 
-	ipstr_buf s, g;
-	endpoint_buf b;
-	dbg("#%lu MOBIKE new source address %s remote %s and gateway %s",
-	    st->st_serialno, ipstr(&this->addr, &s),
-	    str_endpoint(&st->st_remote_endpoint, &b),
-	    ipstr(&this->nexthop, &g));
+	address_buf g;
+	endpoint_buf lb, rb;
+	dbg(PRI_SO" MOBIKE new local %s remote %s and gateway %s",
+	    ike->sa.st_serialno,
+	    str_endpoint(&new_iface->local_endpoint, &lb),
+	    str_endpoint(&ike->sa.st_remote_endpoint, &rb),
+	    str_address(&new_nexthop, &g));
 	/*
-	 * XXX: why not local_endpoint or is this redundant?
-	 *
 	 * The interface changed (new address in .address) but
 	 * continue to use the existing port.
 	 */
-	ip_port port = endpoint_port(st->st_interface->local_endpoint);
-	st->st_mobike_local_endpoint = endpoint_from_address_protocol_port(this->addr,
-									   st->st_interface->io->protocol,
-									   port);
-	st->st_mobike_host_nexthop = this->nexthop; /* for updown, after xfrm migration */
+	ike->sa.st_mobike_local_endpoint = new_iface->local_endpoint;
+	ike->sa.st_mobike_host_nexthop = new_nexthop; /* for updown, after xfrm migration */
+
 	/* notice how it gets set back below */
-	struct iface_endpoint *old_iface = st->st_interface;
-	st->st_interface = new_iface; /* tmp-new */
+	struct iface_endpoint *old_iface = ike->sa.st_interface;
+	ike->sa.st_interface = new_iface; /* tmp-new */
 
-	stf_status e = record_v2_informational_request("mobike informational request",
-						       ike, st/*sender*/,
-						       add_mobike_payloads);
-	if (e == STF_OK) {
-		send_recorded_v2_message(ike, "mobike informational request",
-					 MESSAGE_REQUEST);
-		/*
-		 * XXX: record 'n' send violates the RFC.  This code should
-		 * instead let success_v2_state_transition() deal with things.
-		 */
-		dbg_v2_msgid(ike, st, "XXX: in %s() hacking around record'n'send bypassing send queue",
-			     __func__);
-		v2_msgid_update_sent(ike, &ike->sa, NULL /* new exchange */, MESSAGE_REQUEST);
-	}
-	st->st_interface = old_iface; /* restore-old */
+	record_n_send_v2_mobike_probe_request(ike);
+
+	ike->sa.st_interface = old_iface; /* restore-old */
 }
-#endif
 
-#ifdef KERNEL_XFRM
-static struct iface_endpoint *ikev2_src_iface(struct state *st,
-					      struct starter_end *this)
+static struct iface_endpoint *find_new_iface(struct ike_sa *ike, ip_address new_src_addr)
 {
-	/* success found a new source address */
-	ip_port port = endpoint_port(st->st_interface->local_endpoint);
-	ip_endpoint local_endpoint = endpoint_from_address_protocol_port(this->addr,
-									 st->st_interface->io->protocol,
+	/*
+	 * Merge the old port in with the new interface address, and
+	 * then look at up.
+	 */
+	ip_port port = endpoint_port(ike->sa.st_interface->local_endpoint);
+	ip_endpoint local_endpoint = endpoint_from_address_protocol_port(new_src_addr,
+									 ike->sa.st_interface->io->protocol,
 									 port);
 	struct iface_endpoint *iface = find_iface_endpoint_by_local_endpoint(local_endpoint);
 	if (iface == NULL) {
 		endpoint_buf b;
-		dbg("#%lu no interface for %s try to initialize",
-		    st->st_serialno, str_endpoint(&local_endpoint, &b));
-		find_ifaces(false, st->st_logger);
+		dbg(PRI_SO" no interface for %s try to initialize",
+		    ike->sa.st_serialno, str_endpoint(&local_endpoint, &b));
+		find_ifaces(false, ike->sa.st_logger);
 		iface = find_iface_endpoint_by_local_endpoint(local_endpoint);
 		if (iface ==  NULL) {
 			return NULL;
@@ -358,98 +417,54 @@ static struct iface_endpoint *ikev2_src_iface(struct state *st,
 
 	return iface;
 }
-#endif
 
-void ikev2_addr_change(struct state *st)
+void ikev2_addr_change(struct state *ike_sa)
 {
-	if (!mobike_check_established(st))
+	struct ike_sa *ike = pexpect_ike_sa(ike_sa);
+	if (ike == NULL) {
 		return;
+	}
 
-#ifdef KERNEL_XFRM
+	if (!mobike_check_established(ike)) {
+		return;
+	}
 
-	/* let's re-discover local address */
+	if (kernel_ops->migrate_ipsec_sa == NULL) {
+		llog_sa(RC_LOG, ike, "%s does not support MOBIKE",
+			kernel_ops->interface_name);
+		return;
+	}
 
-	struct starter_end this = {
-		.addrtype = KH_DEFAULTROUTE,
-		.nexttype = KH_DEFAULTROUTE,
-		.host_family = endpoint_type(&st->st_remote_endpoint),
-	};
-
-	struct starter_end that = {
-		.addrtype = KH_IPADDR,
-		.host_family = endpoint_type(&st->st_remote_endpoint),
-		.addr = endpoint_address(st->st_remote_endpoint),
-	};
-
-	/*
-	 * mobike need two lookups. one for the gateway and
-	 * the one for the source address
-	 */
-	lset_t verbose_rc_flags = DBGP(DBG_BASE) ? DEBUG_STREAM : LEMPTY;
-	switch (resolve_defaultroute_one(&this, &that, verbose_rc_flags,
-					 st->st_logger)) {
-
-	case RESOLVE_FAILURE:
+	ip_address dest = endpoint_address(ike->sa.st_remote_endpoint);
+	struct ip_route route;
+	switch (get_route(dest, &route, ike->sa.st_logger)) {
+	case ROUTE_SUCCESS:
+	{
+		struct iface_endpoint *iface = find_new_iface(ike, route.source);
+		if (iface != NULL) {
+			initiate_mobike_probe(ike, iface, route.gateway);
+		}
+		break;
+	}
+	case ROUTE_GATEWAY_FAILED:
 	{
 		/* keep this DEBUG, if a libreswan log, too many false +ve */
 		address_buf b;
-		dbg("#%lu no local gateway to reach %s",
-		    st->st_serialno, str_address(&that.addr, &b));
+		dbg(PRI_SO" no local gateway to reach %s",
+		    ike->sa.st_serialno, str_address(&dest, &b));
 		break;
 	}
-
-	case RESOLVE_SUCCESS:
+	case ROUTE_SOURCE_FAILED:
 	{
-		/* cannot happen */
-		/* ??? original code treated this as failure */
-		/* bad_case(0); */
-		address_buf b;
-		log_state(RC_LOG, st,
-			  "no local gateway to reach %s (unexpected SUCCESS from first resolve_defaultroute_one())",
-			  str_address(&that.addr, &b));
+		address_buf g, b;
+		llog_sa(RC_LOG, ike,
+			"no local source address to reach remote %s, local gateway %s",
+			str_address_sensitive(&dest, &b),
+			str_address(&route.gateway, &g));
 		break;
 	}
-
-	case RESOLVE_PLEASE_CALL_AGAIN: /* please call again: more to do */
-		switch (resolve_defaultroute_one(&this, &that, verbose_rc_flags,
-						 st->st_logger)) {
-
-		case RESOLVE_FAILURE:
-		{
-			address_buf g, b;
-			log_state(RC_LOG, st, "no local source address to reach remote %s, local gateway %s",
-				  str_address_sensitive(&that.addr, &b),
-				  str_address(&this.nexthop, &g));
-			break;
-		}
-
-		case RESOLVE_SUCCESS:
-		{
-			struct iface_endpoint *iface = ikev2_src_iface(st, &this);
-			if (iface != NULL)
-				initiate_mobike_probe(st, &this, iface);
-			break;
-		}
-
-		case RESOLVE_PLEASE_CALL_AGAIN: /* please call again: more to do */
-		{
-			/* cannot happen */
-			/* ??? original code treated this as failure */
-			/* bad_case(1); */
-			address_buf g, b;
-			log_state(RC_LOG, st, "no local source address to reach remote %s, local gateway %s (unexpected TRY AGAIN from second resolve_defaultroute_one())",
-				  str_address_sensitive(&that.addr, &b),
-				  str_address(&this.nexthop, &g));
-			break;
-		}
-
-		}
+	case ROUTE_FATAL:
+		/* already logged */
 		break;
 	}
-
-#else /* !defined(KERNEL_XFRM) */
-
-	log_state(RC_LOG, st, "without NETKEY we cannot ikev2_addr_change()");
-
-#endif
 }

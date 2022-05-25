@@ -558,8 +558,8 @@ static int process_transforms(pb_stream *prop_pbs, struct jambuf *remote_jam_buf
 		if (type == IKEv2_TRANS_TYPE_INTEG) {
 			if (first_integrity_transid < 0) {
 				first_integrity_transid = remote_trans.isat_transid;
-			} else if (first_integrity_transid == IKEv2_AUTH_NONE ||
-				   remote_trans.isat_transid == IKEv2_AUTH_NONE) {
+			} else if (first_integrity_transid == IKEv2_INTEG_NONE ||
+				   remote_trans.isat_transid == IKEv2_INTEG_NONE) {
 				llog(RC_LOG, logger, "remote proposal %u transform %d has more than 'none' integrity %d %d",
 					    remote_propnum, remote_transform_nr,
 					    first_integrity_transid, remote_trans.isat_transid);
@@ -853,7 +853,7 @@ static int ikev2_process_proposals(pb_stream *sa_payload,
 					 * proposal, NONE is implied.
 					 */
 					if ((type == IKEv2_TRANS_TYPE_INTEG &&
-					     sentinel_transform->id == IKEv2_AUTH_NONE) ||
+					     sentinel_transform->id == IKEv2_INTEG_NONE) ||
 					    (type == IKEv2_TRANS_TYPE_DH &&
 					     sentinel_transform->id == OAKLEY_GROUP_NONE)) {
 						optional_transform_types |= LELEM(type);
@@ -1086,7 +1086,7 @@ static int ikev2_process_proposals(pb_stream *sa_payload,
 					unsigned id;
 					switch (type) {
 					case IKEv2_TRANS_TYPE_INTEG:
-						id = IKEv2_AUTH_NONE;
+						id = IKEv2_INTEG_NONE;
 						break;
 					case IKEv2_TRANS_TYPE_DH:
 						id = OAKLEY_GROUP_NONE;
@@ -1273,7 +1273,8 @@ static bool emit_transform_attributes(struct pbs_out *transform_pbs,
 	} else {
 		switch (impair_key_length_attribute) {
 		case IMPAIR_EMIT_NO:
-			PASSERT_FAIL("%s", "should have been handled");
+			llog_passert(transform_pbs->outs_logger, HERE,
+				     "%s", "should have been handled");
 			break;
 		case IMPAIR_EMIT_EMPTY:
 			llog(RC_LOG, transform_pbs->outs_logger,
@@ -1399,7 +1400,7 @@ static int walk_transforms(pb_stream *proposal_pbs, int nr_trans,
 				 * (as also recommended by the RFC?).
 				 */
 				impairment = impair.v2_proposal_integ;
-				none = IKEv2_AUTH_NONE; /* always zero */
+				none = IKEv2_INTEG_NONE; /* always zero */
 				break;
 			case IKEv2_TRANS_TYPE_DH:
 				/*
@@ -1632,7 +1633,7 @@ bool ikev2_proposal_to_trans_attrs(const struct ikev2_proposal *proposal,
 					ikev2_get_encrypt_desc(transform->id);
 				if (encrypt == NULL) {
 					esb_buf buf;
-					pexpect_fail(logger, HERE,
+					llog_pexpect(logger, HERE,
 						     "accepted IKEv2 proposal contains unexpected ENCRYPT %s",
 						     enum_show(&ikev2_trans_type_encr_names,
 							       transform->id, &buf));
@@ -1654,7 +1655,7 @@ bool ikev2_proposal_to_trans_attrs(const struct ikev2_proposal *proposal,
 					 * succeed.
 					 */
 					esb_buf buf;
-					pexpect_fail(logger, HERE,
+					llog_pexpect(logger, HERE,
 						     "accepted IKEv2 proposal contains unexpected PRF %s",
 						     enum_show(&ikev2_trans_type_prf_names,
 							       transform->id, &buf));
@@ -1674,7 +1675,7 @@ bool ikev2_proposal_to_trans_attrs(const struct ikev2_proposal *proposal,
 					 * succeed.
 					 */
 					esb_buf buf;
-					pexpect_fail(logger, HERE,
+					llog_pexpect(logger, HERE,
 						     "accepted IKEv2 proposal contains unexpected INTEG %s",
 						     enum_show(&ikev2_trans_type_integ_names,
 							       transform->id, &buf));
@@ -1695,7 +1696,7 @@ bool ikev2_proposal_to_trans_attrs(const struct ikev2_proposal *proposal,
 					 * likely really bad.
 					 */
 					esb_buf buf;
-					pexpect_fail(logger, HERE,
+					llog_pexpect(logger, HERE,
 						     "accepted IKEv2 proposal contains unexpected DH %s",
 						     enum_show(&oakley_group_names,
 							       transform->id, &buf));
@@ -1714,14 +1715,14 @@ bool ikev2_proposal_to_trans_attrs(const struct ikev2_proposal *proposal,
 					break;
 				default:
 					ta.esn_enabled = false;
-					pexpect_fail(logger, HERE,
+					llog_pexpect(logger, HERE,
 						     "accepted IKEv2 proposal contains unexpected ESN %d",
 						     transform->id);
 					return false;
 				}
 				break;
 			default:
-				pexpect_fail(logger, HERE,
+				llog_pexpect(logger, HERE,
 					     "accepted IKEv2 proposal contains unexpected trans type %d",
 					     type);
 				return false;
@@ -1837,11 +1838,11 @@ static bool append_encrypt_transform(struct ikev2_proposal *proposal,
 {
 	const char *protocol = enum_name_short(&ikev2_proposal_protocol_id_names, proposal->protoid);
 	if (proposal->protoid == 0 || protocol == NULL) {
-		pexpect_fail(logger, HERE, "%s", "IKEv2 ENCRYPT transform protocol unknown");
+		llog_pexpect(logger, HERE, "%s", "IKEv2 ENCRYPT transform protocol unknown");
 		return false;
 	}
 	if (encrypt == NULL) {
-		pexpect_fail(logger, HERE, "IKEv2 %s ENCRYPT transform has no encrypt algorithm", protocol);
+		llog_pexpect(logger, HERE, "IKEv2 %s ENCRYPT transform has no encrypt algorithm", protocol);
 		return false;
 	}
 	if (encrypt->common.id[IKEv2_ALG_ID] == 0) {
@@ -1851,7 +1852,7 @@ static bool append_encrypt_transform(struct ikev2_proposal *proposal,
 		return false;
 	}
 	if (keylen > 0 && !encrypt_has_key_bit_length(encrypt, keylen)) {
-		pexpect_fail(logger, HERE, "IKEv2 %s %s ENCRYPT transform has an invalid key length of %u",
+		llog_pexpect(logger, HERE, "IKEv2 %s %s ENCRYPT transform has an invalid key length of %u",
 			     protocol, encrypt->common.fqn, keylen);
 		return false;
 	}

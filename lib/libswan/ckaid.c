@@ -25,8 +25,9 @@
 
 #include "ckaid.h"
 #include "lswalloc.h"
-#include "secrets.h"
+#include "lswnss.h"
 #include "lswlog.h"
+#include "lswnss.h"
 
 /*
  * Return true IFF CKAID starts with all of START (which is in HEX).

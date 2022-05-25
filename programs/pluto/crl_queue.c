@@ -56,7 +56,7 @@ struct crl_fetch_queue {
 };
 
 struct crl_fetch_request {
-	chunk_t issuer_dn;
+	asn1_t issuer_dn;
 	shunk_t url;
 	CERTCertificate *ca; /* must free */
 	CERTCrlDistributionPoints *dps; /* points into CA */
@@ -148,22 +148,27 @@ static void unlocked_append_distribution_points(struct crl_distribution_point *v
 
 void submit_crl_fetch_requests(struct crl_fetch_request **requests, struct logger *logger)
 {
+	dbg("CRL: submitting crl fetch requests");
 	pthread_mutex_lock(&crl_queue_mutex);
 	for (struct crl_fetch_request *request = requests != NULL ? *requests : NULL;
 	     request != NULL; request = request->next) {
 		struct crl_fetch_queue *volatile *entry;
 		for (entry = &crl_fetch_queue; *entry != NULL; entry = &(*entry)->next) {
-			if (same_dn(request->issuer_dn, (*entry)->issuer_dn)) {
+			if (same_dn(request->issuer_dn, ASN1((*entry)->issuer_dn))) {
 				/* there is already a fetch request */
-				dbg("crl fetch request already exists");
+				dn_buf dnb;
+				dbg("CRL:   adding distribution point to existing fetch request: %s",
+				    str_dn(request->issuer_dn, &dnb));
 				/* there might be new distribution points */
 				unlocked_append_distribution_points(&(*entry)->distribution_points,
 								    request->url, request->dps);
-				dbg("crl fetch request augmented");
 				break;
 			}
 		}
 		if (*entry == NULL) {
+			dn_buf dnb;
+			dbg("CRL:   adding new fetch request: %s",
+			    str_dn(request->issuer_dn, &dnb));
 			/* APPEND new requests */
 			struct crl_fetch_queue new_entry = {
 				.request_time = realnow(),
@@ -178,7 +183,7 @@ void submit_crl_fetch_requests(struct crl_fetch_request **requests, struct logge
 			*entry = clone_thing(new_entry, "crl entry");
 		}
 	}
-	dbg("pokeing the sleeping dragon");
+	dbg("CRL: poke the sleeping dragon (fetch thread)");
 	pthread_cond_signal(&crl_queue_cond);
 	pthread_mutex_unlock(&crl_queue_mutex);
 
@@ -201,22 +206,21 @@ static CERTCrlDistributionPoints *get_cert_distribution_points(CERTCertificate *
 	SECItem crls;
 	if (CERT_FindCertExtension(cert, SEC_OID_X509_CRL_DIST_POINTS,
 				   &crls) != SECSuccess) {
-		llog_nss_error(DEBUG_STREAM, logger,
-			       "finding CRL distribution points using CERT_FindCertExtension() failed");
+		ldbg_nss_error(logger, "finding CRL distribution points using CERT_FindCertExtension() failed");
 		return NULL;
 	}
 
 	CERTCrlDistributionPoints *dps = CERT_DecodeCRLDistributionPoints(cert->arena, &crls);
 	if (dps == NULL) {
-		llog_nss_error(DEBUG_STREAM, logger,
-			       "decoding CRL distribution points using CERT_DecodeCRLDistributionPoints() failed");
+		ldbg_nss_error(logger, "decoding CRL distribution points using CERT_DecodeCRLDistributionPoints() failed");
 		return NULL;
 	}
 
 	return dps;
 }
 
-void add_crl_fetch_request(chunk_t issuer_dn, shunk_t url, struct crl_fetch_request **requests,
+void add_crl_fetch_request(asn1_t issuer_dn, shunk_t url,
+			   struct crl_fetch_request **requests,
 			   struct logger *logger)
 {
 	/*
@@ -227,7 +231,7 @@ void add_crl_fetch_request(chunk_t issuer_dn, shunk_t url, struct crl_fetch_requ
 	 */
 	CERTCertDBHandle *handle = CERT_GetDefaultCertDB();
 	passert(handle != NULL);
-	SECItem issuer_secitem = same_chunk_as_secitem(issuer_dn, siBuffer);
+	SECItem issuer_secitem = same_shunk_as_secitem(issuer_dn, siBuffer);
 	CERTCertificate *ca = CERT_FindCertByName(handle, &issuer_secitem);
 	if (ca == NULL) {
 		llog_nss_error(RC_LOG, logger, "error finding CA to add to fetch request");
@@ -236,7 +240,7 @@ void add_crl_fetch_request(chunk_t issuer_dn, shunk_t url, struct crl_fetch_requ
 
 	CERTCrlDistributionPoints *cert_dps = get_cert_distribution_points(ca, logger);
 	if (cert_dps == NULL && url.len == 0) {
-		dbg("no distribution point available for new fetch request");
+		dbg("CRL: no distribution point available for new fetch request");
 		CERT_DestroyCertificate(ca);
 		return;
 	}
@@ -252,7 +256,7 @@ void add_crl_fetch_request(chunk_t issuer_dn, shunk_t url, struct crl_fetch_requ
 	*requests = clone_thing(new_request, "crl request");
 }
 
-void submit_crl_fetch_request(chunk_t issuer_dn, struct logger *logger)
+void submit_crl_fetch_request(asn1_t issuer_dn, struct logger *logger)
 {
 	struct crl_fetch_request *requests = NULL;
 	add_crl_fetch_request(issuer_dn, /*URL*/null_shunk, &requests, logger);
@@ -264,7 +268,7 @@ void process_crl_fetch_requests(fetch_crl_fn *fetch_crl, struct logger *unused_l
 	pthread_mutex_lock(&crl_queue_mutex);
 	while (!exiting_pluto) {
 		/* if there's something process it */
-		dbg("processing CRL fetch requests");
+		dbg("CRL: the sleeping dragon awakes");
 		unsigned requests_processed = 0;
 		for (struct crl_fetch_queue *volatile *volatile reqp = &crl_fetch_queue;
 		     *reqp != NULL && !exiting_pluto; ) {
@@ -282,12 +286,15 @@ void process_crl_fetch_requests(fetch_crl_fn *fetch_crl, struct logger *unused_l
 				 * crl_fetch_request list, or its
 				 * crl_distribution_point list.
 				 */
-				dbg("unlocking crl queue");
+				dbg("CRL:   unlocking crl queue");
 				pthread_mutex_unlock(&crl_queue_mutex);
+				dn_buf dnb;
+				dbg("CRL:     fetching: %s",
+				    str_dn(ASN1(req->issuer_dn), &dnb));
 				if (fetch_crl(req->issuer_dn, dp->url, req->logger)) {
 					fetched = true;
 				}
-				dbg("locked crl queue");
+				dbg("CRL:   locked crl queue");
 				pthread_mutex_lock(&crl_queue_mutex);
 			}
 			if (fetched) {
@@ -301,7 +308,7 @@ void process_crl_fetch_requests(fetch_crl_fn *fetch_crl, struct logger *unused_l
 		if (exiting_pluto) {
 			break;
 		}
-		dbg("%u CRL fetch requests processed, waiting for more to do",
+		dbg("CRL: %u requests processed, the dragon sleeps",
 		    requests_processed);
 		int status = pthread_cond_wait(&crl_queue_cond, &crl_queue_mutex);
 		passert(status == 0);
@@ -339,7 +346,7 @@ void list_crl_fetch_requests(struct show *s, bool utc)
 					     req->trials);
 				dn_buf buf;
 				show_comment(s, "       issuer:  '%s'",
-					     str_dn(req->issuer_dn, &buf));
+					     str_dn(ASN1(req->issuer_dn), &buf));
 				list_distribution_points(s, req->distribution_points);
 			}
 		}

@@ -155,312 +155,6 @@ void form_keyid(chunk_t e, chunk_t n, keyid_t *keyid, size_t *keysize)
 	*keysize = n.len;
 }
 
-static err_t RSA_unpack_pubkey_content(union pubkey_content *u,
-				       keyid_t *keyid, ckaid_t *ckaid, size_t *size,
-				       chunk_t pubkey)
-{
-	return unpack_RSA_public_key(&u->rsa, keyid, ckaid, size, &pubkey);
-}
-
-static void RSA_free_public_content(struct RSA_public_key *rsa)
-{
-	free_chunk_content(&rsa->n);
-	free_chunk_content(&rsa->e);
-}
-
-static void RSA_free_pubkey_content(union pubkey_content *u)
-{
-	RSA_free_public_content(&u->rsa);
-}
-
-static void RSA_extract_public_key(struct RSA_public_key *pub,
-				   keyid_t *keyid, ckaid_t *ckaid, size_t *size,
-				   SECKEYPublicKey *pubk,
-				   SECItem *cert_ckaid)
-{
-	pub->e = clone_bytes_as_chunk(pubk->u.rsa.publicExponent.data,
-					   pubk->u.rsa.publicExponent.len, "e");
-	pub->n = clone_bytes_as_chunk(pubk->u.rsa.modulus.data,
-					   pubk->u.rsa.modulus.len, "n");
-	*ckaid = ckaid_from_secitem(cert_ckaid);
-	form_keyid(pub->e, pub->n, keyid, size);
-}
-
-static void RSA_extract_pubkey_content(union pubkey_content *pkc,
-				       keyid_t *keyid, ckaid_t *ckaid, size_t *size,
-				       SECKEYPublicKey *pubkey_nss,
-				       SECItem *ckaid_nss)
-{
-	RSA_extract_public_key(&pkc->rsa, keyid, ckaid, size, pubkey_nss, ckaid_nss);
-}
-
-static void RSA_extract_private_key_pubkey_content(struct private_key_stuff *pks,
-						   keyid_t *keyid, ckaid_t *ckaid, size_t *size,
-						   SECKEYPublicKey *pubkey_nss,
-						   SECItem *ckaid_nss)
-{
-	struct RSA_private_key *rsak = &pks->u.RSA_private_key;
-	RSA_extract_public_key(&rsak->pub, keyid, ckaid, size,
-			       pubkey_nss, ckaid_nss);
-}
-
-static void RSA_free_secret_content(struct private_key_stuff *pks)
-{
-	SECKEY_DestroyPrivateKey(pks->private_key);
-	struct RSA_private_key *rsak = &pks->u.RSA_private_key;
-	RSA_free_public_content(&rsak->pub);
-}
-
-static err_t RSA_secret_sane(struct private_key_stuff *pks)
-{
-	/*
-	 * PKCS#1 1.5 section 6 requires modulus to have at least 12 octets.
-	 *
-	 * We actually require more (for security).
-	 */
-	if (pks->size < RSA_MIN_OCTETS)
-		return RSA_MIN_OCTETS_UGH;
-
-	/* we picked a max modulus size to simplify buffer allocation */
-	if (pks->size > RSA_MAX_OCTETS)
-		return RSA_MAX_OCTETS_UGH;
-
-	return NULL;
-}
-
-/* returns the length of the result on success; 0 on failure */
-static struct hash_signature RSA_sign_hash(const struct private_key_stuff *pks,
-					   const uint8_t *hash_val, size_t hash_len,
-					   const struct hash_desc *hash_algo,
-					   struct logger *logger)
-{
-	dbg("RSA_sign_hash: Started using NSS");
-	if (!pexpect(pks->private_key != NULL)) {
-		dbg("no private key!");
-		return (struct hash_signature) { .len = 0, };
-	}
-
-	SECItem data = {
-		.type = siBuffer,
-		.len = hash_len,
-		.data = DISCARD_CONST(uint8_t *, hash_val),
-	};
-
-	struct hash_signature sig = { .len = PK11_SignatureLen(pks->private_key), };
-	passert(sig.len <= sizeof(sig.ptr/*array*/));
-	SECItem signature = {
-		.type = siBuffer,
-		.len = sig.len,
-		.data = sig.ptr,
-	};
-
-	if (hash_algo == NULL /* ikev1*/ ||
-	    hash_algo == &ike_alg_hash_sha1 /* old style rsa with SHA1*/) {
-		SECStatus s = PK11_Sign(pks->private_key, &signature, &data);
-		if (s != SECSuccess) {
-			/* PR_GetError() returns the thread-local error */
-			llog_nss_error(RC_LOG_SERIOUS, logger,
-				       "RSA sign function failed");
-			return (struct hash_signature) { .len = 0, };
-		}
-	} else { /* Digital signature scheme with rsa-pss*/
-		const CK_RSA_PKCS_PSS_PARAMS *mech = hash_algo->nss.rsa_pkcs_pss_params;
-		if (mech == NULL) {
-			llog(RC_LOG_SERIOUS, logger,
-				    "digital signature scheme not supported for hash algorithm %s",
-				    hash_algo->common.fqn);
-			return (struct hash_signature) { .len = 0, };
-		}
-
-		SECItem mech_item = {
-			.type = siBuffer,
-			.data = (void*)mech, /* strip const */
-			.len = sizeof(*mech),
-		};
-		SECStatus s = PK11_SignWithMechanism(pks->private_key, CKM_RSA_PKCS_PSS,
-						     &mech_item, &signature, &data);
-		if (s != SECSuccess) {
-			/* PR_GetError() returns the thread-local error */
-			llog_nss_error(RC_LOG_SERIOUS, logger,
-				       "RSA DSS sign function failed");
-			return (struct hash_signature) { .len = 0, };
-		}
-	}
-
-	dbg("RSA_sign_hash: Ended using NSS");
-	return sig;
-}
-
-const struct pubkey_type pubkey_type_rsa = {
-	.alg = PUBKEY_ALG_RSA,
-	.name = "RSA",
-	.private_key_kind = PKK_RSA,
-	.free_pubkey_content = RSA_free_pubkey_content,
-	.unpack_pubkey_content = RSA_unpack_pubkey_content,
-	.extract_pubkey_content = RSA_extract_pubkey_content,
-	.extract_private_key_pubkey_content = RSA_extract_private_key_pubkey_content,
-	.free_secret_content = RSA_free_secret_content,
-	.secret_sane = RSA_secret_sane,
-	.sign_hash = RSA_sign_hash,
-};
-
-static err_t ECDSA_unpack_pubkey_content(union pubkey_content *u,
-					 keyid_t *keyid, ckaid_t *ckaid, size_t *size,
-					 chunk_t pubkey)
-{
-	return unpack_ECDSA_public_key(&u->ecdsa, keyid, ckaid, size, &pubkey);
-}
-
-static void ECDSA_free_public_content(struct ECDSA_public_key *ecdsa)
-{
-	free_chunk_content(&ecdsa->pub);
-	free_chunk_content(&ecdsa->ecParams);
-	/* ckaid is an embedded struct (no pointer) */
-	/*
-	 * ??? what about ecdsa->pub.{version,ckaid}?
-	 *
-	 * CKAID's been changed to an embedded struct (so no pointer).
-	 * VERSION was dropped?
-	 */
-}
-
-static void ECDSA_free_pubkey_content(union pubkey_content *u)
-{
-	ECDSA_free_public_content(&u->ecdsa);
-}
-
-static void ECDSA_extract_public_key(struct ECDSA_public_key *pub,
-				     keyid_t *keyid, ckaid_t *ckaid, size_t *size,
-				     SECKEYPublicKey *pubkey_nss,
-				     SECItem *ckaid_nss)
-{
-	pub->pub = clone_secitem_as_chunk(pubkey_nss->u.ec.publicValue, "ECDSA pub");
-	pub->ecParams = clone_secitem_as_chunk(pubkey_nss->u.ec.DEREncodedParams, "ECDSA ecParams");
-	*size = pubkey_nss->u.ec.publicValue.len;
-	*ckaid = ckaid_from_secitem(ckaid_nss);
-	/* keyid */
-	err_t e = keyblob_to_keyid(pubkey_nss->u.ec.publicValue.data,
-				   pubkey_nss->u.ec.publicValue.len, keyid);
-	passert(e == NULL);
-
-	if (DBGP(DBG_CRYPT)) {
-		DBG_log("keyid *%s", str_keyid(*keyid));
-		DBG_log("  size: %zu", *size);
-		DBG_dump_hunk("pub", pub->pub);
-		DBG_dump_hunk("ecParams", pub->ecParams);
-	}
-}
-
-static void ECDSA_extract_pubkey_content(union pubkey_content *pkc,
-					 keyid_t *keyid, ckaid_t *ckaid, size_t *size,
-					 SECKEYPublicKey *pubkey_nss,
-					 SECItem *ckaid_nss)
-{
-	ECDSA_extract_public_key(&pkc->ecdsa, keyid, ckaid, size, pubkey_nss, ckaid_nss);
-}
-
-static void ECDSA_extract_private_key_pubkey_content(struct private_key_stuff *pks,
-						     keyid_t *keyid, ckaid_t *ckaid, size_t *size,
-						     SECKEYPublicKey *pubkey_nss,
-						     SECItem *ckaid_nss)
-{
-	struct ECDSA_private_key *ecdsak = &pks->u.ECDSA_private_key;
-	ECDSA_extract_public_key(&ecdsak->pub, keyid, ckaid, size,
-				 pubkey_nss, ckaid_nss);
-}
-
-static void ECDSA_free_secret_content(struct private_key_stuff *pks)
-{
-	SECKEY_DestroyPrivateKey(pks->private_key);
-	struct ECDSA_private_key *ecdsak = &pks->u.ECDSA_private_key;
-	ECDSA_free_public_content(&ecdsak->pub);
-}
-
-/*
- * The only unsafe (according to FIPS) curve is p192, and NSS does not
- * implement this, so there is no ECDSA curve that libreswan needs to
- * disallow for security reasons
- */
-static err_t ECDSA_secret_sane(struct private_key_stuff *pks_unused UNUSED)
-{
-	dbg("ECDSA is assumed to be sane");
-	return NULL;
-}
-
-static struct hash_signature ECDSA_sign_hash(const struct private_key_stuff *pks,
-					     const uint8_t *hash_val, size_t hash_len,
-					     const struct hash_desc *hash_algo_unused UNUSED,
-					     struct logger *logger)
-{
-
-	if (!pexpect(pks->private_key != NULL)) {
-		dbg("no private key!");
-		return (struct hash_signature) { .len = 0, };
-	}
-
-	DBGF(DBG_CRYPT, "ECDSA_sign_hash: Started using NSS");
-
-	/* point HASH to sign at HASH_VAL */
-	SECItem hash_to_sign = {
-		.type = siBuffer,
-		.len = hash_len,
-		.data = DISCARD_CONST(uint8_t *, hash_val),
-	};
-
-	/* point signature at the SIG_VAL buffer */
-	uint8_t raw_signature_data[sizeof(struct hash_signature)];
-	SECItem raw_signature = {
-		.type = siBuffer,
-		.len = PK11_SignatureLen(pks->private_key),
-		.data = raw_signature_data,
-	};
-	passert(raw_signature.len <= sizeof(raw_signature_data));
-	dbg("ECDSA signature.len %d", raw_signature.len);
-
-	/* create the raw signature */
-	SECStatus s = PK11_Sign(pks->private_key, &raw_signature, &hash_to_sign);
-	if (DBGP(DBG_CRYPT)) {
-		DBG_dump("sig_from_nss", raw_signature.data, raw_signature.len);
-	}
-	if (s != SECSuccess) {
-		/* PR_GetError() returns the thread-local error */
-		llog_nss_error(RC_LOG_SERIOUS, logger,
-			       "ECDSA sign function failed");
-		return (struct hash_signature) { .len = 0, };
-	}
-
-	SECItem encoded_signature = {0,};	/* must be initialized*/
-	if (DSAU_EncodeDerSigWithLen(&encoded_signature, &raw_signature,
-				     raw_signature.len) != SECSuccess) {
-		/* PR_GetError() returns the thread-local error */
-		llog_nss_error(RC_LOG, logger,
-			       "NSS: constructing DER encoded ECDSA signature using DSAU_EncodeDerSigWithLen() failed:");
-		return (struct hash_signature) { .len = 0, };
-	}
-	struct hash_signature signature = {
-		.len = encoded_signature.len,
-	};
-	passert(encoded_signature.len <= sizeof(signature.ptr/*an-array*/));
-	memcpy(signature.ptr, encoded_signature.data, encoded_signature.len);
-	SECITEM_FreeItem(&encoded_signature, PR_FALSE);
-
-	DBGF(DBG_CRYPT, "ECDSA_sign_hash: Ended using NSS");
-	return signature;
-}
-
-const struct pubkey_type pubkey_type_ecdsa = {
-	.alg = PUBKEY_ALG_ECDSA,
-	.name = "ECDSA",
-	.private_key_kind = PKK_ECDSA,
-	.unpack_pubkey_content = ECDSA_unpack_pubkey_content,
-	.free_pubkey_content = ECDSA_free_pubkey_content,
-	.extract_private_key_pubkey_content = ECDSA_extract_private_key_pubkey_content,
-	.free_secret_content = ECDSA_free_secret_content,
-	.secret_sane = ECDSA_secret_sane,
-	.sign_hash = ECDSA_sign_hash,
-	.extract_pubkey_content = ECDSA_extract_pubkey_content,
-};
-
 const struct pubkey_type *pubkey_alg_type(enum pubkey_alg alg)
 {
 	static const struct pubkey_type *pubkey_types[] = {
@@ -554,7 +248,7 @@ static struct secret *find_secret_by_pubkey_ckaid_1(struct secret *secrets,
 	for (struct secret *s = secrets; s != NULL; s = s->next) {
 		const struct private_key_stuff *pks = &s->pks;
 		dbg("trying secret %s:%s",
-		    enum_name(&pkk_names, pks->kind),
+		    enum_name(&private_key_kind_names, pks->kind),
 		    str_keyid(pks->keyid));
 		if (type == NULL/*wildcard*/ ||
 		    s->pks.pubkey_type == type) {
@@ -571,7 +265,7 @@ static struct secret *find_secret_by_pubkey_ckaid_1(struct secret *secrets,
 }
 
 struct secret *lsw_find_secret_by_id(struct secret *secrets,
-				     enum PrivateKeyKind kind,
+				     enum private_key_kind kind,
 				     const struct id *local_id,
 				     const struct id *remote_id,
 				     bool asym)
@@ -593,9 +287,9 @@ struct secret *lsw_find_secret_by_id(struct secret *secrets,
 			id_buf idl;
 			DBG_log("line %d: key type %s(%s) to type %s",
 				s->pks.line,
-				enum_name(&pkk_names, kind),
+				enum_name(&private_key_kind_names, kind),
 				str_id(local_id, &idl),
-				enum_name(&pkk_names, s->pks.kind));
+				enum_name(&private_key_kind_names, s->pks.kind));
 		}
 
 		if (s->pks.kind == kind) {
@@ -665,83 +359,92 @@ struct secret *lsw_find_secret_by_id(struct secret *secrets,
 
 			dbg("line %d: match=0%02o", s->pks.line, match);
 
-			switch (match) {
-			case match_local:
+			if (match == match_none) {
+				continue;
+			}
+
+			if (match == best_match) {
 				/*
-				 * if this is an asymmetric
+				 * two good matches are equally good:
+				 * do they agree?
+				 */
+				bool same = false;
+
+				switch (kind) {
+				case PKK_NULL:
+					same = true;
+					break;
+				case PKK_PSK:
+					same = hunk_eq(s->pks.u.preshared_secret,
+						       best->pks.u.preshared_secret);
+					break;
+				case PKK_RSA:
+					/*
+					 * Dirty trick: since we have
+					 * code to compare RSA public
+					 * keys, but not private keys,
+					 * we make the assumption that
+					 * equal public keys mean
+					 * equal private keys. This
+					 * ought to work.
+					 */
+					same = same_RSA_public_key(
+						&s->pks.u.RSA_private_key.pub,
+						&best->pks.u.RSA_private_key.pub);
+					break;
+				case PKK_ECDSA:
+					/* there are no ECDSA kind of secrets */
+					/* ??? this seems not to be the case */
+					break;
+				case PKK_XAUTH:
+					/*
+					 * We don't support this yet,
+					 * but no need to die.
+					 */
+					break;
+				case PKK_PPK:
+					same = hunk_eq(s->pks.ppk,
+						       best->pks.ppk);
+					break;
+				default:
+					bad_case(kind);
+				}
+				if (!same) {
+					dbg("multiple ipsec.secrets entries with distinct secrets match endpoints: first secret used");
+					/*
+					 * list is backwards: take
+					 * latest in list
+					 */
+					best = s;
+				}
+				continue;
+			}
+
+			if (match == match_local && !asym) {
+				/*
+				 * Only when this is an asymmetric
 				 * (eg. public key) system, allow
 				 * this-side-only match to count, even
-				 * if there are other ids in the list.
+				 * when there are other ids in the
+				 * list.
 				 */
-				if (!asym)
-					break;
-				/* FALLTHROUGH */
+				continue;
+			}
+
+			switch (match) {
+			case match_local:
 			case match_default:	/* default all */
 			case match_any:	/* a wildcard */
 			case match_local | match_default:	/* default peer */
 			case match_local | match_any: /* %any/0.0.0.0 and local */
 			case match_remote | match_any: /* %any/0.0.0.0 and remote */
 			case match_local | match_remote:	/* explicit */
-				if (match == best_match) {
-					/*
-					 * two good matches are equally good:
-					 * do they agree?
-					 */
-					bool same = false;
-
-					switch (kind) {
-					case PKK_NULL:
-						same = true;
-						break;
-					case PKK_PSK:
-						same = hunk_eq(s->pks.u.preshared_secret,
-							       best->pks.u.preshared_secret);
-						break;
-					case PKK_RSA:
-						/*
-						 * Dirty trick: since we have
-						 * code to compare RSA public
-						 * keys, but not private keys,
-						 * we make the assumption that
-						 * equal public keys mean equal
-						 * private keys. This ought to
-						 * work.
-						 */
-						same = same_RSA_public_key(
-							&s->pks.u.RSA_private_key.pub,
-							&best->pks.u.RSA_private_key.pub);
-						break;
-					case PKK_ECDSA:
-						/* there are no ECDSA kind of secrets */
-						/* ??? this seems not to be the case */
-						break;
-					case PKK_XAUTH:
-						/*
-						 * We don't support this yet,
-						 * but no need to die
-						 */
-						break;
-					case PKK_PPK:
-						same = hunk_eq(s->pks.ppk,
-							       best->pks.ppk);
-						break;
-					default:
-						bad_case(kind);
-					}
-					if (!same) {
-						dbg("multiple ipsec.secrets entries with distinct secrets match endpoints: first secret used");
-						/*
-						 * list is backwards:
-						 * take latest in list
-						 */
-						best = s;
-					}
-				} else if (match > best_match) {
+				/*
+				 * XXX: what combinations are missing?
+				 */
+				if (match > best_match) {
 					dbg("match 0%02o beats previous best_match 0%02o match=%p (line=%d)",
-					    match,
-					    best_match,
-					    s, s->pks.line);
-
+					    match, best_match, s, s->pks.line);
 					/* this is the best match so far */
 					best_match = match;
 					best = s;
@@ -997,19 +700,27 @@ static void add_secret(struct secret **slist,
 		       struct secret *s,
 		       const char *story)
 {
-	/* if the id list is empty, add two empty ids */
+	/*
+	 * If the ID list is empty, add two empty IDs.
+	 *
+	 * XXX: The below seem to be acting as a sentinal so that
+	 * lsw_find_secret_by_id() always finds something (they act as
+	 * wildcards) in the ID list.
+	 *
+	 * But why are two needed?!?.
+	 */
 	if (s->ids == NULL) {
 		struct id_list *idl = alloc_bytes(sizeof(struct id_list), "id list");
 		idl->next = NULL;
 		idl->id = empty_id;
 		idl->id.kind = ID_NONE;
-		idl->id.ip_addr = ipv4_info.address.any;
+		idl->id.ip_addr = unset_address;
 
 		struct id_list *idl2 = alloc_bytes(sizeof(struct id_list), "id list");
 		idl2->next = idl;
 		idl2->id = empty_id;
 		idl2->id.kind = ID_NONE;
-		idl2->id.ip_addr = ipv4_info.address.any;
+		idl2->id.ip_addr = unset_address;
 
 		s->ids = idl2;
 	}
@@ -1158,12 +869,12 @@ static void process_secret_records(struct file_lex_position *flp,
 				if (tokeq(flp, "%any")) {
 					id = empty_id;
 					id.kind = ID_IPV4_ADDR;
-					id.ip_addr = ipv4_info.address.any;
+					id.ip_addr = ipv4_info.address.unspec;
 					ugh = NULL;
 				} else if (tokeq(flp, "%any6")) {
 					id = empty_id;
 					id.kind = ID_IPV6_ADDR;
-					id.ip_addr = ipv6_info.address.any;
+					id.ip_addr = ipv6_info.address.unspec;
 					ugh = NULL;
 				} else {
 					ugh = atoid(flp->tok, &id);
@@ -1185,7 +896,7 @@ static void process_secret_records(struct file_lex_position *flp,
 					s->ids = i;
 					id_buf b;
 					dbg("id type added to secret(%p) %s: %s",
-					    s, enum_name(&pkk_names, s->pks.kind),
+					    s, enum_name(&private_key_kind_names, s->pks.kind),
 					    str_id(&id, &b));
 				}
 				if (!shift(flp)) {
@@ -1319,11 +1030,10 @@ struct pubkey *pubkey_addref(struct pubkey *pk, where_t where)
 /*
  * free a public key struct
  */
-static void free_public_key(void *obj, where_t where UNUSED)
+static void free_pubkey(void *obj, where_t where UNUSED)
 {
 	struct pubkey *pk = obj;
 	free_id_content(&pk->id);
-	free_chunk_content(&pk->issuer);
 	/* algorithm-specific freeing */
 	pk->type->free_pubkey_content(&pk->u);
 	pfree(pk);
@@ -1422,16 +1132,20 @@ void replace_public_key(struct pubkey_list **pubkey_db,
 	passert(*pk == NULL); /* stolen */
 }
 
-static struct pubkey *alloc_public_key(const struct id *id, /* ASKK */
-				       enum dns_auth_level dns_auth_level,
-				       const struct pubkey_type *type,
-				       realtime_t install_time, realtime_t until_time,
-				       uint32_t ttl,
-				       const union pubkey_content *pkc,
-				       const keyid_t *keyid, const ckaid_t *ckaid, size_t size,
-				       where_t where)
+static struct pubkey *alloc_pubkey(const struct id *id, /* ASKK */
+				   enum dns_auth_level dns_auth_level,
+				   const struct pubkey_type *type,
+				   realtime_t install_time, realtime_t until_time,
+				   uint32_t ttl,
+				   const union pubkey_content *pkc,
+				   const keyid_t *keyid,
+				   const ckaid_t *ckaid,
+				   shunk_t issuer,
+				   size_t size,
+				   where_t where)
 {
-	struct pubkey *pk = refcnt_alloc(struct pubkey, free_public_key, where);
+	struct pubkey *pk = refcnt_overalloc(struct pubkey, issuer.len,
+					     free_pubkey, where);
 	pk->u = *pkc;
 	pk->id = clone_id(id, "public key id");
 	pk->dns_auth_level = dns_auth_level;
@@ -1439,10 +1153,16 @@ static struct pubkey *alloc_public_key(const struct id *id, /* ASKK */
 	pk->installed_time = install_time;
 	pk->until_time = until_time;
 	pk->dns_ttl = ttl;
-	pk->issuer = EMPTY_CHUNK;	/* raw keys have no issuer */
 	pk->keyid = *keyid;
 	pk->ckaid = *ckaid;
 	pk->size = size;
+
+	/* Append any issuer to the end */
+	if (issuer.len > 0) {
+		memcpy(pk->end, issuer.ptr, issuer.len);
+		pk->issuer = shunk2(pk->end, issuer.len);
+	}
+
 	return pk;
 }
 
@@ -1465,10 +1185,11 @@ err_t add_public_key(const struct id *id, /* ASKK */
 		return err;
 	}
 
-	struct pubkey *pubkey = alloc_public_key(id, dns_auth_level, type,
-						 install_time, until_time, ttl,
-						 &scratch_pkc, &keyid, &ckaid, size,
-						 HERE);
+	struct pubkey *pubkey = alloc_pubkey(id, dns_auth_level, type,
+					     install_time, until_time, ttl,
+					     &scratch_pkc, &keyid, &ckaid,
+					     null_shunk,	/* raw keys have no issuer */
+					     size, HERE);
 	if (pkp != NULL) {
 		*pkp = pubkey_addref(pubkey, HERE);
 	}
@@ -1711,11 +1432,11 @@ static diag_t create_pubkey_from_cert_1(const struct id *id,
 	} else {
 		until_time = realtime(not_after / PR_USEC_PER_SEC);
 	}
-	*pk = alloc_public_key(id, /*dns_auth_level*/0/*default*/,
-			       type, install_time, until_time,
-			       /*ttl*/0, &pkc, &keyid, &ckaid, size,
-			       HERE);
-	(*pk)->issuer = clone_secitem_as_chunk(cert->derIssuer, "der");
+	*pk = alloc_pubkey(id, /*dns_auth_level*/0/*default*/,
+			   type, install_time, until_time,
+			   /*ttl*/0, &pkc, &keyid, &ckaid,
+			   same_secitem_as_shunk(cert->derIssuer),
+			   size, HERE);
 	SECITEM_FreeItem(ckaid_nss, PR_TRUE);
 	return NULL;
 }

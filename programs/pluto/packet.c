@@ -624,7 +624,7 @@ static field_desc isan_fields[] = {
 	{ ft_enum, 32 / BITS_PER_BYTE, "DOI", &doi_names },
 	{ ft_nat, 8 / BITS_PER_BYTE, "protocol ID", NULL }, /* ??? really enum: ISAKMP, IPSEC, ESP, ... */
 	{ ft_nat, 8 / BITS_PER_BYTE, "SPI size", NULL },
-	{ ft_enum, 16 / BITS_PER_BYTE, "Notify Message Type", &ikev1_notify_names },
+	{ ft_enum, 16 / BITS_PER_BYTE, "Notify Message Type", &v1_notification_names },
 	{ ft_end, 0, NULL, NULL }
 };
 
@@ -1233,7 +1233,7 @@ static field_desc ikev2_auth_fields[] = {
 	{ ft_pnpc, 8 / BITS_PER_BYTE, "next payload type", &ikev2_payload_names },
 	{ ft_lset, 8 / BITS_PER_BYTE, "flags", &payload_flag_names },
 	{ ft_len, 16 / BITS_PER_BYTE, "length", NULL },
-	{ ft_enum, 8 / BITS_PER_BYTE, "auth method", &ikev2_auth_names },
+	{ ft_enum, 8 / BITS_PER_BYTE, "auth method", &ikev2_auth_method_names },
 	{ ft_zig, 24 / BITS_PER_BYTE, "reserved", NULL },
 	{ ft_end,  0, NULL, NULL }
 };
@@ -1506,6 +1506,76 @@ struct_desc ikev2_sk_desc = {
 	.pt = ISAKMP_NEXT_v2SK,
 };
 
+/* 3.16.  EAP
+ *
+ * Use the generic IKEv2 headers only as the struct here. Several different EAP
+ * message types can be as the payload and the encoding depends on EAP header.
+ * The EAP messages are encoded/decoded as nested structs, and the message types
+ * supported are defined below.
+ */
+struct_desc ikev2_eap_desc = {
+	.name = "EAP Payload",
+	.fields = ikev2generic_fields,
+	.size = sizeof(struct ikev2_generic),
+	.pt = ISAKMP_NEXT_v2EAP,
+};
+
+/*
+ * RFC 3748 4.2. Success and Failure
+ *
+ *    0                   1                   2                   3
+ *    0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
+ *   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ *   |     Code      |  Identifier   |            Length             |
+ *   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ */
+static field_desc eap_termination_fields[] = {
+	{ ft_enum, 8 / BITS_PER_BYTE, "code", &eap_code_names },
+	{ ft_nat, 8 / BITS_PER_BYTE, "identifier", NULL },
+	{ ft_len, 16 / BITS_PER_BYTE, "length", NULL },
+	{ ft_end, 0, NULL, NULL }
+};
+
+struct_desc eap_termination_desc = {
+	.name = "EAP Success/Failure",
+	.fields = eap_termination_fields,
+	.size = sizeof(struct eap_termination),
+};
+
+/*
+ * RFC 5216 3.1.  EAP-TLS
+ *
+ *   0                   1                   2                   3
+ *   0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
+ *   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ *   |     Code      |   Identifier  |            Length             |
+ *   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ *   |     Type      |     Flags     |      TLS Message Length
+ *   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ *   |     TLS Message Length        |       TLS Data...
+ *   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ *
+ *  TLS Message Length is included only if 'L' flag is set.
+ *
+ * Since presence of 'TLS Message Length' depends on flags, it's not part of
+ * the field/struct descriptor, but explicitly encoded/decoded in code together
+ * with the 'TLS data' as the payload.
+ */
+static field_desc eap_tls_fields[] = {
+	{ ft_enum, 8 / BITS_PER_BYTE, "code", &eap_code_names },
+	{ ft_nat, 8 / BITS_PER_BYTE, "identifier", NULL },
+	{ ft_len, 16 / BITS_PER_BYTE, "length", NULL },
+	{ ft_enum, 8 / BITS_PER_BYTE, "type", &eap_type_names },
+	{ ft_lset, 8 / BITS_PER_BYTE, "flags", &eaptls_flag_names },
+	{ ft_end, 0, NULL, NULL }
+};
+
+struct_desc eap_tls_desc = {
+	.name = "EAP TLS header",
+	.fields = eap_tls_fields,
+	.size = sizeof(struct eap_tls),
+};
+
 /*
  * RFC 7383 2.5.  Fragmenting Message
  *
@@ -1702,7 +1772,7 @@ struct_desc *v2_payload_desc(unsigned p)
 		&ikev2_ts_r_desc,		/* 45 ISAKMP_NEXT_v2TSr */
 		&ikev2_sk_desc,                 /* 46 ISAKMP_NEXT_v2SK */
 		&ikev2_cp_desc,			/* 47 ISAKMP_NEXT_v2CP */
-		NULL,				/* 48 */
+		&ikev2_eap_desc,		/* 48 ISAKMP_NEXT_v2EAP */
 		NULL,				/* 49 */
 		NULL,				/* 50 */
 		NULL,				/* 51 */
@@ -1747,10 +1817,17 @@ struct pbs_out open_pbs_out(const char *name, uint8_t *buffer, size_t sizeof_buf
 	return outs;
 }
 
-pb_stream same_chunk_as_pbs_in(chunk_t chunk, const char *name)
+struct pbs_in same_chunk_as_pbs_in(chunk_t chunk, const char *name)
 {
 	pb_stream pbs;
 	init_pbs(&pbs, chunk.ptr, chunk.len, name);
+	return pbs;
+}
+
+struct pbs_in pbs_in_from_shunk(shunk_t shunk, const char *name)
+{
+	struct pbs_in pbs;
+	init_pbs(&pbs, (void*)shunk.ptr, shunk.len, name);
 	return pbs;
 }
 
@@ -1764,7 +1841,7 @@ chunk_t clone_pbs_out_as_chunk(pb_stream *pbs, const char *name)
 	return clone_hunk(same_pbs_out_as_shunk(pbs), name);
 }
 
-shunk_t same_pbs_in_as_shunk(const struct pbs_in *pbs)
+shunk_t pbs_in_all_as_shunk(const struct pbs_in *pbs)
 {
 	return shunk2(pbs->start, pbs_room(pbs));
 }
@@ -1867,11 +1944,14 @@ static void DBG_print_struct(const char *label, const void *struct_ptr,
 
 			/* display the result */
 			switch (fp->field_type) {
+
 			case ft_len:    /* length of this struct and any following crud */
 			case ft_lv:     /* length/value field of attribute */
 				if (!immediate && !len_meaningful)
 					break;
-			/* FALL THROUGH */
+				DBG_print_nat(fp, n);
+				break;
+
 			case ft_nat: /* natural number (may be 0) */
 				DBG_print_nat(fp, n);
 				break;
@@ -2174,8 +2254,7 @@ diag_t pbs_in_struct(struct pbs_in *ins, struct_desc *sd,
 			break;
 
 		case ft_end: /* end of field list */
-			lsw_passert_fail(HERE, "should not be here");
-
+			llog_passert(&global_logger, HERE, "should not be here");
 		default:
 			bad_case(fp->field_type);
 		}
@@ -2313,7 +2392,7 @@ static void start_next_payload_chain(struct pbs_out *outs,
 	uint8_t n = *inp;
 	if (n != ISAKMP_NEXT_NONE) {
 		esb_buf npb;
-		pexpect_fail(outs->outs_logger, HERE,
+		llog_pexpect(outs->outs_logger, HERE,
 			     "next payload chain: ignoring supplied '%s'.'%s' value %d:%s",
 			     sd->name, fp->name, n,
 			     enum_show(fp->desc, n, &npb));
@@ -2382,7 +2461,7 @@ static void update_next_payload_chain(pb_stream *outs,
 		     enum_show(fp->desc, n, &npb));
 	} else if (n != ISAKMP_NEXT_NONE) {
 		esb_buf npb;
-		pexpect_fail(outs->outs_logger, HERE,
+		llog_pexpect(outs->outs_logger, HERE,
 			     "next payload chain: ignoring supplied '%s'.'%s' value %d:%s",
 			     sd->name, fp->name, n,
 			     enum_show(fp->desc, n, &npb));
@@ -2423,6 +2502,88 @@ static void update_next_payload_chain(pb_stream *outs,
  *
  * This routine returns TRUE iff it succeeds.
  */
+
+static diag_t pbs_out_number(struct pbs_out *outs, struct_desc *sd,
+			     const uint8_t **inp,
+			     uint8_t **cur,
+			     field_desc *fp,
+			     bool *immediate)
+{
+
+	uint32_t n;
+
+	switch (fp->size) {
+	case 8 / BITS_PER_BYTE:
+		n = *(const uint8_t *)(*inp);
+		break;
+	case 16 / BITS_PER_BYTE:
+		n = *(const uint16_t *)(*inp);
+		break;
+	case 32 / BITS_PER_BYTE:
+		n = *(const uint32_t *)(*inp);
+		break;
+	default:
+		bad_case(fp->size);
+	}
+
+	switch (fp->field_type) {
+
+	case ft_af_loose_enum: /* Attribute Format + value from an enumeration */
+	case ft_af_enum: /* Attribute Format + value from an enumeration */
+		*immediate = ((n & ISAKMP_ATTR_AF_MASK) ==
+			      ISAKMP_ATTR_AF_TV);
+		if (fp->field_type == ft_af_enum &&
+		    enum_name(fp->desc, n) == NULL) {
+#define MSG "%s of %s has an unknown value: 0x%x+%" PRIu32 " (0x%" PRIx32 ")", \
+				fp->name,				\
+				sd->name,				\
+				n & ISAKMP_ATTR_AF_MASK,		\
+				n & ~ISAKMP_ATTR_AF_MASK,		\
+				n
+			if (!impair.emitting) {
+				return diag(MSG);
+			}
+			llog(RC_LOG, outs->outs_logger, "IMPAIR: emitting "MSG);
+		}
+		break;
+
+	case ft_enum:   /* value from an enumeration */
+		if (enum_name(fp->desc, n) == NULL) {
+			return diag("%s of %s has an unknown value: %" PRIu32 " (0x%" PRIx32 ")",
+				    fp->name, sd->name,
+				    n, n);
+		}
+		break;
+
+	case ft_loose_enum:     /* value from an enumeration with only some names known */
+		break;
+
+	case ft_loose_enum_enum:	/* value from an enumeration with partial name table based on previous enum */
+		break;
+
+	case ft_lset:           /* bits representing set */
+		if (!test_lset(fp->desc, n)) {
+			lset_buf lb;
+			return diag("bitset %s of %s has unknown member(s): %s (0x%" PRIx32 ")",
+				    fp->name, sd->name,
+				    str_lset(fp->desc, n, &lb),
+				    n);
+		}
+		break;
+
+	default:
+		break;
+	}
+
+	/* emit i low-order bytes of n in network order */
+	for (int i = fp->size - 1; i >= 0; i--) {
+		(*cur)[i] = (uint8_t)n;
+		n >>= BITS_PER_BYTE;
+	}
+	(*inp) += fp->size;
+	(*cur) += fp->size;
+	return NULL;
+}
 
 diag_t pbs_out_struct(struct pbs_out *outs, struct_desc *sd,
 		      const void *struct_ptr, size_t struct_size,
@@ -2535,8 +2696,14 @@ diag_t pbs_out_struct(struct pbs_out *outs, struct_desc *sd,
 				cur += i;
 				break;
 			}
+
 			/* immediate form is just like a number */
-			/* FALL THROUGH */
+			diag_t d = pbs_out_number(outs, sd, &inp, &cur, fp, &immediate);
+			if (d != NULL) {
+				return d;
+			}
+			break;
+
 		case ft_nat:            /* natural number (may be 0) */
 		case ft_enum:           /* value from an enumeration */
 		case ft_loose_enum:     /* value from an enumeration with only some names known */
@@ -2545,73 +2712,10 @@ diag_t pbs_out_struct(struct pbs_out *outs, struct_desc *sd,
 		case ft_af_loose_enum:  /* Attribute Format + value from an enumeration */
 		case ft_lset:           /* bits representing set */
 		{
-			uint32_t n;
-
-			switch (i) {
-			case 8 / BITS_PER_BYTE:
-				n = *(const uint8_t *)inp;
-				break;
-			case 16 / BITS_PER_BYTE:
-				n = *(const uint16_t *)inp;
-				break;
-			case 32 / BITS_PER_BYTE:
-				n = *(const uint32_t *)inp;
-				break;
-			default:
-				bad_case(i);
+			diag_t d = pbs_out_number(outs, sd, &inp, &cur, fp, &immediate);
+			if (d != NULL) {
+				return d;
 			}
-
-			switch (fp->field_type) {
-
-			case ft_af_loose_enum: /* Attribute Format + value from an enumeration */
-			case ft_af_enum: /* Attribute Format + value from an enumeration */
-				immediate = ((n & ISAKMP_ATTR_AF_MASK) ==
-					     ISAKMP_ATTR_AF_TV);
-				if (fp->field_type == ft_af_enum &&
-				    enum_name(fp->desc, n) == NULL) {
-#define MSG "%s of %s has an unknown value: 0x%x+%" PRIu32 " (0x%" PRIx32 ")", fp->name, sd->name, n & ISAKMP_ATTR_AF_MASK, n & ~ISAKMP_ATTR_AF_MASK, n
-					if (!impair.emitting) {
-						return diag(MSG);
-					}
-					llog(RC_LOG, outs->outs_logger, "IMPAIR: emitting "MSG);
-				}
-				break;
-
-			case ft_enum:   /* value from an enumeration */
-				if (enum_name(fp->desc, n) == NULL) {
-					return diag("%s of %s has an unknown value: %" PRIu32 " (0x%" PRIx32 ")",
-						    fp->name, sd->name,
-						    n, n);
-				}
-				break;
-
-			case ft_loose_enum:     /* value from an enumeration with only some names known */
-				break;
-
-			case ft_loose_enum_enum:	/* value from an enumeration with partial name table based on previous enum */
-				break;
-
-			case ft_lset:           /* bits representing set */
-				if (!test_lset(fp->desc, n)) {
-					lset_buf lb;
-					return diag("bitset %s of %s has unknown member(s): %s (0x%" PRIx32 ")",
-						    fp->name, sd->name,
-						    str_lset(fp->desc, n, &lb),
-						    n);
-				}
-				break;
-
-			default:
-				break;
-			}
-
-			/* emit i low-order bytes of n in network order */
-			while (i-- != 0) {
-				cur[i] = (uint8_t)n;
-				n >>= BITS_PER_BYTE;
-			}
-			inp += fp->size;
-			cur += fp->size;
 			break;
 		}
 

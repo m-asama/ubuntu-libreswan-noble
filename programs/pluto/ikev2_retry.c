@@ -39,7 +39,7 @@ static void retransmit_timeout_action(struct ike_sa *ike)
 	const char *kind_name = enum_name(&connection_kind_names,
 					  ike->sa.st_connection->kind);
 
-	switch (ike->sa.st_connection->dpd_action) {
+	switch (ike->sa.st_connection->config->dpd.action) {
 	case DPD_ACTION_CLEAR:
 	{
 		/*
@@ -50,12 +50,13 @@ static void retransmit_timeout_action(struct ike_sa *ike)
 			"liveness action - clearing connection kind %s",
 			kind_name);
 		co_serial_t co = ike->sa.st_connection->serialno;
+		so_serial_t so = ike->sa.st_serialno;
 		/* remove any partial negotiations that are failing */
 		flush_pending_by_connection(ike->sa.st_connection);
 		delete_ike_family(&ike, DONT_SEND_DELETE);
 		pexpect(ike == NULL);
 		struct connection *c = connection_by_serialno(co);
-		if (c != NULL) {
+		if (c != NULL && c->newest_ike_sa == so) {
 			dbg("unrouting connection kind %s",
 			    kind_name);
 			unroute_connection(c); /* --unroute */
@@ -96,7 +97,7 @@ static void retransmit_timeout_action(struct ike_sa *ike)
 		break;
 
 	default:
-		bad_case(ike->sa.st_connection->dpd_action);
+		bad_case(ike->sa.st_connection->config->dpd.action);
 	}
 }
 
@@ -128,11 +129,11 @@ void retransmit_v2_msg(struct state *ike_sa)
 		ipstr_buf b;
 		connection_buf cib;
 		DBG_log("handling event EVENT_RETRANSMIT for %s "PRI_CONNECTION" #%lu attempt %lu of %lu",
-			ipstr(&c->spd.that.host_addr, &b),
+			ipstr(&c->remote->host.addr, &b),
 			pri_connection(c, &cib),
 			ike->sa.st_serialno, try, try_limit);
 		DBG_log("and parent for %s "PRI_CONNECTION" #%lu keying attempt %lu of %lu; retransmit %lu",
-			ipstr(&c->spd.that.host_addr, &b),
+			ipstr(&c->remote->host.addr, &b),
 			pri_connection(c, &cib),
 			ike->sa.st_serialno,
 			ike->sa.st_try, try_limit,

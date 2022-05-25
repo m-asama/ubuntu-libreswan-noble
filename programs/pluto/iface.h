@@ -20,7 +20,6 @@
 #ifndef IFACE_H
 #define IFACE_H
 
-
 #include "ip_endpoint.h"
 #include "refcnt.h"
 #include "list_entry.h"
@@ -81,7 +80,6 @@ struct iface_dev {
 };
 
 void release_iface_dev(struct iface_dev **id);
-void add_or_keep_iface_dev(struct raw_iface *ifp, struct logger *logger);
 struct iface_dev *find_iface_dev_by_address(const ip_address *address);
 
 struct iface_endpoint {
@@ -180,7 +178,6 @@ void iface_endpoint_delref_where(struct iface_endpoint **ifp, where_t where);
 extern struct iface_endpoint *interfaces;   /* public interfaces */
 
 extern struct iface_endpoint *find_iface_endpoint_by_local_endpoint(ip_endpoint local_endpoint);
-extern bool use_interface(const char *rifn);
 extern void find_ifaces(bool rm_dead, struct logger *logger);
 extern void show_ifaces_status(struct show *s);
 void listen_on_iface_endpoint(struct iface_endpoint *ifp, struct logger *logger);
@@ -198,6 +195,9 @@ struct iface_endpoint *alloc_iface_endpoint(int fd,
 					    bool float_nat_initiator,
 					    ip_endpoint local_endpoint,
 					    where_t where);
+
+extern char *pluto_listen;	/* from --listen flag */
+extern bool use_interface(const char *rifn);
 
 extern void shutdown_ifaces(struct logger *logger);
 

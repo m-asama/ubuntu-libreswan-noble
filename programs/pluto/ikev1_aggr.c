@@ -36,7 +36,6 @@
 #include "ipsec_doi.h"  /* needs demux.h and state.h */
 #include "ikev1_send.h"
 #include "ikev1.h"
-#include "vendor.h"
 #include "nat_traversal.h"
 #include "ikev1_nat.h"
 #include "pluto_x509.h"
@@ -55,6 +54,7 @@
 #include "ikev1_host_pair.h"
 #include "ikev1_peer_id.h"
 #include "peer_id.h"	/* for update_peer_id_cert() */
+#include "ikev1_vendorid.h"
 
 /* STATE_AGGR_R0: HDR, SA, KE, Ni, IDii
  *           --> HDR, SA, KE, Nr, IDir, HASH_R/SIG_R
@@ -120,13 +120,16 @@ static stf_status aggr_inI1_outR1_continue1(struct state *st,
  * SMF_DS_AUTH:  HDR, SA, KE, Nr, IDii
  *           --> HDR, SA, KE, Nr, IDir, [CERT,] SIG_R
  */
-stf_status aggr_inI1_outR1(struct state *unused_st UNUSED,
+stf_status aggr_inI1_outR1(struct state *null_st UNUSED,
 			   struct msg_digest *md)
 {
-	/* With Aggressive Mode, we get an ID payload in this, the first
-	 * message, so we can use it to index the preshared-secrets
-	 * when the IP address would not be meaningful (i.e. Road
-	 * Warrior).  That's the one justification for Aggressive Mode.
+	diag_t d;
+	/*
+	 * With Aggressive Mode, we get an ID payload in this, the
+	 * first message, so we can use it to index the
+	 * preshared-secrets when the IP address would not be
+	 * meaningful (i.e. Road Warrior).  That's the one
+	 * justification for Aggressive Mode.
 	 */
 	struct payload_digest *const sa_pd = md->chain[ISAKMP_NEXT_SA];
 
@@ -134,22 +137,28 @@ stf_status aggr_inI1_outR1(struct state *unused_st UNUSED,
 		return STF_IGNORE;
 	}
 
-	const lset_t policy = preparse_isakmp_sa_body(sa_pd->pbs) | POLICY_AGGRESSIVE;
-	const lset_t policy_exact_mask = POLICY_XAUTH | POLICY_AGGRESSIVE;
+	bool xauth = false;
+	struct authby authby = {0};
+	d = preparse_isakmp_sa_body(sa_pd->pbs, &authby, &xauth);
+	if (d != NULL) {
+		llog_diag(RC_LOG_SERIOUS, md->md_logger, &d,
+			  "initial Aggressive Mode message has corrupt SA payload: ");
+		return STF_IGNORE;
+	}
 
 	const struct payload_digest *const id_pld = md->chain[ISAKMP_NEXT_ID];
 	const struct isakmp_id *const id = &id_pld->payload.id;
 	struct id peer_id;
 	struct id *ppeer_id = NULL;
 
-	diag_t d = unpack_peer_id(id->isaid_idtype, &peer_id, &id_pld->pbs);
+	d = unpack_peer_id(id->isaid_idtype, &peer_id, &id_pld->pbs);
 	if (d != NULL) {
 		dbg("IKEv1 aggressive mode peer ID unpacking failed - ignored peer ID to find connection");
 	} else {
 		ppeer_id = &peer_id;
 	}
 
-	struct connection *c = find_v1_aggr_mode_connection(md, policy, policy_exact_mask, ppeer_id);
+	struct connection *c = find_v1_aggr_mode_connection(md, authby, xauth, ppeer_id);
 	if (c == NULL) {
 		/* XXX: already logged */
 		/* XXX notification is in order! */
@@ -158,25 +167,35 @@ stf_status aggr_inI1_outR1(struct state *unused_st UNUSED,
 
 	/* Set up state */
 	struct ike_sa *ike = new_v1_rstate(c, md);
-	struct state *st = &ike->sa;
-	md->v1_st = st;  /* (caller will reset cur_state) */
-	change_state(st, STATE_AGGR_R1);
+	md->v1_st = &ike->sa;  /* (caller will reset cur_state) */
+	change_v1_state(&ike->sa, STATE_AGGR_R1);
 
-	/* warn for especially dangerous Aggressive Mode and PSK */
-	if (LIN(POLICY_PSK, c->policy) && LIN(POLICY_AGGRESSIVE, c->policy)) {
-		log_state(RC_LOG_SERIOUS, st,
-			  "IKEv1 Aggressive Mode with PSK is vulnerable to dictionary attacks and is cracked on large scale by TLA's");
+	/*
+	 * Warn when peer is expected to use especially dangerous
+	 * Aggressive Mode and PSK (IKEv1 authentication is symmetric
+	 * so also applies to this end).
+	 */
+	if (c->remote->config->host.auth == AUTH_PSK && LIN(POLICY_AGGRESSIVE, c->policy)) {
+		llog_sa(RC_LOG_SERIOUS, ike,
+			"IKEv1 Aggressive Mode with PSK is vulnerable to dictionary attacks and is cracked on large scale by TLA's");
 	}
 
-	st->st_policy = policy;	/* ??? not sure what's needed here */
+	ike->sa.st_policy = POLICY_AGGRESSIVE;	/* ??? not sure what's needed here */
 
-	/* ??? not sure what's needed here */
-	st->st_oakley.auth = policy & POLICY_PSK ? OAKLEY_PRESHARED_KEY :
-		policy & POLICY_RSASIG ? OAKLEY_RSA_SIG :
-		0;	/* we don't really know */
+	/*
+	 * ??? not sure what's needed here.
+	 *
+	 * Use remote's allowed authentication; since IKEv1 is
+	 * symmetric this also applies to us.  Strangely this
+	 * preference for PSK over RSASIG is the reverse of
+	 * auth_from_authby() which is used to set host.auth.
+	 */
+	ike->sa.st_oakley.auth = (c->remote->config->host.auth == AUTH_PSK ? OAKLEY_PRESHARED_KEY :
+				  c->remote->config->host.auth == AUTH_RSASIG ? OAKLEY_RSA_SIG :
+				  0);	/* we don't really know */
 
 	if (!v1_decode_certs(md)) {
-		log_state(RC_LOG, st, "X509: CERT payload bogus or revoked");
+		llog_sa(RC_LOG, ike, "X509: CERT payload bogus or revoked");
 		return false;
 	}
 
@@ -184,37 +203,37 @@ stf_status aggr_inI1_outR1(struct state *unused_st UNUSED,
 	 * Note: Aggressive mode so this cannot change the connection.
 	 */
 
-	if (!ikev1_decode_peer_id_aggr_mode_responder(st, md)) {
+	if (!ikev1_decode_peer_id_aggr_mode_responder(&ike->sa, md)) {
 		id_buf buf;
 		endpoint_buf b;
-		log_state(RC_LOG_SERIOUS, st,
-			  "initial Aggressive Mode packet claiming to be from %s on %s but no matching connection has been authorized",
-			  str_id(&st->st_connection->spd.that.id, &buf),
-			  str_endpoint(&md->sender, &b));
+		llog_sa(RC_LOG_SERIOUS, ike,
+			"initial Aggressive Mode packet claiming to be from %s on %s but no matching connection has been authorized",
+			str_id(&ike->sa.st_connection->remote->host.id, &buf),
+			str_endpoint(&md->sender, &b));
 		/* XXX notification is in order! */
-		return STF_FAIL + INVALID_ID_INFORMATION;
+		return STF_FAIL_v1N + v1N_INVALID_ID_INFORMATION;
 	}
 
-	passert(c == st->st_connection); /* no switch */
+	passert(c == ike->sa.st_connection); /* no switch */
 
-	st->st_try = 0;                                 /* Not our job to try again from start */
-	st->st_policy = c->policy & ~POLICY_IPSEC_MASK; /* only as accurate as connection */
+	ike->sa.st_try = 0;                                 /* Not our job to try again from start */
+	ike->sa.st_policy &= ~POLICY_IPSEC_MASK; /* only as accurate as connection */
 
-	binlog_refresh_state(st);
+	binlog_refresh_state(&ike->sa);
 
 	{
 		address_buf b;
 		connection_buf cib;
-		log_state(RC_LOG, st,
-			  "responding to Aggressive Mode, state #%lu, connection "PRI_CONNECTION" from %s",
-			  st->st_serialno,
-			  pri_connection(st->st_connection, &cib),
-			  str_address_sensitive(&c->spd.that.host_addr, &b));
+		llog_sa(RC_LOG, ike,
+			"responding to Aggressive Mode, state #%lu, connection "PRI_CONNECTION" from %s",
+			ike->sa.st_serialno,
+			pri_connection(c, &cib),
+			str_address_sensitive(&c->remote->host.addr, &b));
 	}
 
-	merge_quirks(st, md);
+	merge_quirks(&ike->sa, md);
 
-	set_nat_traversal(st, md);
+	set_nat_traversal(&ike->sa, md);
 
 	/* save initiator SA for HASH */
 
@@ -223,8 +242,8 @@ stf_status aggr_inI1_outR1(struct state *unused_st UNUSED,
 	 * This routine creates *st itself so how would this field
 	 * be already filled-in.
 	 */
-	pexpect(st->st_p1isa.ptr == NULL);
-	st->st_p1isa = clone_pbs_in_as_chunk(&sa_pd->pbs, "sa in aggr_inI1_outR1()");
+	pexpect(ike->sa.st_p1isa.ptr == NULL);
+	ike->sa.st_p1isa = clone_pbs_in_as_chunk(&sa_pd->pbs, "sa in aggr_inI1_outR1()");
 
 	/*
 	 * parse_isakmp_sa picks the right group, which we need to know
@@ -235,22 +254,22 @@ stf_status aggr_inI1_outR1(struct state *unused_st UNUSED,
 	{
 		pb_stream sabs = sa_pd->pbs;
 
-		RETURN_STF_FAILURE(parse_isakmp_sa_body(&sabs,
-							&sa_pd->payload.sa,
-							NULL, false, st));
+		RETURN_STF_FAIL_v1NURE(parse_isakmp_sa_body(&sabs,
+							    &sa_pd->payload.sa,
+							    NULL, false, &ike->sa));
 	}
 
 	/* KE in */
-	if (!unpack_KE(&st->st_gi, "Gi", st->st_oakley.ta_dh,
-		       md->chain[ISAKMP_NEXT_KE], st->st_logger)) {
-		return STF_FAIL + INVALID_KEY_INFORMATION;
+	if (!unpack_KE(&ike->sa.st_gi, "Gi", ike->sa.st_oakley.ta_dh,
+		       md->chain[ISAKMP_NEXT_KE], ike->sa.st_logger)) {
+		return STF_FAIL_v1N + v1N_INVALID_KEY_INFORMATION;
 	}
 
 	/* Ni in */
-	RETURN_STF_FAILURE(accept_v1_nonce(st->st_logger, md, &st->st_ni, "Ni"));
+	RETURN_STF_FAIL_v1NURE(accept_v1_nonce(ike->sa.st_logger, md, &ike->sa.st_ni, "Ni"));
 
 	/* calculate KE and Nonce */
-	submit_ke_and_nonce(st, st->st_oakley.ta_dh,
+	submit_ke_and_nonce(&ike->sa, ike->sa.st_oakley.ta_dh,
 			    aggr_inI1_outR1_continue1,
 			    "outI2 KE");
 	return STF_SUSPEND;
@@ -265,14 +284,14 @@ static stf_status aggr_inI1_outR1_continue2(struct state *st,
 
 	const struct connection *c = st->st_connection;
 	struct payload_digest *const sa_pd = md->chain[ISAKMP_NEXT_SA];
-	const struct cert *mycert = c->local->host.cert.nss_cert != NULL ? &c->local->host.cert : NULL;
+	const struct cert *mycert = c->local->config->host.cert.nss_cert != NULL ? &c->local->config->host.cert : NULL;
 
 	/* parse_isakmp_sa also spits out a winning SA into our reply,
 	 * so we have to build our reply_stream and emit HDR before calling it.
 	 */
 
 	if (st->st_dh_shared_secret == NULL) {
-		return STF_FAIL + INVALID_KEY_INFORMATION;
+		return STF_FAIL_v1N + v1N_INVALID_KEY_INFORMATION;
 	}
 	calc_v1_skeyid_and_iv(st);
 
@@ -289,9 +308,9 @@ static stf_status aggr_inI1_outR1_continue2(struct state *st,
 	 */
 	bool send_cert = (st->st_oakley.auth == OAKLEY_RSA_SIG &&
 			  mycert != NULL &&
-			  ((c->local->host.sendcert == CERT_SENDIFASKED &&
+			  ((c->local->config->host.sendcert == CERT_SENDIFASKED &&
 			    st->hidden_variables.st_v1_got_certrequest) ||
-			   c->local->host.sendcert == CERT_ALWAYSSEND));
+			   c->local->config->host.sendcert == CERT_ALWAYSSEND));
 
 	bool send_authcerts = (send_cert && c->send_ca != CA_SEND_NONE);
 
@@ -312,12 +331,12 @@ static stf_status aggr_inI1_outR1_continue2(struct state *st,
 	}
 
 	doi_log_cert_thinking(st->st_oakley.auth, cert_ike_type(mycert),
-			      c->local->host.sendcert,
+			      c->local->config->host.sendcert,
 			      st->hidden_variables.st_v1_got_certrequest,
 			      send_cert, send_authcerts);
 
 	/* send certificate request, if we don't have a preloaded RSA public key */
-	bool send_cr = send_cert && !has_preloaded_public_key(st);
+	bool send_cr = send_cert && !remote_has_preloaded_pubkey(st);
 
 	dbg(" I am %ssending a certificate request",
 	    send_cr ? "" : "not ");
@@ -362,11 +381,12 @@ static stf_status aggr_inI1_outR1_continue2(struct state *st,
 		}
 
 		/* SA body in and out */
-		notification_t rn = parse_isakmp_sa_body(&sa_pd->pbs,
-			&sa_pd->payload.sa, &r_sa_pbs, false, st);
-		if (rn != NOTHING_WRONG) {
+		v1_notification_t rn = parse_isakmp_sa_body(&sa_pd->pbs,
+							    &sa_pd->payload.sa,
+							    &r_sa_pbs, false, st);
+		if (rn != v1N_NOTHING_WRONG) {
 			free_auth_chain(auth_chain, chain_len);
-			return STF_FAIL + rn;
+			return STF_FAIL_v1N + rn;
 		}
 	}
 
@@ -431,7 +451,7 @@ static stf_status aggr_inI1_outR1_continue2(struct state *st,
 	/* CERTREQ out */
 	if (send_cr) {
 		log_state(RC_LOG, st, "I am sending a certificate request");
-		if (!ikev1_build_and_ship_CR(cert_ike_type(mycert), c->remote->host.ca, &rbody))
+		if (!ikev1_build_and_ship_CR(cert_ike_type(mycert), c->remote->config->host.ca, &rbody))
 			return STF_INTERNAL_ERROR;
 	}
 
@@ -455,7 +475,7 @@ static stf_status aggr_inI1_outR1_continue2(struct state *st,
 								     st->st_logger);
 			if (sig.len == 0) {
 				/* already logged */
-				return STF_FAIL + AUTHENTICATION_FAILED;
+				return STF_FAIL_v1N + v1N_AUTHENTICATION_FAILED;
 			}
 
 			if (!ikev1_out_generic_raw(&isakmp_signature_desc,
@@ -466,12 +486,12 @@ static stf_status aggr_inI1_outR1_continue2(struct state *st,
 	}
 
 	/* send Vendor IDs */
-	if (!out_vid_set(&rbody, c))
+	if (!out_v1VID_set(&rbody, c))
 		return STF_INTERNAL_ERROR;
 
 	if (st->hidden_variables.st_nat_traversal != LEMPTY) {
 		/* as Responder, send best NAT VID we received */
-		if (!out_vid(&rbody, md->quirks.qnat_traversal_vid))
+		if (!out_v1VID(&rbody, md->quirks.qnat_traversal_vid))
 			return STF_INTERNAL_ERROR;
 
 		/* send two ISAKMP_NEXT_NATD_RFC* hash payloads to support NAT */
@@ -526,10 +546,10 @@ stf_status aggr_inR1_outI2(struct state *st, struct msg_digest *md)
 		endpoint_buf b;
 		log_state(RC_LOG_SERIOUS, st,
 			  "initial Aggressive Mode packet claiming to be from %s on %s but no connection has been authorized",
-			  str_id(&st->st_connection->spd.that.id, &buf),
+			  str_id(&st->st_connection->remote->host.id, &buf),
 			  str_endpoint(&md->sender, &b));
 		/* XXX notification is in order! */
-		return STF_FAIL + INVALID_ID_INFORMATION;
+		return STF_FAIL_v1N + v1N_INVALID_ID_INFORMATION;
 	}
 
 	passert(c == st->st_connection); /* no switch */
@@ -537,12 +557,12 @@ stf_status aggr_inR1_outI2(struct state *st, struct msg_digest *md)
 	/* verify echoed SA */
 	{
 		struct payload_digest *const sapd = md->chain[ISAKMP_NEXT_SA];
-		notification_t r = \
+		v1_notification_t r =
 			parse_isakmp_sa_body(&sapd->pbs, &sapd->payload.sa,
 					     NULL, true, st);
 
-		if (r != NOTHING_WRONG)
-			return STF_FAIL + r;
+		if (r != v1N_NOTHING_WRONG)
+			return STF_FAIL_v1N + r;
 	}
 
 	merge_quirks(st, md);
@@ -552,11 +572,11 @@ stf_status aggr_inR1_outI2(struct state *st, struct msg_digest *md)
 	/* KE in */
 	if (!unpack_KE(&st->st_gr, "Gr", st->st_oakley.ta_dh,
 		       md->chain[ISAKMP_NEXT_KE], st->st_logger)) {
-		return STF_FAIL + INVALID_KEY_INFORMATION;
+		return STF_FAIL_v1N + v1N_INVALID_KEY_INFORMATION;
 	}
 
 	/* Ni in */
-	RETURN_STF_FAILURE(accept_v1_nonce(st->st_logger, md, &st->st_nr, "Nr"));
+	RETURN_STF_FAIL_v1NURE(accept_v1_nonce(st->st_logger, md, &st->st_nr, "Nr"));
 
 	/* moved the following up as we need Rcookie for hash, skeyids */
 	/* Reinsert the state, using the responder cookie we just received */
@@ -582,7 +602,7 @@ static stf_status aggr_inR1_outI2_crypto_continue(struct state *st,
 	passert(md->v1_st == st);
 
 	if (st->st_dh_shared_secret == NULL) {
-		return STF_FAIL + INVALID_KEY_INFORMATION;
+		return STF_FAIL_v1N + v1N_INVALID_KEY_INFORMATION;
 	}
 	calc_v1_skeyid_and_iv(st);
 
@@ -593,7 +613,7 @@ static stf_status aggr_inR1_outI2_crypto_continue(struct state *st,
 		return r;
 	}
 
-	const struct cert *mycert = c->local->host.cert.nss_cert != NULL ? &c->local->host.cert : NULL;
+	const struct cert *mycert = c->local->config->host.cert.nss_cert != NULL ? &c->local->config->host.cert : NULL;
 
 	enum next_payload_types_ikev1 auth_payload =
 		st->st_oakley.auth == OAKLEY_PRESHARED_KEY ?
@@ -612,9 +632,9 @@ static stf_status aggr_inR1_outI2_crypto_continue(struct state *st,
 	 */
 	bool send_cert = (st->st_oakley.auth == OAKLEY_RSA_SIG &&
 			  mycert != NULL &&
-			  ((c->local->host.sendcert == CERT_SENDIFASKED &&
+			  ((c->local->config->host.sendcert == CERT_SENDIFASKED &&
 			    st->hidden_variables.st_v1_got_certrequest) ||
-			   c->local->host.sendcert == CERT_ALWAYSSEND));
+			   c->local->config->host.sendcert == CERT_ALWAYSSEND));
 
 	bool send_authcerts = (send_cert && c->send_ca != CA_SEND_NONE);
 
@@ -635,7 +655,7 @@ static stf_status aggr_inR1_outI2_crypto_continue(struct state *st,
 	}
 
 	doi_log_cert_thinking(st->st_oakley.auth, cert_ike_type(mycert),
-			      c->local->host.sendcert,
+			      c->local->config->host.sendcert,
 			      st->hidden_variables.st_v1_got_certrequest,
 			      send_cert, send_authcerts);
 
@@ -734,7 +754,7 @@ static stf_status aggr_inR1_outI2_crypto_continue(struct state *st,
 								     st->st_logger);
 			if (sig.len == 0) {
 				/* already logged */
-				return STF_FAIL + AUTHENTICATION_FAILED;
+				return STF_FAIL_v1N + v1N_AUTHENTICATION_FAILED;
 			}
 
 			if (!ikev1_out_generic_raw(&isakmp_signature_desc,
@@ -753,7 +773,7 @@ static stf_status aggr_inR1_outI2_crypto_continue(struct state *st,
 	/* It seems as per Cisco implementation, XAUTH and MODECFG
 	 * are not supposed to be performed again during rekey
 	 */
-	if (c->newest_ike_sa != SOS_NOBODY && c->spd.this.host->config->xauth.client &&
+	if (c->newest_ike_sa != SOS_NOBODY && c->local->config->host.xauth.client &&
 	    c->remotepeertype == CISCO) {
 		dbg("skipping XAUTH for rekey for Cisco Peer compatibility.");
 		st->hidden_variables.st_xauth_client_done = true;
@@ -766,7 +786,7 @@ static stf_status aggr_inR1_outI2_crypto_continue(struct state *st,
 		}
 	}
 
-	if (c->newest_ike_sa != SOS_NOBODY && c->spd.this.host->config->xauth.client &&
+	if (c->newest_ike_sa != SOS_NOBODY && c->local->config->host.xauth.client &&
 	    c->remotepeertype == CISCO) {
 		dbg("this seems to be rekey, and XAUTH is not supposed to be done again");
 		st->hidden_variables.st_xauth_client_done = true;
@@ -841,7 +861,7 @@ stf_status aggr_inI2(struct state *st, struct msg_digest *md)
 					 &id_pd.payload, sizeof(id_pd.payload), &id_pd.pbs);
 		if (d != NULL) {
 			llog_diag(RC_LOG, st->st_logger, &d, "%s", "");
-			return STF_FAIL + PAYLOAD_MALFORMED;
+			return STF_FAIL_v1N + v1N_PAYLOAD_MALFORMED;
 		}
 	}
 
@@ -868,7 +888,7 @@ stf_status aggr_inI2(struct state *st, struct msg_digest *md)
 	if (st->st_remote_certs.verified == NULL) {
 		if (!v1_decode_certs(md)) {
 			log_state(RC_LOG, st, "X509: CERT payload bogus or revoked");
-			return STF_FAIL + INVALID_ID_INFORMATION;
+			return STF_FAIL_v1N + v1N_INVALID_ID_INFORMATION;
 		}
 		new_certs_to_verify = (st->st_remote_certs.verified != NULL);
 	}
@@ -884,7 +904,7 @@ stf_status aggr_inI2(struct state *st, struct msg_digest *md)
 		diag_t d = update_peer_id_certs(pexpect_ike_sa(st));
 		if (d != NULL) {
 			llog_diag(RC_LOG_SERIOUS, st->st_logger, &d, "%s", "");
-			return STF_FAIL + INVALID_ID_INFORMATION;
+			return STF_FAIL_v1N + v1N_INVALID_ID_INFORMATION;
 		}
 	}
 
@@ -906,7 +926,7 @@ stf_status aggr_inI2(struct state *st, struct msg_digest *md)
 	 * are not supposed to be performed again during rekey
 	 */
 	if (c->newest_ike_sa != SOS_NOBODY &&
-	    st->st_connection->spd.this.host->config->xauth.client &&
+	    st->st_connection->local->config->host.xauth.client &&
 	    st->st_connection->remotepeertype == CISCO) {
 		dbg("skipping XAUTH for rekey for Cisco Peer compatibility.");
 		st->hidden_variables.st_xauth_client_done = true;
@@ -920,7 +940,7 @@ stf_status aggr_inI2(struct state *st, struct msg_digest *md)
 	}
 
 	if (c->newest_ike_sa != SOS_NOBODY &&
-	    st->st_connection->spd.this.host->config->xauth.client &&
+	    st->st_connection->local->config->host.xauth.client &&
 	    st->st_connection->remotepeertype == CISCO) {
 		dbg("this seems to be rekey, and XAUTH is not supposed to be done again");
 		st->hidden_variables.st_xauth_client_done = true;
@@ -981,25 +1001,24 @@ void aggr_outI1(struct fd *whack_sock,
 {
 	/* set up new state */
 	struct ike_sa *ike = new_v1_istate(c, whack_sock);
-	struct state *st = &ike->sa;
-	statetime_t start = statetime_backdate(st, inception);
-	change_state(st, STATE_AGGR_I1);
-	initialize_new_state(st, policy, try);
+	statetime_t start = statetime_backdate(&ike->sa, inception);
+	change_v1_state(&ike->sa, STATE_AGGR_I1);
+	initialize_new_state(&ike->sa, policy, try);
 
-	if (LIN(POLICY_PSK, c->policy) && LIN(POLICY_AGGRESSIVE, c->policy)) {
-		log_state(RC_LOG_SERIOUS, st,
-			  "IKEv1 Aggressive Mode with PSK is vulnerable to dictionary attacks and is cracked on large scale by TLA's");
+	if (c->local->config->host.auth == AUTH_PSK && LIN(POLICY_AGGRESSIVE, c->policy)) {
+		llog_sa(RC_LOG_SERIOUS, ike,
+			"IKEv1 Aggressive Mode with PSK is vulnerable to dictionary attacks and is cracked on large scale by TLA's");
 	}
 
-	if (!init_aggr_st_oakley(st, policy)) {
+	if (!init_aggr_st_oakley(ike)) {
 		/*
 		 * This is only the case if NO IKE proposal was specified in the
 		 * configuration file.  It's not the case if there were multiple
 		 * configurations, even conflicting multiple DH groups.  So this
 		 * should tell the user to add a proper proposal policy
 		 */
-		log_state(RC_AGGRALGO, st,
-			  "no IKE proposal policy specified in config!  Cannot initiate aggressive mode.  A policy must be specified in the configuration and should contain at most one DH group (mod1024, mod1536, mod2048).  Only the first DH group will be honored.");
+		llog_sa(RC_AGGRALGO, ike,
+			"no IKE proposal policy specified in config!  Cannot initiate aggressive mode.  A policy must be specified in the configuration and should contain at most one DH group (mod1024, mod1536, mod2048).  Only the first DH group will be honored.");
 		return;
 	}
 
@@ -1009,18 +1028,18 @@ void aggr_outI1(struct fd *whack_sock,
 			       sec_label, true /*part of initiate*/);
 
 	if (predecessor == NULL) {
-		log_state(RC_LOG, st, "initiating IKEv1 Aggressive Mode connection");
+		llog_sa(RC_LOG, ike, "initiating IKEv1 Aggressive Mode connection");
 	} else {
-		update_pending(pexpect_ike_sa(predecessor), pexpect_ike_sa(st));
-		log_state(RC_LOG, st,
+		update_pending(pexpect_ike_sa(predecessor), ike);
+		llog_sa(RC_LOG, ike,
 			"initiating IKEv1 Aggressive Mode connection #%lu to replace #%lu",
-			st->st_serialno, predecessor->st_serialno);
+			ike->sa.st_serialno, predecessor->st_serialno);
 	}
 
 	/*
 	 * Calculate KE and Nonce.
 	 */
-	submit_ke_and_nonce(st, st->st_oakley.ta_dh,
+	submit_ke_and_nonce(&ike->sa, ike->sa.st_oakley.ta_dh,
 			    aggr_outI1_continue,
 			    "aggr_outI1 KE + nonce");
 	statetime_stop(&start, "%s()", __func__);
@@ -1053,11 +1072,11 @@ static stf_status aggr_outI1_continue_tail(struct state *st,
 {
 	passert(unused_md == NULL); /* no packet */
 	struct connection *c = st->st_connection;
-	const struct cert *mycert = c->local->host.cert.nss_cert != NULL ? &c->local->host.cert : NULL;
+	const struct cert *mycert = c->local->config->host.cert.nss_cert != NULL ? &c->local->config->host.cert : NULL;
 	bool send_cr = (mycert != NULL &&
-			!has_preloaded_public_key(st) &&
-			(c->local->host.sendcert == CERT_SENDIFASKED ||
-			 c->local->host.sendcert == CERT_ALWAYSSEND));
+			!remote_has_preloaded_pubkey(st) &&
+			(c->local->config->host.sendcert == CERT_SENDIFASKED ||
+			 c->local->config->host.sendcert == CERT_ALWAYSSEND));
 
 	dbg("aggr_outI1_tail for #%lu", st->st_serialno);
 
@@ -1086,7 +1105,7 @@ static stf_status aggr_outI1_continue_tail(struct state *st,
 		uint8_t *sa_start = rbody.cur;
 
 		if (!ikev1_out_sa(&rbody,
-				  IKEv1_oakley_am_sadb(st->st_policy, c),
+				  IKEv1_oakley_aggr_mode_db_sa(c),
 				  st, true, true)) {
 			return STF_INTERNAL_ERROR;
 		}
@@ -1122,12 +1141,12 @@ static stf_status aggr_outI1_continue_tail(struct state *st,
 	/* CERTREQ out */
 	if (send_cr) {
 		log_state(RC_LOG, st, "I am sending a certificate request");
-		if (!ikev1_build_and_ship_CR(cert_ike_type(mycert), c->remote->host.ca, &rbody))
+		if (!ikev1_build_and_ship_CR(cert_ike_type(mycert), c->remote->config->host.ca, &rbody))
 			return STF_INTERNAL_ERROR;
 	}
 
 	/* send Vendor IDs */
-	if (!out_vid_set(&rbody, c))
+	if (!out_v1VID_set(&rbody, c))
 		return STF_INTERNAL_ERROR;
 
 	/* as Initiator, spray NAT VIDs */

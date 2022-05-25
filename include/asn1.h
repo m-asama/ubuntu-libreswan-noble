@@ -1,9 +1,11 @@
-/* Simple ASN.1 parser
+/* Simple ASN.1 parser, for libreswan
+ *
  * Copyright (C) 2000-2004 Andreas Steffen, Zuercher Hochschule Winterthur
  * Copyright (C) 2005 Michael Richardson <mcr@marajade.sandelman.ca>
  * Copyright (C) 2009 Paul Wouters <paul@xelerance.com>
  * Copyright (C) 2013 D. Hugh Redelmeier <hugh@mimosa.com>
  * Copyright (C) 2013 Paul Wouters <pwouters@redhat.com>
+ * Copyright (C) 2022 Andrew Cagney
  *
  * This program is free software; you can redistribute it and/or modify it
  * under the terms of the GNU General Public License as published by the
@@ -16,6 +18,9 @@
  * for more details.
  *
  */
+
+#ifndef ASN1_H
+#define ASN1_H
 
 #include "realtime.h"
 #include "chunk.h"
@@ -69,12 +74,26 @@ enum asn1_type {
 	ASN1_CONTEXT_C_5 =          0xA5
 };
 
-#define ASN1_INVALID_LENGTH     (~(size_t) 0)   /* largest size_t */
-
-#define ASN1_MAX_LEN_LEN    4                   /* no coded length takes more than 4 bytes. */
-
-extern int known_oid(chunk_t object);
-extern size_t asn1_length(chunk_t *blob);
 extern void code_asn1_length(size_t length, chunk_t *code);
-extern bool is_printablestring(chunk_t str);
-extern bool is_asn1(chunk_t blob);
+
+bool is_asn1_printablestring(shunk_t str);
+
+typedef shunk_t asn1_t;
+#define ASN1(CHUNK)							\
+	({								\
+		chunk_t h_ = CHUNK; /* type assertion */		\
+		asn1_t asn1_ = { .ptr = h_.ptr, .len = h_.len, };	\
+		asn1_;							\
+	})
+
+int known_oid(asn1_t object);
+
+err_t asn1_ok(asn1_t blob);
+
+err_t unwrap_asn1_type(asn1_t *cursor, enum asn1_type *ty);
+err_t unwrap_asn1_length(asn1_t *cursor, size_t *length);
+err_t unwrap_asn1_value(asn1_t *cursor, size_t length, asn1_t *value);
+/* type-length-value https://en.wikipedia.org/wiki/Type%E2%80%93length%E2%80%93value */
+err_t unwrap_asn1_tlv(asn1_t *cursor, enum asn1_type ty, asn1_t *contents);
+
+#endif

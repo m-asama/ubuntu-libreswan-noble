@@ -55,7 +55,7 @@
 #include "fetch.h"
 #include "ipsecconf/confread.h"
 #include "crypto.h"
-#include "vendor.h"
+#include "vendorid.h"
 #include "enum_names.h"
 #include "virtual_ip.h"
 #include "state_db.h"		/* for init_state_db() */
@@ -70,7 +70,8 @@
 #include "ikev2.h"		/* for init_ikev2() */
 #include "crypt_symkey.h"	/* for init_crypt_symkey() */
 #include "crl_queue.h"		/* for free_crl_queue() */
-#include "iface.h"
+#include "pending.h"		/* for init_pending() */
+#include "iface.h"		/* for use_interface() */
 #include "server_pool.h"
 
 #ifndef IPSECDIR
@@ -105,7 +106,6 @@ bool in_main_thread(void)
 }
 
 static char *rundir = NULL;
-char *pluto_listen = NULL;
 static bool fork_desired = USE_FORK || USE_DAEMON;
 static bool selftest_only = false;
 
@@ -162,6 +162,9 @@ static const char compile_time_interop_options[] = ""
 #endif
 #ifdef KERNEL_BSDKAME
 	" BSDKAME"
+#endif
+#ifdef KERNEL_PFKEYV2
+	" PFKEYV2"
 #endif
 #ifdef KERNEL_XFRM
 	" XFRM"
@@ -498,8 +501,15 @@ static const struct option long_opts[] = {
 	{ "crlcheckinterval\0", required_argument, NULL, 'x' },
 	{ "uniqueids\0", no_argument, NULL, 'u' },
 	{ "no-dnssec\0", no_argument, NULL, 'R' },
-	{ "use-xfrm\0", no_argument, NULL, 'K' },
+#ifdef KERNEL_BSDKAME
 	{ "use-bsdkame\0",   no_argument, NULL, 'F' },
+#endif
+#ifdef KERNEL_PFKEYV2
+	{ "use-pfkeyv2\0",   no_argument, NULL, 'P' },
+#endif
+#ifdef KERNEL_XFRM
+	{ "use-xfrm\0", no_argument, NULL, 'K' },
+#endif
 	{ "interface\0<ifname|ifaddr>", required_argument, NULL, 'i' },
 	{ "curl-iface\0<ifname|ifaddr>", required_argument, NULL, 'Z' },
 	{ "curl-timeout\0<secs>", required_argument, NULL, 'I' },
@@ -599,11 +609,11 @@ static void usage(FILE *stream)
 		case '!':
 			/* ignore these entries */
 			break;
-		case '^':
-			force_nl = true;
-			meta++;	/* eat ^ */
-			/* FALL THROUGH */
 		default:
+			if (*meta == '^') {
+				force_nl = true;
+				meta++;	/* eat ^ */
+			}
 			if (*meta == '\0')
 				snprintf(chunk, sizeof(chunk),  "[--%s]", nm);
 			else
@@ -761,7 +771,7 @@ int main(int argc, char **argv)
 			 * Long option already handled by getopt_long.
 			 * Not currently used since we always set flag to NULL.
 			 */
-			passert_fail(logger, HERE, "unexpected 0 returned by getopt_long()");
+			llog_passert(logger, HERE, "unexpected 0 returned by getopt_long()");
 
 		case ':':	/* diagnostic already printed by getopt_long */
 		case '?':	/* diagnostic already printed by getopt_long */
@@ -927,6 +937,14 @@ int main(int argc, char **argv)
 			kernel_ops = &bsdkame_kernel_ops;
 #else
 			llog(RC_LOG, logger, "--use-bsdkame not supported");
+#endif
+			continue;
+
+		case 'P':	/* --use-pfkeyv2 */
+#ifdef KERNEL_PFKEYV2
+			kernel_ops = &pfkeyv2_kernel_ops;
+#else
+			llog(RC_LOG, logger, "--use-pfkeyv2 not supported");
 #endif
 			continue;
 
@@ -1219,7 +1237,7 @@ int main(int argc, char **argv)
 
 			crl_strict = cfg->setup.options[KBF_CRL_STRICT];
 
-			pluto_shunt_lifetime = deltatime(cfg->setup.options[KBF_SHUNTLIFETIME]);
+			pluto_shunt_lifetime = deltatime_ms(cfg->setup.options[KBF_SHUNTLIFETIME_MS]);
 
 			ocsp_enable = cfg->setup.options[KBF_OCSP_ENABLE];
 			ocsp_strict = cfg->setup.options[KBF_OCSP_STRICT];
@@ -1227,8 +1245,8 @@ int main(int argc, char **argv)
 			ocsp_method = cfg->setup.options[KBF_OCSP_METHOD];
 			ocsp_post = (ocsp_method == OCSP_METHOD_POST);
 			ocsp_cache_size = cfg->setup.options[KBF_OCSP_CACHE_SIZE];
-			ocsp_cache_min_age = cfg->setup.options[KBF_OCSP_CACHE_MIN];
-			ocsp_cache_max_age = cfg->setup.options[KBF_OCSP_CACHE_MAX];
+			ocsp_cache_min_age = cfg->setup.options[KBF_OCSP_CACHE_MIN_AGE_MS] / 1000;
+			ocsp_cache_max_age = cfg->setup.options[KBF_OCSP_CACHE_MAX_AGE_MS] / 1000;
 
 			set_cfg_string(&ocsp_uri,
 				       cfg->setup.strings[KSF_OCSP_URI]);
@@ -1248,7 +1266,7 @@ int main(int argc, char **argv)
 				llog(RC_LOG, logger, "unknown argument for global-redirect option");
 			}
 
-			crl_check_interval = deltatime(cfg->setup.options[KBF_CRL_CHECKINTERVAL]);
+			crl_check_interval = deltatime_ms(cfg->setup.options[KBF_CRL_CHECKINTERVAL_MS]);
 			uniqueIDs = cfg->setup.options[KBF_UNIQUEIDS];
 #ifdef USE_DNSSEC
 			do_dnssec = cfg->setup.options[KBF_DO_DNSSEC];
@@ -1303,8 +1321,8 @@ int main(int argc, char **argv)
 						       "curl-iface= via --config");
 			}
 
-			if (cfg->setup.options[KBF_CURLTIMEOUT])
-				curl_timeout = cfg->setup.options[KBF_CURLTIMEOUT];
+			if (cfg->setup.options[KBF_CURLTIMEOUT_MS])
+				curl_timeout = cfg->setup.options[KBF_CURLTIMEOUT_MS] / 1000;
 
 			if (cfg->setup.strings[KSF_DUMPDIR]) {
 				pfree(coredir);
@@ -1344,37 +1362,26 @@ int main(int argc, char **argv)
 			cur_debugging = cfg->setup.options[KBF_PLUTODEBUG];
 
 			char *protostack = cfg->setup.strings[KSF_PROTOSTACK];
-			passert(kernel_ops != NULL); /*default*/
+			passert(kernel_ops == kernel_stacks[0]); /*default*/
 
 			if (protostack != NULL && protostack[0] != '\0') {
-				if (streq(protostack, "auto") ||
-				    streq(protostack, "native") ||
-				    streq(protostack, "nokernel")) {
-					kernel_ops = kernel_stacks[0];
-					llog(RC_LOG, logger, "the option protostack=%s is obsoleted, falling back to protostack=%s",
-						    protostack, kernel_ops->kern_name);
-				} else {
-					kernel_ops = NULL;
-					for (const struct kernel_ops *const *stack = kernel_stacks;
-					     *stack != NULL; stack++) {
-						const struct kernel_ops *ops = *stack;
-						if (strcaseeq(ops->kern_name, protostack)) {
+				kernel_ops = NULL;
+				for (const struct kernel_ops *const *stack = kernel_stacks;
+				     *stack != NULL; stack++) {
+					const struct kernel_ops *ops = *stack;
+					for (const char **name =ops->protostack_names;
+					     *name != NULL; name++) {
+						if (strcaseeq((*name), protostack)) {
 							kernel_ops = ops;
 							break;
 						}
-						for (const char **alias =ops->aliases;
-						     *alias != NULL; alias++) {
-							if (strcaseeq((*alias), protostack)) {
-								kernel_ops = ops;
-								break;
-							}
-						}
 					}
-					if (kernel_ops == NULL) {
-						kernel_ops = kernel_stacks[0];
-						llog(RC_LOG, logger, "protostack=%s ignored, using default protostack=%s",
-						     protostack, kernel_ops->kern_name);
-					}
+				}
+				if (kernel_ops == NULL) {
+					kernel_ops = kernel_stacks[0];
+					llog(RC_LOG, logger,
+					     "protostack=%s ignored, using protostack=%s",
+					     protostack, kernel_ops->protostack_names[0]);
 				}
 			}
 
@@ -1761,6 +1768,7 @@ int main(int argc, char **argv)
 	init_nat_traversal_timer(keep_alive, logger);
 	init_revival_timer();
 	init_connections_timer();
+	init_pending();
 
 	init_virtual_ip(virtual_private, logger);
 
@@ -1769,6 +1777,8 @@ int main(int argc, char **argv)
 	init_secret_timer(logger);
 	init_ike_alg(logger);
 	test_ike_alg(logger);
+
+	init_vendorid(logger);
 
 	if (selftest_only) {
 		/*
@@ -1783,7 +1793,6 @@ int main(int argc, char **argv)
 
 	start_server_helpers(nhelpers, logger);
 	init_kernel(logger);
-	init_vendorid(logger);
 #if defined(LIBCURL) || defined(LIBLDAP)
 	start_crl_fetch_helper(logger);
 #endif

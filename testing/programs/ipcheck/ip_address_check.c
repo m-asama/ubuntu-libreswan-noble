@@ -65,21 +65,6 @@ static void check_ttoaddress_num(void)
 		{ LN, 4, "127.0.65536", NULL, },
 		{ LN, 4, "127.0.0.256", NULL, },
 
-		/* suppress leading zeros - 01 vs 1 */
-		{ LN, 6, "0001:0012:0003:0014:0005:0016:0007:0018", "1:12:3:14:5:16:7:18", },
-		/* drop leading 0:0: */
-		{ LN, 6, "0:0:3:4:5:6:7:8", "::3:4:5:6:7:8", },
-		/* drop middle 0:...:0 */
-		{ LN, 6, "1:2:0:0:0:0:7:8", "1:2::7:8", },
-		/* drop trailing :0..:0 */
-		{ LN, 6, "1:2:3:4:5:0:0:0", "1:2:3:4:5::", },
-		/* drop first 0:..:0 */
-		{ LN, 6, "1:2:0:0:5:6:0:0", "1:2::5:6:0:0", },
-		/* drop logest 0:..:0 */
-		{ LN, 6, "0:0:3:0:0:0:7:8", "0:0:3::7:8", },
-		/* need two 0 */
-		{ LN, 6, "0:2:0:4:0:6:0:8", "0:2:0:4:0:6:0:8", },
-
 		/* hex/octal */
 		{ LN, 4, "0x01.0x02.0x03.0x04", "1.2.3.4", },
 		{ LN, 4, "0001.0002.0003.0004", "1.2.3.4", },
@@ -95,6 +80,52 @@ static void check_ttoaddress_num(void)
 		{ LN, 4, "0008.2.3.4", NULL, },
 		{ LN, 4, "0x0g.2.3.4", NULL, },
 
+		/* good :: */
+
+		/* suppress leading zeros - 01 vs 1 */
+		{ LN, 6, "0001:0012:0003:0014:0005:0016:0007:0018", "1:12:3:14:5:16:7:18", },
+		/* drop leading 0:0: */
+		{ LN, 6, "::3:4:5:6:7:8", "::3:4:5:6:7:8", },
+		{ LN, 6, "0:0:3:4:5:6:7:8", "::3:4:5:6:7:8", },
+		/* drop middle 0:...:0 */
+		{ LN, 6, "1:2::7:8", "1:2::7:8", },
+		{ LN, 6, "1:2:0:0:0:0:7:8", "1:2::7:8", },
+		/* drop trailing :0..:0 */
+		{ LN, 6, "1:2:3:4:5::", "1:2:3:4:5::", },
+		{ LN, 6, "1:2:3:4:5:0:0:0", "1:2:3:4:5::", },
+		/* drop first 0:..:0 */
+		{ LN, 6, "1:2::5:6:0:0", "1:2::5:6:0:0", },
+		{ LN, 6, "1:2:0:0:5:6:0:0", "1:2::5:6:0:0", },
+		/* drop logest 0:..:0 */
+		{ LN, 6, "0:0:3::7:8", "0:0:3::7:8", },
+		{ LN, 6, "0:0:3:0:0:0:7:8", "0:0:3::7:8", },
+		/* need two 0 */
+		{ LN, 6, "0:2:0:4:0:6:0:8", "0:2:0:4:0:6:0:8", },
+
+		/* bad: ::: */
+		{ LN, 6, ":::", NULL, },
+		{ LN, 6, "::::", NULL, },
+		{ LN, 6, "1:::", NULL, },
+		{ LN, 6, ":::1", NULL, },
+		{ LN, 6, "1:::1", NULL, },
+
+		/* bad: ::..:: */
+		{ LN, 6, "::1::", NULL, },
+		{ LN, 6, "1::1::", NULL, },
+		{ LN, 6, "::1::1", NULL, },
+		{ LN, 6, "1::1::1", NULL, },
+
+		/* bad: too short / too long */
+		{ LN, 6, "1:2:3:4:5:6:7", NULL, },
+		{ LN, 6, "1:2:3:4:5:6:7:8:9", NULL, },
+
+		/* bad: leading/trailing : */
+		{ LN, 6, "1:2:3:4:5:6:7:", NULL, },
+		{ LN, 6, "1:2:3:4:5:6:7:8:", NULL, },
+		{ LN, 6, ":2:3:4:5:6:7:8", NULL, },
+		{ LN, 6, ":1:2:3:4:5:6:7:8", NULL, },
+		{ LN, 6, ":2:3:4:5:6:7:", NULL, },
+		{ LN, 6, ":1:2:3:4:5:6:7:8:", NULL, },
 	};
 
 	err_t err;
@@ -367,14 +398,13 @@ static void check_address_is(void)
 		int family;
 		const char *in;
 		bool is_unset;
-		bool is_any;
 		bool is_specified;
 		bool is_loopback;
 	} tests[] = {
 		{ LN, 0, "<invalid>",		.is_unset = true, },
-		{ LN, 4, "0.0.0.0",			.is_any = true, },
-		{ LN, 6, "::",			.is_any = true, },
-		{ LN, 4, "1.2.3.4",			.is_specified = true, },
+		{ LN, 4, "0.0.0.0",		.is_unset = false, },
+		{ LN, 6, "::",			.is_unset = false, },
+		{ LN, 4, "1.2.3.4",		.is_specified = true, },
 		{ LN, 6, "1:12:3:14:5:16:7:18",	.is_specified = true, },
 		{ LN, 4, "127.0.0.1",		.is_specified = true, .is_loopback = true, },
 		{ LN, 6, "::1",			.is_specified = true, .is_loopback = true, },
@@ -382,8 +412,8 @@ static void check_address_is(void)
 
 	for (size_t ti = 0; ti < elemsof(tests); ti++) {
 		const struct test *t = &tests[ti];
-		PRINT("%s '%s'-> unset: %s, any: %s, specified: %s", pri_family(t->family), t->in,
-		      bool_str(t->is_unset), bool_str(t->is_any), bool_str(t->is_specified));
+		PRINT("%s '%s'-> unset: %s, specified: %s", pri_family(t->family), t->in,
+		      bool_str(t->is_unset), bool_str(t->is_specified));
 
 		/* convert it *to* internal format */
 		ip_address tmp, *address = &tmp;
@@ -398,7 +428,6 @@ static void check_address_is(void)
 		}
 
 		CHECK_COND(address, is_unset);
-		CHECK_COND2(address, is_any);
 		CHECK_COND2(address, is_specified);
 		CHECK_COND2(address, is_loopback);
 	}

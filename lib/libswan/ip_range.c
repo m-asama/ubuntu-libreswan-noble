@@ -50,7 +50,20 @@ ip_range range_from_raw(where_t where, enum ip_version version,
  * floor(lg(|high-low| + 1))
  */
 
-int range_host_bits(const ip_range range)
+int range_prefix_len(const ip_range range)
+{
+	const struct ip_info *afi = range_type(&range);
+	if (afi == NULL) {
+		/* NULL+unset+unknown */
+		return -1;
+	}
+
+	struct ip_bytes diff = bytes_sub(afi, range.end, range.start);
+	int fsb = bytes_first_set_bit(afi, diff);
+	return fsb;
+}
+
+int range_host_len(const ip_range range)
 {
 	const struct ip_info *afi = range_type(&range);
 	if (afi == NULL) {
@@ -499,6 +512,6 @@ void pexpect_range(const ip_range *r, where_t where)
 	if (r->is_set == false ||
 	    r->version == 0 ||
 	    bytes_cmp(r->version, r->start, r->version, r->end) > 0) {
-		log_pexpect(where, "invalid range: "PRI_RANGE, pri_range(r));
+		llog_pexpect(&global_logger, where, "invalid range: "PRI_RANGE, pri_range(r));
 	}
 }

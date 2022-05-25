@@ -1,6 +1,6 @@
 # Test programs that run on the GUEST, for libreswan
 #
-# Copyright (C) 2015-2019,2021 Andrew Cagney <cagney@gnu.org>
+# Copyright (C) 2015-2022  Andrew Cagney
 #
 # This program is free software; you can redistribute it and/or modify it
 # under the terms of the GNU General Public License as published by the
@@ -27,5 +27,8 @@ SUBDIRS += keyidcheck
 ifeq ($(USE_LABELED_IPSEC),true)
 SUBDIRS += getpeercon_server
 endif
+SUBDIRS += asn1check
+SUBDIRS += routecheck
+SUBDIRS += vendoridcheck
 
 include $(top_srcdir)/mk/targets.mk

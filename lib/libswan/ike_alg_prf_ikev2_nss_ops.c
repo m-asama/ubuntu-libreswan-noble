@@ -186,7 +186,8 @@ static PK11SymKey *child_sa_keymat(const struct prf_desc *prf_desc,
 	return prf_plus;
 }
 
-static struct crypt_mac psk_auth(const struct prf_desc *prf_desc, chunk_t pss,
+static struct crypt_mac psk_auth(const struct prf_desc *prf_desc,
+				 shunk_t pss,
 				 chunk_t first_packet, chunk_t nonce,
 				 const struct crypt_mac *id_hash,
 				 chunk_t intermediate_packet,
@@ -200,10 +201,10 @@ static struct crypt_mac psk_auth(const struct prf_desc *prf_desc, chunk_t pss,
 		PK11SymKey *pss_key = prf_key_from_hunk("pss", prf_desc, pss, logger);
 		if (pss_key == NULL) {
 			if (libreswan_fipsmode()) {
-				passert_fail(logger, HERE, "FIPS: failure creating %s PRF context for digesting PSK",
+				llog_passert(logger, HERE, "FIPS: failure creating %s PRF context for digesting PSK",
 					     prf_desc->common.fqn);
 			}
-			pexpect_fail(logger, HERE, "failure creating %s PRF context for digesting PSK",
+			llog_pexpect(logger, HERE, "failure creating %s PRF context for digesting PSK",
 				     prf_desc->common.fqn);
 			return empty_mac;
 		}

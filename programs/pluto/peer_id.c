@@ -55,16 +55,16 @@ static bool idr_wildmatch(const struct end *this, const struct id *idr, struct l
 	/* cert_VerifySubjectAltName, if called, will [debug]log any errors */
 	/* XXX:  calling cert_VerifySubjectAltName with ID_DER_ASN1_DN futile? */
 	/* ??? if cert matches we don't actually do any further ID matching, wildcard or not */
-	if (this->host->config->cert.nss_cert != NULL &&
+	if (this->config->host.cert.nss_cert != NULL &&
 	    (idr->kind == ID_FQDN || idr->kind == ID_DER_ASN1_DN)) {
-		diag_t d = cert_verify_subject_alt_name(this->host->config->cert.nss_cert, idr);
+		diag_t d = cert_verify_subject_alt_name(this->config->host.cert.nss_cert, idr);
 		if (d == NULL) {
 			return true;
 		}
 		llog_diag(RC_LOG_SERIOUS, logger, &d, "%s", "");
 	}
 
-	const struct id *wild = &this->id;
+	const struct id *wild = &this->host->id;
 
 	/* if not both ID_FQDN, fall back to same_id (no wildcarding possible) */
 	if (idr->kind != ID_FQDN || wild->kind != ID_FQDN)
@@ -98,7 +98,7 @@ static bool idr_wildmatch(const struct end *this, const struct id *idr, struct l
 /*
  * Extracts the peer's ca from the chained list of public keys.
  */
-static chunk_t get_peer_ca(struct pubkey_list *const *pubkey_db,
+static asn1_t get_peer_ca(struct pubkey_list *const *pubkey_db,
 			   const struct id *peer_id)
 {
 	struct pubkey_list *p;
@@ -108,7 +108,7 @@ static chunk_t get_peer_ca(struct pubkey_list *const *pubkey_db,
 		if (key->type == &pubkey_type_rsa && same_id(peer_id, &key->id))
 			return key->issuer;
 	}
-	return EMPTY_CHUNK;
+	return null_shunk;
 }
 
 /*
@@ -180,14 +180,14 @@ static struct connection *refine_host_connection_on_responder(int indent,
 
 	const generalName_t *requested_ca = st->st_requested_ca;
 
-	passert(!LHAS(proposed_authbys, AUTHBY_NEVER));
-	passert(!LHAS(proposed_authbys, AUTHBY_UNSET));
+	passert(!LHAS(proposed_authbys, AUTH_NEVER));
+	passert(!LHAS(proposed_authbys, AUTH_UNSET));
 
 	/*
 	 * Find the PEER's CA, check the per-state DB first.
 	 */
 	pexpect(st->st_remote_certs.processed);
-	chunk_t peer_ca = get_peer_ca(&st->st_remote_certs.pubkey_db, peer_id);
+	asn1_t peer_ca = get_peer_ca(&st->st_remote_certs.pubkey_db, peer_id);
 
 	if (hunk_isempty(peer_ca)) {
 		peer_ca = get_peer_ca(&pluto_pubkeys, peer_id);
@@ -252,7 +252,7 @@ static struct connection *refine_host_connection_on_responder(int indent,
 			 * instance which is allowed to have no
 			 * authentication.
 			 */
-			if (c != d && d->kind == CK_INSTANCE && d->spd.that.id.kind == ID_NULL) {
+			if (c != d && d->kind == CK_INSTANCE && d->remote->host.id.kind == ID_NULL) {
 				connection_buf cb;
 				dbg_rhc("skipping ID_NULL instance "PRI_CONNECTION"",
 					pri_connection(d, &cb));
@@ -307,13 +307,13 @@ static struct connection *refine_host_connection_on_responder(int indent,
 			 * correct.
 			 */
 
-			if (d->local->host.xauth.server != c->local->host.xauth.server) {
+			if (d->local->config->host.xauth.server != c->local->config->host.xauth.server) {
 				/* Disallow IKEv2 CP or IKEv1 XAUTH mismatch */
 				dbg_rhc("skipping because mismatched xauth_server");
 				continue;
 			}
 
-			if (d->local->host.xauth.client != c->local->host.xauth.client) {
+			if (d->local->config->host.xauth.client != c->local->config->host.xauth.client) {
 				/* Disallow IKEv2 CP or IKEv1 XAUTH mismatch */
 				dbg_rhc("skipping because mismatched xauth_client");
 				continue;
@@ -333,8 +333,8 @@ static struct connection *refine_host_connection_on_responder(int indent,
 				id_buf usb;
 				esb_buf usesb;
 				dbg_rhc("this connection's local id is %s (%s)",
-				    str_id(&d->spd.this.id, &usb),
-				    enum_show(&ike_id_type_names, d->spd.this.id.kind, &usesb));
+				    str_id(&d->local->host.id, &usb),
+				    enum_show(&ike_id_type_names, d->local->host.id.kind, &usesb));
 				/* ??? pexpect(d->spd.spd_next == NULL); */
 				if (!idr_wildmatch(&d->spd.this, tarzan_id, st->st_logger)) {
 					dbg_rhc("skipping because peer IDr payload does not match our expected ID");
@@ -354,8 +354,8 @@ static struct connection *refine_host_connection_on_responder(int indent,
 					dbg_rhc("skipping because AGGRESSIVE isn't right");
 					continue;	/* differ about aggressive mode */
 				}
-				if (LHAS(proposed_authbys, AUTHBY_PSK)) {
-					if (!(d->policy & POLICY_PSK)) {
+				if (LHAS(proposed_authbys, AUTH_PSK)) {
+					if (!(d->remote->config->host.auth == AUTH_PSK)) {
 						/* there needs to be a key */
 						dbg_rhc("skipping because no PSK in POLICY");
 						continue;
@@ -366,12 +366,13 @@ static struct connection *refine_host_connection_on_responder(int indent,
 						continue; /* no secret */
 					}
 				}
-				if (LHAS(proposed_authbys, AUTHBY_RSASIG)) {
-					if (!(d->policy & POLICY_RSASIG)) {
+				if (LHAS(proposed_authbys, AUTH_RSASIG)) {
+					if (!(d->remote->config->host.auth == AUTH_RSASIG)) {
 						dbg_rhc("skipping because not RSASIG in POLICY");
 						continue;	/* no key */
 					}
-					if (get_connection_private_key(d, &pubkey_type_rsa, st->st_logger) == NULL) {
+					if (get_local_private_key(d, &pubkey_type_rsa,
+								  st->st_logger) == NULL) {
 						/*
 						 * We must at least be able to find
 						 * our private key.
@@ -387,14 +388,21 @@ static struct connection *refine_host_connection_on_responder(int indent,
 				 * rightauth match, but we only know
 				 * what the remote end has sent in the
 				 * IKE_AUTH request.
+				 *
+				 * XXX: this is too strict.  For
+				 * instance, given a connection that
+				 * allows both both ECDSA and RSASIG
+				 * then because .auth=rsasig
+				 * (prefered) the below will reject
+				 * ECDSA?
 				 */
-				if (!LHAS(proposed_authbys, d->spd.that.host->config->authby)) {
+				if (!LHAS(proposed_authbys, d->remote->config->host.auth)) {
 					dbg_rhc("skipping because mismatched authby");
 					continue;
 				}
 				/* check that the chosen one has a key */
-				switch (d->spd.that.host->config->authby) {
-				case AUTHBY_PSK:
+				switch (d->remote->config->host.auth) {
+				case AUTH_PSK:
 					/*
 					 * XXX: This tries to find the
 					 * PSK for what is potentially
@@ -410,14 +418,16 @@ static struct connection *refine_host_connection_on_responder(int indent,
 					}
 #endif
 					break;
-				case AUTHBY_RSASIG:
-					if (get_connection_private_key(d, &pubkey_type_rsa, st->st_logger) == NULL) {
+				case AUTH_RSASIG:
+					if (get_local_private_key(d, &pubkey_type_rsa,
+								  st->st_logger) == NULL) {
 						dbg_rhc("skipping because RSASIG and no private key");
 						continue;	/* no key */
 					}
 					break;
-				case AUTHBY_ECDSA:
-					if (get_connection_private_key(d, &pubkey_type_ecdsa, st->st_logger) == NULL) {
+				case AUTH_ECDSA:
+					if (get_local_private_key(d, &pubkey_type_ecdsa,
+								  st->st_logger) == NULL) {
 						dbg_rhc("skipping because ECDSA and no private key");
 						continue;	/* no key */
 					}
@@ -426,7 +436,7 @@ static struct connection *refine_host_connection_on_responder(int indent,
 				{
 					lset_buf eb;
 					dbg_rhc("%s so no authby checks performed",
-						str_lset_short(&keyword_authby_names, "+",
+						str_lset_short(&keyword_auth_names, "+",
 							       proposed_authbys, &eb));
 					break;
 				}
@@ -446,7 +456,7 @@ static struct connection *refine_host_connection_on_responder(int indent,
 			int wildcards = 0;
 			bool matching_peer_id =
 				match_id("rhc:       ",
-					 peer_id, &d->spd.that.id, &wildcards);
+					 peer_id, &d->remote->host.id, &wildcards);
 
 			/*
 			 * Check if peer_id matches, exactly or after
@@ -458,7 +468,7 @@ static struct connection *refine_host_connection_on_responder(int indent,
 			 */
 			if (!matching_peer_id) {
 				/* must be checking certs */
-				if (d->spd.that.id.kind != ID_FROMCERT) {
+				if (d->remote->host.id.kind != ID_FROMCERT) {
 					dbg_rhc("skipping because peer_id does not match and that.id.kind is not a cert");
 					continue;
 				}
@@ -471,12 +481,12 @@ static struct connection *refine_host_connection_on_responder(int indent,
 			 * *_pathlen==0 - a perfect match.
 			 */
 			int peer_pathlen;
-			bool matching_peer_ca = trusted_ca_nss(peer_ca,
-							       d->remote->host.ca,
-							       &peer_pathlen);
+			bool matching_peer_ca = trusted_ca(peer_ca,
+							   ASN1(d->remote->config->host.ca),
+							   &peer_pathlen);
 			int our_pathlen;
 			bool matching_requested_ca = match_requested_ca(requested_ca,
-									d->local->host.ca,
+									d->local->config->host.ca,
 									&our_pathlen);
 			dbg_rhc("matching_peer_ca=%s(%d)/matching_request_ca=%s(%d))",
 				bool_str(matching_peer_ca), peer_pathlen,
@@ -553,7 +563,7 @@ bool refine_host_connection_of_state_on_responder(struct state *st,
 	int indent = 0;
 	connection_buf cib;
 	dbg_rhc("looking for an %s connection more refined than "PRI_CONNECTION"",
-	    enum_name(&ike_version_names, st->st_ike_version),
+		st->st_connection->config->ike_info->version_name,
 	    pri_connection(st->st_connection, &cib));
 	indent = 1;
 
@@ -600,7 +610,7 @@ bool refine_host_connection_of_state_on_responder(struct state *st,
 			 * Instantiate it, filling in peer's
 			 * ID.
 			 */
-			r = rw_instantiate(r, &c->spd.that.host_addr,
+			r = rw_instantiate(r, &c->remote->host.addr,
 					   NULL, peer_id);
 		}
 		/*
@@ -624,7 +634,7 @@ diag_t update_peer_id_certs(struct ike_sa *ike)
        dbg("rhc: comparing certificate: %s", end_cert->subjectName);
 
        struct id remote_cert_id = empty_id;
-       diag_t d = match_end_cert_id(certs, &c->spd.that.id, &remote_cert_id);
+       diag_t d = match_end_cert_id(certs, &c->remote->host.id, &remote_cert_id);
 
        if (d == NULL) {
 	       dbg("X509: CERT and ID matches current connection");
@@ -634,7 +644,7 @@ diag_t update_peer_id_certs(struct ike_sa *ike)
        } else if (LIN(POLICY_ALLOW_NO_SAN, c->policy)) {
 	       id_buf idb;
 	       dbg("X509: CERT '%s' and ID '%s' don't match but POLICY_ALLOW_NO_SAN",
-		   end_cert->subjectName, str_id(&c->spd.that.id, &idb));
+		   end_cert->subjectName, str_id(&c->remote->host.id, &idb));
 	       llog_diag(RC_LOG_SERIOUS, ike->sa.st_logger, &d, "%s", "");
 	       llog_sa(RC_LOG, ike, "X509: connection allows unmatched IKE ID and certificate SAN");
        } else {
@@ -651,7 +661,7 @@ diag_t update_peer_id(struct ike_sa *ike, const struct id *peer_id, const struct
 
 	struct connection *const c = ike->sa.st_connection; /* no longer changing */
 
-	if (c->spd.that.id.kind == ID_FROMCERT) {
+	if (c->remote->host.id.kind == ID_FROMCERT) {
 #if 0
 		if (peer_id->kind != ID_DER_ASN1_DN) {
 			id_buf idb;
@@ -665,13 +675,12 @@ diag_t update_peer_id(struct ike_sa *ike, const struct id *peer_id, const struct
 		dbg("rhc: %%fromcert and no certificate payload - continuing with peer ID %s",
 		    str_id(peer_id, &idb));
 		replace_connection_that_id(c, peer_id);
-	} else if (same_id(&c->spd.that.id, peer_id)) {
+	} else if (same_id(&c->remote->host.id, peer_id)) {
 		id_buf idb;
 		dbg("rhc: peer ID matches and no certificate payload - continuing with peer ID %s",
 		    str_id(peer_id, &idb));
-	} else if (LIN(POLICY_AUTH_NULL, c->policy) &&
-		   tarzan_id != NULL &&
-		   tarzan_id->kind == ID_NULL) {
+	} else if (c->remote->config->host.authby.null &&
+		   tarzan_id != NULL && tarzan_id->kind == ID_NULL) {
 		id_buf peer_idb;
 		llog_sa(RC_LOG, ike,
 			"Peer ID '%s' expects us to have ID_NULL and connection allows AUTH_NULL - allowing",

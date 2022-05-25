@@ -311,6 +311,7 @@ NSS_LDFLAGS ?= -lnss3
 NSS_SMIME_LDFLAGS ?= -lsmime3
 NSS_UTIL_LDFLAGS ?= -lnssutil3
 NSPR_LDFLAGS ?= -lnspr4
+SSL_LDFLAGS ?= -lssl3
 
 # Use local copy of nss function CERT_CompareAVA
 # See https://bugzilla.mozilla.org/show_bug.cgi?id=1336487
@@ -561,14 +562,16 @@ endif
 # KLIPS is no longer supported
 # These are really set in mk/defaults/*.mk
 #
+
 # support Linux kernel's XFRM (aka NETKEY)
 USE_XFRM ?= false
 # support BSD/KAME kernels (on *BSD and OSX)?
 USE_BSDKAME ?= false
-
-USE_XFRM_INTERFACE ?= true
+# support pfkey v2 (probably implemented using KAME derived code)
+USE_PFKEYV2 ?= false
 
 ifeq ($(USE_XFRM),true)
+USE_XFRM_INTERFACE ?= true
 USERLAND_CFLAGS += -DKERNEL_XFRM
 ifeq ($(USE_XFRM_INTERFACE), true)
 USERLAND_CFLAGS += -DUSE_XFRM_INTERFACE
@@ -577,6 +580,10 @@ endif
 
 ifeq ($(USE_BSDKAME),true)
 USERLAND_CFLAGS += -DKERNEL_BSDKAME
+endif
+
+ifeq ($(USE_PFKEYV2),true)
+USERLAND_CFLAGS += -DKERNEL_PFKEYV2
 endif
 
 ifeq ($(USE_DNSSEC),true)
@@ -662,12 +669,12 @@ ifeq ($(USE_CAMELLIA),true)
 USERLAND_CFLAGS += -DUSE_CAMELLIA
 endif
 
-USE_CHACHA?=true
+USE_CHACHA ?= true
 ifeq ($(USE_CHACHA),true)
 USERLAND_CFLAGS += -DUSE_CHACHA
 endif
 
-USE_DH2 ?= false
+USE_DH2 ?= $(ALL_ALGS)
 ifeq ($(USE_DH2),true)
 USERLAND_CFLAGS += -DUSE_DH2
 endif

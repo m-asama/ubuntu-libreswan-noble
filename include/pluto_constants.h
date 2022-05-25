@@ -91,14 +91,14 @@ enum keyword_remotepeertype {
 	CISCO = 1,
 };
 
-enum keyword_authby {
-	AUTHBY_UNSET = 0,
-	AUTHBY_NEVER,
-	AUTHBY_PSK,
-	AUTHBY_RSASIG,
-	AUTHBY_ECDSA,
-	AUTHBY_NULL,
-	AUTHBY_EAPONLY,
+enum keyword_auth {
+	AUTH_UNSET = 0,
+	AUTH_NEVER,
+	AUTH_PSK,
+	AUTH_RSASIG,
+	AUTH_ECDSA,
+	AUTH_NULL,
+	AUTH_EAPONLY,
 };
 
 enum keyword_xauthby {
@@ -279,7 +279,7 @@ enum seccomp_mode {
 /*
  * status for state-transition-function
  *
- * Note: STF_FAIL + <notification> (<notification> is either
+ * Note: STF_FAIL_v1N + <notification> (<notification> is either
  * notification_t or v2_notification_t) means fail with that
  * notification.  Since <notification> is a uint16_t, it is limited to
  * 65535 possible values (0 isn't valid).
@@ -294,7 +294,7 @@ enum seccomp_mode {
  * operating on a state, should require a state and not the message.
  *
  * delete 'maybe?': For IKEv2, delete the IKE_SA_INIT responder state
- * but only when STF_FAIL+<v2notification>.  IKEv1?  XXX: With no
+ * but only when STF_FAIL_v1N+<v2notification>.  IKEv1?  XXX: With no
  * clear / fast rule, this just creates confusion; perhaps the intent
  * is for it to delete larval response states, who knows?
  *
@@ -302,7 +302,7 @@ enum seccomp_mode {
  * be sent (hopefully there is one).
  *
  * respond 'maybe?': For instance, with IKEv2 when a responder and
- * STF_FAIL+<notification>, a notification is sent as the only content
+ * STF_FAIL_v1N+<notification>, a notification is sent as the only content
  * in a response.  XXX: for IKEv2 this is broken: KE responses can't
  * use it - need to suggest KE; AUTH responses can't use it - need to
  * send other stuff (but they do breaking auth).
@@ -327,11 +327,12 @@ typedef enum {
 	STF_SUSPEND,            /*   suspend     no       no     tbd? */
 	STF_OK,                 /*    yes        no     message? tbd? */
 	STF_INTERNAL_ERROR,     /*     no        no      never   tbd? */
-	STF_V2_DELETE_IKE_AUTH_INITIATOR,
+	STF_V2_RESPONDER_DELETE_IKE_FAMILY, /* does not send delete */
+	STF_V2_INITIATOR_DELETE_IKE_FAMILY, /* sends delete */
 				/*   forced    maybe     maybe  'success' */
 	STF_FATAL,		/*     no      always    never   fail */
-	STF_FAIL,       	/*     no      maybe?    maybe?  fail */
-	STF_ROOF = STF_FAIL + 65536 /* see RFC and above */
+	STF_FAIL_v1N,       	/*     no      maybe?    maybe?  fail */
+#define STF_ROOF (STF_FAIL_v1N + 65536) /* see RFC and above */
 } stf_status;
 
 /* Misc. stuff */
@@ -522,6 +523,7 @@ enum state_kind {
 
 	STATE_V2_PARENT_R0,	/* just starting */
 	STATE_V2_PARENT_R1,	/* IKE_SA_INIT: sent response */
+	STATE_V2_PARENT_R_EAP,  /* IKE_AUTH EAP negotiation */
 
 	/* IKE exchange can also create a child */
 
@@ -610,9 +612,6 @@ extern struct keywords message_role_names;
  * the header by setting or clearing the I(Initiator) flag.
  *
  * The IKE or CHILD SA role is used when assigning keying material.
- *
- * The IKEv1 equivalent is the phase1 role.  It is identified by the
- * IKEv1 IS_PHASE1_INIT() macro.
  */
 
 enum sa_role {
@@ -632,8 +631,6 @@ extern struct keywords sa_role_names;
 				     LELEM(STATE_XAUTH_I0) |	\
 				     LELEM(STATE_XAUTH_I1) |	\
 				     LELEM(STATE_MODE_CFG_I1))
-
-#define IS_V1_PHASE1_INIT(ST) ((LELEM((ST)->kind) & V1_PHASE1_INITIATOR_STATES) != LEMPTY)
 
 #define IS_V1_PHASE1(ST) (STATE_MAIN_R0 <= (ST) && (ST) <= STATE_AGGR_R2)
 
@@ -846,22 +843,6 @@ enum shunt_policy {
 };
 
 enum sa_policy_bits {
-	/*
-	 * XXX: Do not re-order or re-number the following pair.  Bad
-	 * things happen.
-	 *
-	 * (They are used to index an array in spdb.c when determining
-	 * default IKEv1 proposals; arguably the array should be
-	 * deleted but that is another story).
-	 */
-	POLICY_PSK_IX = 0,
-	POLICY_RSASIG_IX = 1,
-	POLICY_ECDSA_IX = 2,
-	POLICY_AUTH_NEVER_IX,
-	POLICY_AUTH_NULL_IX,
-
-#define POLICY_ID_AUTH_MASK	LRANGE(POLICY_PSK_IX, POLICY_AUTH_NULL_IX)
-
 	POLICY_ENCRYPT_IX,	/* must be first of IPSEC policies */
 	POLICY_AUTHENTICATE_IX,	/* must be second */
 	POLICY_COMPRESS_IX,	/* must be third */
@@ -874,7 +855,6 @@ enum sa_policy_bits {
 	POLICY_DNS_MATCH_ID_IX, /* perform reverse DNS lookup on IP to confirm ID */
 	POLICY_SHA2_TRUNCBUG_IX, /* workaround old Linux kernel (android 4.x) */
 
-#define POLICY_IPSEC_SHIFT	POLICY_ENCRYPT_IX
 #define POLICY_IPSEC_MASK	LRANGE(POLICY_ENCRYPT_IX, POLICY_NOPMTUDISC_IX)
 
 	/* connection policy
@@ -896,7 +876,7 @@ enum sa_policy_bits {
 	POLICY_IKEV2_PAM_AUTHORIZE_IX,
 	POLICY_SEND_REDIRECT_ALWAYS_IX,		/* next three policies are for RFC 5685 */
 	POLICY_SEND_REDIRECT_NEVER_IX,
-#define POLICY_SEND_REDIRECT_MASK \
+#define POLICY_SEND_REDIRECT_MASK					\
 	LRANGE(POLICY_SEND_REDIRECT_ALWAYS_IX, POLICY_SEND_REDIRECT_NEVER_IX)
 	POLICY_ACCEPT_REDIRECT_YES_IX,
 
@@ -911,15 +891,9 @@ enum sa_policy_bits {
 	POLICY_ESN_YES_IX,		/* send/accept ESNyes */
 	POLICY_INTERMEDIATE_IX, /* allow Intermediate Exchange */
 	POLICY_IGNORE_PEER_DNS_IX, /* install obtained DNS servers locally */
-	POLICY_RSASIG_v1_5_IX,
-#define POLICY_IX_LAST	POLICY_RSASIG_v1_5_IX
+#define POLICY_IX_LAST	POLICY_IGNORE_PEER_DNS_IX
 };
 
-#define POLICY_PSK	LELEM(POLICY_PSK_IX)
-#define POLICY_RSASIG	LELEM(POLICY_RSASIG_IX)
-#define POLICY_ECDSA   LELEM(POLICY_ECDSA_IX)
-#define POLICY_AUTH_NEVER	LELEM(POLICY_AUTH_NEVER_IX)
-#define POLICY_AUTH_NULL LELEM(POLICY_AUTH_NULL_IX)
 #define POLICY_ENCRYPT	LELEM(POLICY_ENCRYPT_IX)	/* must be first of IPSEC policies */
 #define POLICY_AUTHENTICATE	LELEM(POLICY_AUTHENTICATE_IX)	/* must be second */
 #define POLICY_COMPRESS	LELEM(POLICY_COMPRESS_IX)	/* must be third */
@@ -961,38 +935,17 @@ enum sa_policy_bits {
 #define POLICY_ESN_YES		LELEM(POLICY_ESN_YES_IX)	/* accept or request ESNyes */
 #define POLICY_INTERMEDIATE	LELEM(POLICY_INTERMEDIATE_IX) /* allow Intermediate Exchange */
 #define POLICY_IGNORE_PEER_DNS	LELEM(POLICY_IGNORE_PEER_DNS_IX)
-#define POLICY_RSASIG_v1_5	LELEM(POLICY_RSASIG_v1_5_IX)
 
 /*
- * XXX: Danger!
- *
- * As well as IKEv2_HASH_ALGORITHM_* and the the lset_t constants
- * NEGOTIATE_AUTH_HASH_*, pluto defines the enum POL_SIGHASH_*_IX and
- * lset_t constants POL_SIGHHASH_* using different values.  Ulgh.
- *
- * sighash_policy_bit_names is for the _latter.
+ * RFC 7427 Signature Hash Algorithm exchang
  */
 
-#define NEGOTIATE_AUTH_HASH_SHA1		LELEM(IKEv2_HASH_ALGORITHM_SHA1)	/* rfc7427 does responder support SHA1? */
-#define NEGOTIATE_AUTH_HASH_SHA2_256		LELEM(IKEv2_HASH_ALGORITHM_SHA2_256)	/* rfc7427 does responder support SHA2-256? */
-#define NEGOTIATE_AUTH_HASH_SHA2_384		LELEM(IKEv2_HASH_ALGORITHM_SHA2_384)	/* rfc7427 does responder support SHA2-384? */
-#define NEGOTIATE_AUTH_HASH_SHA2_512		LELEM(IKEv2_HASH_ALGORITHM_SHA2_512)	/* rfc7427 does responder support SHA2-512? */
-#define NEGOTIATE_AUTH_HASH_IDENTITY		LELEM(IKEv2_HASH_ALGORITHM_IDENTITY)	/* rfc4307-bis does responder support IDENTITY? */
-
-enum sighash_policy_bits {
-	POL_SIGHASH_SHA2_256_IX,
-	POL_SIGHASH_SHA2_384_IX,
-	POL_SIGHASH_SHA2_512_IX,
-};
-
-extern const struct enum_names sighash_policy_bit_names;
-
-#define POL_SIGHASH_SHA2_256 LELEM(POL_SIGHASH_SHA2_256_IX)
-#define POL_SIGHASH_SHA2_384 LELEM(POL_SIGHASH_SHA2_384_IX)
-#define POL_SIGHASH_SHA2_512 LELEM(POL_SIGHASH_SHA2_512_IX)
-
-/* Default policy for now is using RSA - this might change to ECC */
-#define POLICY_DEFAULT POLICY_RSASIG
+#define POL_SIGHASH_SHA1	LELEM(IKEv2_HASH_ALGORITHM_SHA1)	/* rfc7427 does responder support SHA1? */
+#define POL_SIGHASH_SHA2_256	LELEM(IKEv2_HASH_ALGORITHM_SHA2_256)	/* rfc7427 does responder support SHA2-256? */
+#define POL_SIGHASH_SHA2_384	LELEM(IKEv2_HASH_ALGORITHM_SHA2_384)	/* rfc7427 does responder support SHA2-384? */
+#define POL_SIGHASH_SHA2_512	LELEM(IKEv2_HASH_ALGORITHM_SHA2_512)	/* rfc7427 does responder support SHA2-512? */
+#define POL_SIGHASH_IDENTITY	LELEM(IKEv2_HASH_ALGORITHM_IDENTITY)	/* rfc4307-bis does responder support IDENTITY? */
+#define POL_SIGHASH_DEFAULTS	(POL_SIGHASH_SHA2_256 | POL_SIGHASH_SHA2_384 | POL_SIGHASH_SHA2_512);
 
 /* These policy bits must match exactly: POLICY_XAUTH, POLICY_AGGRESSIVE, POLICY_IKEV1_ALLOW */
 
@@ -1005,7 +958,13 @@ extern const struct enum_names sighash_policy_bit_names;
 
 #define NEVER_NEGOTIATE(p)  (LDISJOINT((p), POLICY_ENCRYPT | POLICY_AUTHENTICATE))
 
-/* values for right=/left= */
+/*
+ * values for right=/left=
+ *
+ * LOOSE_ENUM_OTHER is used by the config parser's loose-enum code to
+ * flag that the field didn't match one of the pre-defined "%..."
+ * values.
+ */
 enum keyword_host {
 	KH_NOTSET       = 0,
 	KH_DEFAULTROUTE = 1,
@@ -1033,20 +992,6 @@ enum dns_auth_level {
 	DNSSEC_ROOF
 };
 
-/*
- * private key types for keys.h
- */
-enum PrivateKeyKind {
-	/* start at one so accidental 0 will not match */
-	PKK_PSK = 1,
-	PKK_RSA,
-	PKK_XAUTH,
-	PKK_PPK,
-	PKK_ECDSA, /* should not be needed */
-	PKK_NULL,
-	PKK_INVALID,
-};
-
 #define XAUTH_PROMPT_TRIES 3
 #define MAX_XAUTH_USERNAME_LEN 128
 #define XAUTH_MAX_PASS_LENGTH 128
@@ -1072,6 +1017,8 @@ enum pluto_exit_code {
 	PLUTO_EXIT_SHELL_COMMAND_NOT_FOUND = 126,
 	PLUTO_EXIT_SHELL_COMMAND_NOT_EXECUTABLE = 127,
 };
+
+extern enum_names pluto_exit_code_names;
 
 #define SWAN_MAX_DOMAIN_LEN 256 /* includes nul termination */
 

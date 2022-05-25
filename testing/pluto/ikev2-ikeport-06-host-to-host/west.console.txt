@@ -13,18 +13,19 @@ west #
 000 "west-east-ikev2": 192.1.2.45:2500[@west]...192.1.2.23:4500[@east]; unrouted; eroute owner: #0
 000 "west-east-ikev2":     oriented; my_ip=unset; their_ip=unset; my_updown=ipsec _updown;
 000 "west-east-ikev2":   xauth us:none, xauth them:none,  my_username=[any]; their_username=[any]
-000 "west-east-ikev2":   our auth:rsasig, their auth:rsasig, our autheap:none, their autheap:none;
+000 "west-east-ikev2":   our auth:rsasig(RSASIG+RSASIG_v1_5), their auth:RSASIG+ECDSA+RSASIG_v1_5, our autheap:none, their autheap:none;
 000 "west-east-ikev2":   modecfg info: us:none, them:none, modecfg policy:push, dns:unset, domains:unset, cat:unset;
 000 "west-east-ikev2":   sec_label:unset;
 000 "west-east-ikev2":   ike_life: 28800s; ipsec_life: 28800s; replay_window: 128; rekey_margin: 540s; rekey_fuzz: 100%; keyingtries: 0;
 000 "west-east-ikev2":   retransmit-interval: 9999ms; retransmit-timeout: 99s; iketcp:no; iketcp-port:4500;
 000 "west-east-ikev2":   initial-contact:no; cisco-unity:no; fake-strongswan:no; send-vendorid:no; send-no-esp-tfc:no;
-000 "west-east-ikev2":   policy: IKEv2+RSASIG+ECDSA+ENCRYPT+TUNNEL+PFS+IKE_FRAG_ALLOW+ESN_NO+ESN_YES+RSASIG_v1_5;
+000 "west-east-ikev2":   policy: IKEv2+RSASIG+ECDSA+RSASIG_v1_5+ENCRYPT+TUNNEL+PFS+IKE_FRAG_ALLOW+ESN_NO+ESN_YES;
 000 "west-east-ikev2":   v2-auth-hash-policy: SHA2_256+SHA2_384+SHA2_512;
 000 "west-east-ikev2":   conn_prio: 32,32; interface: eth1; metric: 0; mtu: unset; sa_prio:auto; sa_tfc:none;
 000 "west-east-ikev2":   nflog-group: unset; mark: unset; vti-iface:unset; vti-routing:no; vti-shared:no; nic-offload:auto;
 000 "west-east-ikev2":   our idtype: ID_FQDN; our id=@west; their idtype: ID_FQDN; their id=@east
-000 "west-east-ikev2":   dpd: action:hold; delay:0; timeout:0; nat-t: encaps:auto; nat_keepalive:yes; ikev1_natt:both
+000 "west-east-ikev2":   liveness: passive; dpdaction:hold; dpddelay:0s; retransmit-timeout:60s
+000 "west-east-ikev2":   nat-traversal: encaps:auto; keepalive:20s
 000 "west-east-ikev2":   newest ISAKMP SA: #0; newest IPsec SA: #0; conn serial: $1;
 west #
  ipsec whack --impair suppress-retransmits
@@ -36,8 +37,8 @@ west #
 1v2 "west-east-ikev2" #1: initiating IKEv2 connection
 1v2 "west-east-ikev2" #1: sent IKE_SA_INIT request
 1v2 "west-east-ikev2" #1: sent IKE_AUTH request {cipher=AES_GCM_16_256 integ=n/a prf=HMAC_SHA2_512 group=MODP2048}
-003 "west-east-ikev2" #1: established IKE SA; authenticated using RSA with SHA2_512 and preloaded certificate '@east'
-004 "west-east-ikev2" #2: established Child SA using #1; IPsec tunnel [192.1.2.45-192.1.2.45:0-65535 0] -> [192.1.2.23-192.1.2.23:0-65535 0] {ESP/ESN=>0xESPESP <0xESPESP xfrm=AES_GCM_16_256-NONE DPD=passive}
+003 "west-east-ikev2" #1: initiator established IKE SA; authenticated using RSASSA-PSS with SHA2_512 and preloaded certificate '@east'
+004 "west-east-ikev2" #2: initiator established Child SA using #1; IPsec tunnel [192.1.2.45-192.1.2.45:0-65535 0] -> [192.1.2.23-192.1.2.23:0-65535 0] {ESP/ESN=>0xESPESP <0xESPESP xfrm=AES_GCM_16_256-NONE DPD=passive}
 west #
  ping -n -q -c 4 192.1.2.23
 PING 192.1.2.23 (192.1.2.23) 56(84) bytes of data.
@@ -53,8 +54,7 @@ west #
  ipsec whack --rekey-ipsec --name west-east-ikev2
 002 "west-east-ikev2" #3: initiating rekey to replace Child SA #2
 1v2 "west-east-ikev2" #3: sent CREATE_CHILD_SA request to rekey IPsec SA
-002 "west-east-ikev2" #3: rekeyed #2 STATE_V2_REKEY_CHILD_I1 and expire it remaining life XXs
-004 "west-east-ikev2" #3: established Child SA using #1; IPsec tunnel [192.1.2.45-192.1.2.45:0-65535 0] -> [192.1.2.23-192.1.2.23:0-65535 0] {ESP/ESN=>0xESPESP <0xESPESP xfrm=AES_GCM_16_256-NONE-MODP2048 DPD=passive}
+004 "west-east-ikev2" #3: initiator rekeyed Child SA #2 using #1; IPsec tunnel [192.1.2.45-192.1.2.45:0-65535 0] -> [192.1.2.23-192.1.2.23:0-65535 0] {ESP/ESN=>0xESPESP <0xESPESP xfrm=AES_GCM_16_256-NONE-MODP2048 DPD=passive}
 002 "west-east-ikev2" #2: deleting established Child SA using IKE SA #1
 005 "west-east-ikev2" #2: ESP traffic information: in=336B out=336B
 west #

@@ -98,9 +98,9 @@ uint8_t build_ikev2_critical(bool impaired, struct logger *logger)
  * must be non-NULL (the message being responded to).
  */
 
-struct pbs_out open_v2_message(struct pbs_out *message,
-			       struct ike_sa *ike, struct msg_digest *md,
-			       enum isakmp_xchg_type exchange_type)
+static struct pbs_out open_v2_message_body(struct pbs_out *message,
+					   struct ike_sa *ike, struct msg_digest *md,
+					   enum isakmp_xchg_type exchange_type)
 {
 	/* at least one, possibly both */
 	passert(ike != NULL || md != NULL);
@@ -241,9 +241,9 @@ static bool emit_v2SK_iv(struct v2SK_payload *sk)
 	return true;
 }
 
-struct v2SK_payload open_v2SK_payload(struct logger *logger,
-				      struct pbs_out *container,
-				      struct ike_sa *ike)
+static struct v2SK_payload open_v2SK_payload(struct logger *logger,
+					     struct pbs_out *container,
+					     struct ike_sa *ike)
 {
 	static const struct v2SK_payload empty_sk;
 	struct v2SK_payload sk = {
@@ -287,7 +287,7 @@ struct v2SK_payload open_v2SK_payload(struct logger *logger,
 	return sk;
 }
 
-bool close_v2SK_payload(struct v2SK_payload *sk)
+static bool close_v2SK_payload(struct v2SK_payload *sk)
 {
 	/* save cleartext end */
 
@@ -323,7 +323,7 @@ bool close_v2SK_payload(struct v2SK_payload *sk)
 			     ? sk->ike->sa.st_oakley.ta_encrypt->aead_tag_size
 			     : sk->ike->sa.st_oakley.ta_integ->integ_output_size);
 	if (integ_size == 0) {
-		pexpect_fail(sk->logger, HERE,
+		llog_pexpect(sk->logger, HERE,
 			     "error initializing integrity checksum for encrypted %s payload",
 			     sk->pbs.container->name);
 		return false;
@@ -376,121 +376,7 @@ static void construct_enc_iv(const char *name,
 	}
 }
 
-/*
- * Without this the code makes little sense.
- * https://datatracker.ietf.org/doc/draft-ietf-ipsecme-ikev2-intermediate/?include_text=1
- *
- *                       1                   2                   3
- *   0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
- *  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+ ^ ^
- *  |                       IKE SA Initiator's SPI                  | | |
- *  |                                                               | | |
- *  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+ I |
- *  |                       IKE SA Responder's SPI                  | K |
- *  |                                                               | E |
- *  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+   |
- *  |  Next Payload | MjVer | MnVer | Exchange Type |     Flags     | H |
- *  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+ d |
- *  |                          Message ID                           | r A
- *  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+ | |
- *  |                       Adjusted Length                         | | |
- *  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+ v |
- *  |                                                               |   |
- *  ~                 Unencrypted payloads (if any)                 ~   |
- *  |                                                               |   |
- *  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+ ^ |
- *  | Next Payload  |C|  RESERVED   |    Adjusted Payload Length    | | |
- *  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+ E v
- *  |                     Initialization Vector                     | n
- *  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+ c ^
- *  |                                                               | r |
- *  ~             Inner payloads (not yet encrypted)                ~   P
- *  |                                                               | P |
- *  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+ l v
- *  |              Padding (0-255 octets)           |  Pad Length   | d
- *  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+ |
- *  ~                    Integrity Checksum Data                    ~ |
- *  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+ v
- *
- *      Figure 1: Data to Authenticate in the IKE_INTERMEDIATE Exchange
- *                                Messages
- *
- *   Figure 1 illustrates the layout of the IntAuth_*_[I/R]_P (denoted as
- *  P) and the IntAuth_*_[I/R]_A (denoted as A) chunks in case the
- *  Encrypted payload is not empty.
- */
-
-static void compute_intermediate_mac(struct ike_sa *ike,
-				     PK11SymKey *intermediate_key,
-				     const uint8_t *auth_start, chunk_t plain,
-				     chunk_t *out)
-{
-	/*
-	 * Define variables that match the naming scheme used by the
-	 * RFC's ASCII diagram above.
-	 */
-	const uint8_t *header_start = auth_start;
-	size_t header_size = NSIZEOF_isakmp_hdr;
-	const uint8_t *unencrypted_payload_start = header_start + header_size;
-	size_t unencrypted_payload_size = (plain.ptr
-					   - ike->sa.st_oakley.ta_encrypt->wire_iv_size
-					   - SK_HEADER_SIZE
-					   - unencrypted_payload_start);
-	const uint8_t *sk_header_start = (unencrypted_payload_start + unencrypted_payload_size);
-	size_t sk_header_size = SK_HEADER_SIZE;
-	/* skip the IV */
-	const uint8_t *inner_payloads_start = plain.ptr;
-	size_t inner_payloads_size = plain.len;
-	/* compute the PRF over "A" + "P" */
-	struct crypt_prf *prf = crypt_prf_init_symkey("prf(IntAuth_*_A [| IntAuth_*_P])",
-						      ike->sa.st_oakley.ta_prf,
-						      "SK_p", intermediate_key,
-						      ike->sa.st_logger);
-	/*
-	 * Hash IntAuth_*_[I/R]_A.
-	 */
-
-	/* Header, stooping before Adjusted Length field. */
-	crypt_prf_update_bytes(prf, "IKE Header short of Adjusted Length",
-			       header_start, header_size - ADJ_LENGTH_SIZE);
-	/* Adjusted length; in network byte order */
-	size_t adjusted_length = (header_size
-				  + unencrypted_payload_size
-				  + sk_header_size
-				  + inner_payloads_size);
-	DBG(DBG_CRYPT, DBG_log("adjusted length: %zu", adjusted_length));
-	uint8_t adjusted_length_bytes[ADJ_LENGTH_SIZE];
-	hton_bytes(adjusted_length, adjusted_length_bytes,
-		   sizeof(adjusted_length_bytes));
-	crypt_prf_update_thing(prf, "Adjusted Length",
-			       adjusted_length_bytes);
-	/* Unencrypted payload */
-	crypt_prf_update_bytes(prf, "Unencrypted payloads (if any)",
-			       unencrypted_payload_start, unencrypted_payload_size);
-	/* sk header, stooping before adjusted payload length */
-	crypt_prf_update_bytes(prf, "SK Header short of Adjusted Payload Length",
-			       sk_header_start, sk_header_size - ADJ_PAYLOAD_LENGTH_SIZE);
-	/* adjusted payload length, in network byte order */
-	size_t adjusted_payload_length = inner_payloads_size + SK_HEADER_SIZE;
-	DBG(DBG_CRYPT, DBG_log("adjusted payload length: %zu", adjusted_payload_length));
-	uint8_t adjusted_payload_length_bytes[ADJ_PAYLOAD_LENGTH_SIZE];
-	hton_bytes(adjusted_payload_length, adjusted_payload_length_bytes,
-		   sizeof(adjusted_payload_length_bytes));
-	crypt_prf_update_thing(prf, "Adjusted Payload Length",
-			       adjusted_payload_length_bytes);
-
-	/*
-	 * IntAuth_*_[I/R]_P aka inner payload.
-	 */
-	crypt_prf_update_bytes(prf, "Inner payloads (decrypted)",
-			       inner_payloads_start, inner_payloads_size);
-
-	/* extract the mac */
-	struct crypt_mac mac = crypt_prf_final_mac(&prf, NULL/*no-truncation*/);
-	*out = clone_hunk(mac, "IntAuth");
-}
-
-stf_status encrypt_v2SK_payload(struct v2SK_payload *sk)
+bool encrypt_v2SK_payload(struct v2SK_payload *sk)
 {
 	struct ike_sa *ike = sk->ike;
 	uint8_t *auth_start = sk->pbs.container->start;
@@ -498,7 +384,6 @@ stf_status encrypt_v2SK_payload(struct v2SK_payload *sk)
 	uint8_t *enc_start = sk->cleartext.ptr;
 	uint8_t *integ_start = sk->integrity.ptr;
 	size_t integ_size = sk->integrity.len;
-	uint8_t exchange_type = *(auth_start + EXCH_TYPE_OFFSET);
 
 	passert(auth_start <= wire_iv_start);
 	passert(wire_iv_start <= enc_start);
@@ -507,20 +392,17 @@ stf_status encrypt_v2SK_payload(struct v2SK_payload *sk)
 	chunk_t salt;
 	PK11SymKey *cipherkey;
 	PK11SymKey *authkey;
-	PK11SymKey *intermediate_key;
 	/* encrypt with our end's key */
 	switch (ike->sa.st_sa_role) {
 	case SA_INITIATOR:
 		cipherkey = ike->sa.st_skey_ei_nss;
 		authkey = ike->sa.st_skey_ai_nss;
 		salt = ike->sa.st_skey_initiator_salt;
-		intermediate_key = ike->sa.st_skey_pi_nss;
 		break;
 	case SA_RESPONDER:
 		cipherkey = ike->sa.st_skey_er_nss;
 		authkey = ike->sa.st_skey_ar_nss;
 		salt = ike->sa.st_skey_responder_salt;
-		intermediate_key = ike->sa.st_skey_pr_nss;
 		break;
 	default:
 		bad_case(ike->sa.st_sa_role);
@@ -528,17 +410,6 @@ stf_status encrypt_v2SK_payload(struct v2SK_payload *sk)
 
 	/* size of plain or cipher text. */
 	size_t enc_size = integ_start - enc_start;
-
-	/*
-	 * For Intermediate Exchange, apply PRF to the peer's messages
-	 * and store in state for further authentication.
-	 */
-	if (exchange_type == ISAKMP_v2_IKE_INTERMEDIATE) {
-		compute_intermediate_mac(ike, intermediate_key,
-					 auth_start,
-					 sk->cleartext /* inner payloads */,
-					 &ike->sa.st_intermediate_packet_me);
-	}
 
 	/* encrypt and authenticate the block */
 	if (encrypt_desc_is_aead(ike->sa.st_oakley.ta_encrypt)) {
@@ -573,7 +444,7 @@ stf_status encrypt_v2SK_payload(struct v2SK_payload *sk)
 			      aad_start, aad_size,
 			      enc_start, enc_size, integ_size,
 			      cipherkey, true, sk->logger)) {
-			return STF_FAIL;
+			return false;
 		}
 
 		if (DBGP(DBG_CRYPT)) {
@@ -623,7 +494,7 @@ stf_status encrypt_v2SK_payload(struct v2SK_payload *sk)
 		}
 	}
 
-	return STF_OK;
+	return true;
 }
 
 /*
@@ -639,14 +510,14 @@ stf_status encrypt_v2SK_payload(struct v2SK_payload *sk)
  * the actual starting-variable (a.k.a. IV).
  */
 
-static bool verify_and_decrypt_v2_payload(struct ike_sa *ike,
+static bool verify_and_decrypt_v2_message(struct ike_sa *ike,
 					  chunk_t text,
 					  chunk_t *plain,
 					  size_t iv_offset)
 {
 	if (!ike->sa.hidden_variables.st_skeyid_calculated) {
 		endpoint_buf b;
-		pexpect_fail(ike->sa.st_logger, HERE,
+		llog_pexpect(ike->sa.st_logger, HERE,
 			     "received encrypted packet from %s but no exponents for state #%lu to decrypt it",
 			     str_endpoint_sensitive(&ike->sa.st_remote_endpoint, &b),
 			     ike->sa.st_serialno);
@@ -678,7 +549,6 @@ static bool verify_and_decrypt_v2_payload(struct ike_sa *ike,
 	uint8_t *enc_start = wire_iv_start + wire_iv_size;
 	uint8_t *integ_start = payload_end - integ_size;
 	size_t enc_size = integ_start - enc_start;
-	uint8_t exchange_type = *(auth_start + EXCH_TYPE_OFFSET);
 
 	/*
 	 * Check that the payload is block-size aligned.
@@ -705,21 +575,18 @@ static bool verify_and_decrypt_v2_payload(struct ike_sa *ike,
 	chunk_t salt;
 	PK11SymKey *cipherkey;
 	PK11SymKey *authkey;
-	PK11SymKey *intermediate_key;
 	switch (ike->sa.st_sa_role) {
 	case SA_INITIATOR:
 		/* need responders key */
 		cipherkey = ike->sa.st_skey_er_nss;
 		authkey = ike->sa.st_skey_ar_nss;
 		salt = ike->sa.st_skey_responder_salt;
-		intermediate_key = ike->sa.st_skey_pr_nss;
 		break;
 	case SA_RESPONDER:
 		/* need initiators key */
 		cipherkey = ike->sa.st_skey_ei_nss;
 		authkey = ike->sa.st_skey_ai_nss;
 		salt = ike->sa.st_skey_initiator_salt;
-		intermediate_key = ike->sa.st_skey_pi_nss;
 		break;
 	default:
 		bad_case(ike->sa.st_sa_role);
@@ -844,18 +711,6 @@ static bool verify_and_decrypt_v2_payload(struct ike_sa *ike,
 	dbg("stripping %u octets as pad", padlen);
 	*plain = chunk2(enc_start, enc_size - padlen);
 
-	/*
-	 * Now that the payload has been decrypted, perform the
-	 * intermediate exchange calculation.
-	 *
-	 * For Intermediate Exchange, apply PRF to the peer's messages
-	 * and store in state for further authentication.
-	 */
-	if (exchange_type == ISAKMP_v2_IKE_INTERMEDIATE) {
-		compute_intermediate_mac(ike, intermediate_key,
-					 auth_start, *plain,
-					 &ike->sa.st_intermediate_packet_peer);
-	}
 	return true;
 }
 
@@ -1009,7 +864,7 @@ enum collected_fragment collect_v2_incoming_fragment(struct ike_sa *ike,
 		 * After the call, PLAIN is pointing at the
 		 * decrypted plain-text within TEXT.
 		 */
-		if (!verify_and_decrypt_v2_payload(ike, text, &plain,
+		if (!verify_and_decrypt_v2_message(ike, text, &plain,
 						   iv_offset)) {
 			llog_sa(RC_LOG_SERIOUS, ike,
 				"fragment %u of %u invalid",
@@ -1105,7 +960,7 @@ bool decrypt_v2_incoming_fragments(struct ike_sa *ike,
 			 * responder figure out where things go
 			 * wrong).
 			 */
-			if (!verify_and_decrypt_v2_payload(ike, frag->text,
+			if (!verify_and_decrypt_v2_message(ike, frag->text,
 							   &frag->plain,
 							   frag->iv_offset)) {
 				llog_sa(RC_LOG_SERIOUS, ike,
@@ -1229,7 +1084,7 @@ bool ikev2_decrypt_msg(struct ike_sa *ike, struct msg_digest *md)
 	chunk_t c = chunk2(md->packet_pbs.start,
 			   sk_pbs->roof - md->packet_pbs.start);
 	chunk_t plain;
-	bool ok = verify_and_decrypt_v2_payload(ike, c, &plain,
+	bool ok = verify_and_decrypt_v2_message(ike, c, &plain,
 						sk_pbs->cur - md->packet_pbs.start);
 	md->chain[ISAKMP_NEXT_v2SK]->pbs = same_chunk_as_pbs_in(plain, "decrypted SK payload");
 
@@ -1347,8 +1202,7 @@ static bool record_outbound_fragment(struct logger *logger,
 	close_output_pbs(&body);
 	close_output_pbs(&frag_stream);
 
-	stf_status ret = encrypt_v2SK_payload(&skf);
-	if (ret != STF_OK) {
+	if (!encrypt_v2SK_payload(&skf)) {
 		llog(RC_LOG, logger, "error encrypting fragment %u", number);
 		return false;
 	}
@@ -1478,10 +1332,10 @@ static bool record_outbound_fragments(const struct pbs_out *body,
  * it.
  */
 
-stf_status record_v2SK_message(struct pbs_out *msg,
-			       struct v2SK_payload *sk,
-			       const char *what,
-			       enum message_role message)
+static stf_status record_v2SK_message(struct pbs_out *msg,
+				      struct v2SK_payload *sk,
+				      const char *what,
+				      enum message_role message)
 {
 	size_t len = pbs_offset(msg);
 
@@ -1505,7 +1359,7 @@ stf_status record_v2SK_message(struct pbs_out *msg,
 			return STF_INTERNAL_ERROR;
 		}
 	} else {
-		if (encrypt_v2SK_payload(sk) != STF_OK) {
+		if (!encrypt_v2SK_payload(sk)) {
 			llog(RC_LOG, sk->logger,
 				    "error encrypting %s message", what);
 			return STF_INTERNAL_ERROR;
@@ -1520,7 +1374,7 @@ struct ikev2_id build_v2_id_payload(const struct end *end, shunk_t *body,
 				    const char *what, struct logger *logger)
 {
 	struct ikev2_id id_header = {
-		.isai_type = id_to_payload(&end->id, &end->host_addr, body),
+		.isai_type = id_to_payload(&end->host->id, &end->host->addr, body),
 		.isai_critical = build_ikev2_critical(false, logger),
 	};
 	if (impair.send_nonzero_reserved_id) {
@@ -1531,13 +1385,14 @@ struct ikev2_id build_v2_id_payload(const struct end *end, shunk_t *body,
 	return id_header;
 }
 
-bool open_v2_payload(const char *story,
+bool open_v2_message(const char *story,
 		     struct ike_sa *ike, struct logger *logger,
 		     struct msg_digest *request_md, enum isakmp_xchg_type exchange_type,
-		     uint8_t *buf, size_t sizeof_buf, struct v2_payload *payload,
+		     uint8_t *buf, size_t sizeof_buf,
+		     struct v2_message *message,
 		     enum payload_security security)
 {
-	*payload = (struct v2_payload) {
+	*message = (struct v2_message) {
 		.story = story,
 		.ike = ike,
 		.logger = logger,
@@ -1545,11 +1400,11 @@ bool open_v2_payload(const char *story,
 		.role = (request_md != NULL ? MESSAGE_RESPONSE : MESSAGE_REQUEST),
 	};
 
-	payload->message = open_pbs_out(story, buf, sizeof_buf, logger);
+	message->message = open_pbs_out(story, buf, sizeof_buf, logger);
 
-	payload->body = open_v2_message(&payload->message, ike, request_md, exchange_type);
-	if (!pbs_ok(&payload->body)) {
-		llog(RC_LOG, payload->logger,
+	message->body = open_v2_message_body(&message->message, ike, request_md, exchange_type);
+	if (!pbs_ok(&message->body)) {
+		llog(RC_LOG, message->logger,
 		     "error initializing hdr for encrypted notification");
 		return false;
 	}
@@ -1558,54 +1413,66 @@ bool open_v2_payload(const char *story,
 	case ENCRYPTED_PAYLOAD:
 		/* never encrypt an IKE_SA_INIT exchange */
 		if (exchange_type == ISAKMP_v2_IKE_SA_INIT) {
-			pexpect_fail(payload->logger, HERE,
+			llog_pexpect(message->logger, HERE,
 				     "exchange type IKE_SA_INIT is invalid for encrypted notification");
 			return false;
 		}
 		/* check things are at least protected */
-		if (!pexpect(ike->sa.hidden_variables.st_skeyid_calculated)) {
+		if (!pexpect(ike != NULL && ike->sa.hidden_variables.st_skeyid_calculated)) {
 			return false;
 		}
-		payload->sk = open_v2SK_payload(logger, &payload->body, ike);
-		if (!pbs_ok(&payload->sk.pbs)) {
+		message->sk = open_v2SK_payload(logger, &message->body, ike);
+		if (!pbs_ok(&message->sk.pbs)) {
 			return false;
 		}
-		payload->pbs = &payload->sk.pbs;
+		message->pbs = &message->sk.pbs;
 		break;
 	case UNENCRYPTED_PAYLOAD:
 		/* unsecured payload when secured allowed? */
-		pexpect(!ike->sa.hidden_variables.st_skeyid_calculated);
-		payload->pbs = &payload->body;
+		pexpect(ike == NULL || !ike->sa.hidden_variables.st_skeyid_calculated);
+		message->pbs = &message->body;
 		break;
 	}
 
 	return true;
 }
 
-bool close_and_record_v2_payload(struct v2_payload *payload)
+bool close_v2_message(struct v2_message *message)
 {
-	switch (payload->security) {
+
+	switch (message->security) {
 	case ENCRYPTED_PAYLOAD:
-		if (!close_v2SK_payload(&payload->sk)) {
-			return false;
-		}
-		close_output_pbs(&payload->body);
-		close_output_pbs(&payload->message);
-		stf_status ret = encrypt_v2SK_payload(&payload->sk);
-		if (ret != STF_OK) {
-			llog(RC_LOG, payload->logger,
-			     "error encrypting response");
+		if (!close_v2SK_payload(&message->sk)) {
 			return false;
 		}
 		break;
 	case UNENCRYPTED_PAYLOAD:
-		close_output_pbs(&payload->body);
-		close_output_pbs(&payload->message);
 		break;
 	}
-
-	record_v2_message(payload->ike, &payload->message,
-			  payload->story, payload->role);
-
+	close_output_pbs(&message->body);
+	close_output_pbs(&message->message);
 	return true;
+}
+
+bool close_and_record_v2_message(struct v2_message *message)
+{
+	if (!close_v2_message(message)) {
+		return false;
+	}
+
+	switch (message->security) {
+	case ENCRYPTED_PAYLOAD:
+		if (record_v2SK_message(&message->message,
+					&message->sk,
+					message->story,
+					message->role) != STF_OK) {
+			return false;
+		}
+		return true;
+	case UNENCRYPTED_PAYLOAD:
+		record_v2_message(message->ike, &message->message,
+				  message->story, message->role);
+		return true;
+	}
+	bad_case(message->security);
 }

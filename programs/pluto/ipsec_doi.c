@@ -71,7 +71,6 @@
 #include "ikev2_send.h"
 #include "ikev1_xauth.h"
 #include "ip_info.h"
-#include "vendor.h"
 #include "nat_traversal.h"
 #include "ikev1_dpd.h"
 #include "pluto_x509.h"
@@ -182,33 +181,6 @@ void ipsecdoi_replace(struct state *st, unsigned long try)
 	}
 }
 
-/*
- * look for the existence of a non-expiring preloaded public key
- */
-bool has_preloaded_public_key(const struct state *st)
-{
-	const struct connection *c = st->st_connection;
-
-	/* do not consider rw connections since
-	 * the peer's identity must be known
-	 */
-	if (c->kind == CK_PERMANENT) {
-		/* look for a matching RSA public key */
-		for (const struct pubkey_list *p = pluto_pubkeys; p != NULL;
-		     p = p->next) {
-			const struct pubkey *key = p->key;
-
-			if (key->type == &pubkey_type_rsa &&
-			    same_id(&c->spd.that.id, &key->id) &&
-			    is_realtime_epoch(key->until_time)) {
-				/* found a preloaded public key */
-				return true;
-			}
-		}
-	}
-	return false;
-}
-
 void initialize_new_state(struct state *st,
 			  lset_t policy,
 			  int try)
@@ -226,9 +198,9 @@ void initialize_new_state(struct state *st,
 	pexpect(st->st_interface == NULL); /* no-leak */
 	st->st_interface = iface_endpoint_addref(c->interface);
 	passert(st->st_interface != NULL);
-	st->st_remote_endpoint = endpoint_from_address_protocol_port(c->spd.that.host_addr,
+	st->st_remote_endpoint = endpoint_from_address_protocol_port(c->remote->host.addr,
 								     c->interface->io->protocol,
-								     ip_hport(c->spd.that.host_port));
+								     ip_hport(c->spd.that.host->port));
 	endpoint_buf eb;
 	dbg("in %s with remote endpoint set to %s",
 	    __func__, str_endpoint(&st->st_remote_endpoint, &eb));
@@ -238,11 +210,11 @@ void initialize_new_state(struct state *st,
 
 	for (const struct spd_route *sr = &c->spd;
 	     sr != NULL; sr = sr->spd_next) {
-		if (sr->this.host->config->xauth.client) {
-			if (sr->this.host->config->xauth.username != NULL) {
+		if (sr->this.config->host.xauth.client) {
+			if (sr->this.config->host.xauth.username != NULL) {
 				jam_str(st->st_xauth_username,
 					sizeof(st->st_xauth_username),
-					sr->this.host->config->xauth.username);
+					sr->this.config->host.xauth.username);
 				break;
 			}
 		}
@@ -266,7 +238,7 @@ void jam_child_sa_details(struct jambuf *buf, struct state *st)
 
 		if (nat)
 			dbg("NAT-T: NAT Traversal detected - their IKE port is '%d'",
-			     c->spd.that.host_port);
+			     c->spd.that.host->port);
 
 		dbg("NAT-T: encaps is '%s'",
 		     c->encaps == yna_auto ? "auto" : bool_str(c->encaps == yna_yes));
@@ -327,9 +299,14 @@ void jam_child_sa_details(struct jambuf *buf, struct state *st)
 
 	jam_string(buf, ini);
 	ini = " ";
-	jam(buf, "DPD=%s", (st->st_ike_version == IKEv1 && !st->hidden_variables.st_peer_supports_dpd ? "unsupported" :
-			    dpd_active_locally(st) ? "active" :
-			    "passive"));
+	jam_string(buf, "DPD=");
+	if (st->st_ike_version == IKEv1 && !st->hidden_variables.st_peer_supports_dpd) {
+		jam_string(buf, "unsupported");
+	} else if (dpd_active_locally(st->st_connection)) {
+		jam_string(buf, "active");
+	} else {
+		jam_string(buf, "passive");
+	}
 
 	if (st->st_xauth_username[0] != '\0') {
 		jam_string(buf, ini);

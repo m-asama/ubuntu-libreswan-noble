@@ -51,6 +51,8 @@
 #include "x509.h"
 #include "certs.h"
 #include "secrets.h"
+#include "lswnss.h"
+#include "authby.h"
 
 #include "defs.h"
 #include "connections.h" /* needs id.h */
@@ -92,6 +94,7 @@
 #include "labeled_ipsec.h"		/* for vet_seclabel() */
 #include "orient.h"
 #include "ikev2_proposals.h"
+#include "lswnss.h"
 
 #define MINIMUM_IPSEC_SA_RANDOM_MARK 65536
 static uint32_t global_marks = MINIMUM_IPSEC_SA_RANDOM_MARK;
@@ -138,7 +141,6 @@ void release_connection(struct connection *c)
 /* Delete a connection */
 static void delete_end(struct end *e)
 {
-	free_id_content(&e->id);
 	free_chunk_content(&e->sec_label);
 	virtual_ip_delref(&e->virt, HERE);
 }
@@ -179,7 +181,7 @@ void delete_connection(struct connection **cp)
 			address_buf b;
 			llog(RC_LOG, c->logger,
 			     "deleting connection instance with peer %s {isakmp=#%lu/ipsec=#%lu}",
-			     str_address_sensitive(&c->spd.that.host_addr, &b),
+			     str_address_sensitive(&c->remote->host.addr, &b),
 			     c->newest_ike_sa, c->newest_ipsec_sa);
 		}
 		c->kind = CK_GOING_AWAY;
@@ -219,6 +221,10 @@ static void discard_connection(struct connection **cp, bool connection_valid)
 		delete_spd_route(&sr, /*first?*/sr == &c->spd, connection_valid);
 	}
 
+	FOR_EACH_ELEMENT(end, c->end) {
+		free_id_content(&end->host.id);
+	}
+
 	/*
 	 * Logging no longer valid.  Can this be delayed further?
 	 */
@@ -228,14 +234,7 @@ static void discard_connection(struct connection **cp, bool connection_valid)
 	free_logger(&c->logger, HERE);
 
 	pfreeany(c->foodgroup);
-	pfreeany(c->connalias);
 	pfreeany(c->vti_iface);
-	pfreeany(c->modecfg_dns);
-	pfreeany(c->modecfg_domains);
-	pfreeany(c->modecfg_banner);
-	pfreeany(c->dnshostname);
-	pfreeany(c->redirect_to);
-	pfreeany(c->accept_redirect_to);
 	iface_endpoint_delref(&c->interface);
 
 	struct config *config = c->root_config;
@@ -246,7 +245,14 @@ static void discard_connection(struct connection **cp, bool connection_valid)
 		free_proposals(&config->child_proposals.p);
 		free_ikev2_proposals(&config->v2_ike_proposals);
 		free_ikev2_proposals(&config->v2_ike_auth_child_proposals);
-		FOR_EACH_ELEMENT(config->end, end) {
+		pfreeany(config->connalias);
+		pfreeany(config->dnshostname);
+		pfreeany(config->modecfg.dns);
+		pfreeany(config->modecfg.domains);
+		pfreeany(config->modecfg.banner);
+		pfreeany(config->redirect.to);
+		pfreeany(config->redirect.accept);
+		FOR_EACH_ELEMENT(end, config->end) {
 			pfreeany(end->client.updown);
 			if (end->host.cert.nss_cert != NULL) {
 				CERT_DestroyCertificate(end->host.cert.nss_cert);
@@ -276,7 +282,7 @@ int foreach_connection_by_alias(const char *alias,
 	while (next_connection_new2old(&cq)) {
 		struct connection *p = cq.c;
 
-		if (lsw_alias_cmp(alias, p->connalias))
+		if (lsw_alias_cmp(alias, p->config->connalias))
 			count += (*f)(p, arg, logger);
 	}
 	return count;
@@ -379,13 +385,13 @@ void delete_every_connection(void)
 ip_port end_host_port(const struct end *end, const struct end *other)
 {
 	unsigned port;
-	if (end->host->config->ikeport != 0) {
+	if (end->config->host.ikeport != 0) {
 		/*
 		 * The END's IKEPORT was specified in the config file.
 		 * Use that.
 		 */
-		port = end->host->config->ikeport;
-	} else if (other->host->config->ikeport != 0) {
+		port = end->config->host.ikeport;
+	} else if (other->config->host.ikeport != 0) {
 		/*
 		 * The other end's IKEPORT was specified in the config
 		 * file.  Since specifying an IKEPORT implies ESP
@@ -394,7 +400,7 @@ ip_port end_host_port(const struct end *end, const struct end *other)
 		 * NAT_IKE_UDP_PORT.
 		 */
 		port = NAT_IKE_UDP_PORT;
-	} else if (other->host_encap) {
+	} else if (other->host->encap) {
 		/*
 		 * See above.  Presumably an instance which previously
 		 * had a natted port and is being revived.
@@ -408,42 +414,33 @@ ip_port end_host_port(const struct end *end, const struct end *other)
 
 void update_ends_from_this_host_addr(struct end *this, struct end *that)
 {
-	const struct ip_info *afi = address_type(&this->host_addr);
-	if (afi == NULL) {
-		dbg("  %s.host_addr's address family is unknown; skipping %s()",
-		    this->config->leftright, __func__);
-		return;
-	}
-
-	if (address_is_any(this->host_addr)) {
-		dbg("  %s.host_addr's is %%any; skipping %s()",
-		    this->config->leftright, __func__);
-		return;
-	}
-
 	address_buf hab;
 	dbg("updating ends from %s.host_addr %s",
-	    this->config->leftright, str_address(&this->host_addr, &hab));
+	    this->config->leftright, str_address(&this->host->addr, &hab));
 
-	/* Default ID to IP (but only if not NO_IP -- WildCard) */
-	if (this->id.kind == ID_NONE && address_is_specified(this->host_addr)) {
-		this->id.kind = afi->id_ip_addr;
-		this->id.ip_addr = this->host_addr;
-		this->has_id_wildcards = false;
-		id_buf idb;
-		dbg("  updated %s.id to %s",
-		    this->config->leftright,
-		    str_id(&this->id, &idb));
+	if (!address_is_specified(this->host->addr)) {
+		dbg("  %s.host_addr's is unspecified (unset, ::, or 0.0.0.0); skipping",
+		    this->config->leftright);
+		return;
 	}
 
-	/* propagate this.HOST_ADDR to that.NEXT_HOP */
-	if (address_is_unset(&that->host_nexthop) ||
-	    address_is_any(that->host_nexthop)) {
-		that->host_nexthop = this->host_addr;
-		address_buf ab;
-		dbg("  updated %s.host_nexthop to %s",
-		    that->config->leftright,
-		    str_address(&that->host_nexthop, &ab));
+	const struct ip_info *afi = address_type(&this->host->addr);
+	passert(afi != NULL); /* since specified */
+
+	/*
+	 * Default ID to IP (but only if not NO_IP -- WildCard).
+	 */
+	if (this->host->id.kind == ID_NONE) {
+		struct id id = {
+			.kind = afi->id_ip_addr,
+			.ip_addr = this->host->addr,
+		};
+		id_buf old, new;
+		dbg("  updated %s.id from %s to %s",
+		    this->config->leftright,
+		    str_id(&this->host->id, &old),
+		    str_id(&id, &new));
+		this->host->id = id;
 	}
 
 	/*
@@ -452,10 +449,10 @@ void update_ends_from_this_host_addr(struct end *this, struct end *that)
 	 * NAT port (and also ESP=0 prefix messages).
 	 */
 	unsigned host_port = hport(end_host_port(this, that));
-	this->host_port = host_port;
-	dbg("  updated %s.host_port to %u",
+	dbg("  updated %s.host_port from %u to %u",
 	    this->config->leftright,
-	    this->host_port);
+	    this->host->port, host_port);
+	this->host->port = host_port;
 
 	/*
 	 * Default client to subnet containing only self.
@@ -472,12 +469,40 @@ void update_ends_from_this_host_addr(struct end *this, struct end *that)
 		 * For instance, the config file omitted subnet, but
 		 * specified protoport; merge that.
 		 */
-		this->client = selector_from_address_protoport(this->host_addr,
-							       this->config->protoport);
-		selector_buf sb;
-		dbg("  updated %s.client to %s",
+		ip_selector client = selector_from_address_protoport(this->host->addr,
+								     this->config->client.protoport);
+		selector_buf old, new;
+		dbg("  updated %s.client from %s to %s",
 		    this->config->leftright,
-		    str_selector_subnet_port(&this->client, &sb));
+		    str_selector_subnet_port(&this->client, &old),
+		    str_selector_subnet_port(&client, &new));
+		this->client = client;
+	}
+
+	/*
+	 * Propagate this.HOST_ADDR to that.NEXTHOP.
+	 * As in: THAT -> that.NEXTHOP -> THIS.
+	 */
+	if (!address_is_specified(that->host->nexthop)) {
+		address_buf old, new;
+		dbg("  updated %s.host_nexthop from %s to %s",
+		    that->config->leftright,
+		    str_address(&that->host->nexthop, &old),
+		    str_address(&this->host->addr, &new));
+		that->host->nexthop = this->host->addr;
+	}
+
+	/*
+	 * Propagate this.HOST_ADDR's address family to
+	 * that.HOST_ADDR.
+	 */
+	if (!address_is_specified(that->host->addr)) {
+		address_buf old, new;
+		dbg("  updated %s.host_addr from %s to %s",
+		    that->config->leftright,
+		    str_address(&that->host->addr, &old),
+		    str_address(&afi->address.unspec, &new));
+		that->host->addr = afi->address.unspec;
 	}
 }
 
@@ -503,11 +528,10 @@ void update_ends_from_this_host_addr(struct end *this, struct end *that)
 static void jam_end_host(struct jambuf *buf, const struct end *this, lset_t policy)
 {
 	/* HOST */
-	if (address_is_unset(&this->host_addr) ||
-	    address_is_any(this->host_addr)) {
-		if (this->host->config->type == KH_IPHOSTNAME) {
+	if (!address_is_specified(this->host->addr)) {
+		if (this->config->host.type == KH_IPHOSTNAME) {
 			jam_string(buf, "%dns");
-			jam(buf, "<%s>", this->host->config->addr_name);
+			jam(buf, "<%s>", this->config->host.addr_name);
 		} else {
 			switch (policy & (POLICY_GROUP | POLICY_OPPORTUNISTIC)) {
 			case POLICY_GROUP:
@@ -528,8 +552,8 @@ static void jam_end_host(struct jambuf *buf, const struct end *this, lset_t poli
 		 * XXX: only print anomalies: since the host address
 		 * is zero, so too should be the port.
 		 */
-		if (this->host_port != 0) {
-			jam(buf, ":%u", this->host_port);
+		if (this->host->port != 0) {
+			jam(buf, ":%u", this->host->port);
 		}
 	} else if (is_virtual_end(this)) {
 		jam_string(buf, "%virtual");
@@ -537,8 +561,8 @@ static void jam_end_host(struct jambuf *buf, const struct end *this, lset_t poli
 		 * XXX: only print anomalies: the host is %virtual
 		 * (what ever that means), so too should be the port.
 		 */
-		if (this->host_port != 0) {
-			jam(buf, ":%u", this->host_port);
+		if (this->host->port != 0) {
+			jam(buf, ":%u", this->host->port);
 		}
 	} else {
 		/* ADDRESS[:PORT][<HOSTNAME>] */
@@ -547,27 +571,25 @@ static void jam_end_host(struct jambuf *buf, const struct end *this, lset_t poli
 		 * valid, any hardwired IKEPORT or a port other than
 		 * IKE_UDP_PORT.
 		 */
-		bool include_port = (this->host->config->ikeport != 0 ||
-				     this->host_port != IKE_UDP_PORT);
+		bool include_port = (this->config->host.ikeport != 0 ||
+				     this->host->port != IKE_UDP_PORT);
 		if (!log_ip) {
 			/* ADDRESS(SENSITIVE) */
 			jam_string(buf, "<address>");
 		} else if (include_port) {
-			/* ADDRESS:PORT */
-			const struct ip_info *afi = address_type(&this->host_addr);
-			/* XXX: jam_address_wrapped()? */
-			afi->address.jam_wrapped(buf, afi, &this->host_addr.bytes);
-			jam(buf, ":%u", this->host_port);
+			/* [ADDRESS]:PORT */
+			jam_address_wrapped(buf, &this->host->addr);
+			jam(buf, ":%u", this->host->port);
 		} else {
 			/* ADDRESS */
-			jam_address(buf, &this->host_addr);
+			jam_address(buf, &this->host->addr);
 		}
 		/* [<HOSTNAME>] */
 		address_buf ab;
-		if (this->host->config->addr_name != NULL &&
-		    !streq(str_address(&this->host_addr, &ab),
-			   this->host->config->addr_name)) {
-			jam(buf, "<%s>", this->host->config->addr_name);
+		if (this->config->host.addr_name != NULL &&
+		    !streq(str_address(&this->host->addr, &ab),
+			   this->config->host.addr_name)) {
+			jam(buf, "<%s>", this->config->host.addr_name);
 		}
 	}
 }
@@ -581,7 +603,7 @@ static void jam_end_client(struct jambuf *buf, const struct end *this,
 		return;
 	}
 
-	if (selector_eq_address(this->client, this->host_addr)) {
+	if (selector_eq_address(this->client, this->host->addr)) {
 		return;
 	}
 
@@ -616,19 +638,19 @@ static void jam_end_id(struct jambuf *buf, const struct end *this)
 {
 	/* id, if different from host */
 	bool open_paren = false;
-	if (!(this->id.kind == ID_NONE ||
-	      (id_is_ipaddr(&this->id) &&
-	       sameaddr(&this->id.ip_addr, &this->host_addr)))) {
+	if (!(this->host->id.kind == ID_NONE ||
+	      (id_is_ipaddr(&this->host->id) &&
+	       sameaddr(&this->host->id.ip_addr, &this->host->addr)))) {
 		open_paren = true;
 		jam_string(buf, "[");
-		jam_id_bytes(buf, &this->id, jam_sanitized_bytes);
+		jam_id_bytes(buf, &this->host->id, jam_sanitized_bytes);
 	}
 
 	if (this->modecfg_server ||
 	    this->modecfg_client ||
-	    this->host->config->xauth.server ||
-	    this->host->config->xauth.client ||
-	    this->host->config->sendcert != cert_defaultcertpolicy) {
+	    this->config->host.xauth.server ||
+	    this->config->host.xauth.client ||
+	    this->config->host.sendcert != cert_defaultcertpolicy) {
 
 		if (open_paren) {
 			jam_string(buf, ",");
@@ -643,12 +665,12 @@ static void jam_end_id(struct jambuf *buf, const struct end *this)
 			jam_string(buf, "+MC");
 		if (this->cat)
 			jam_string(buf, "+CAT");
-		if (this->host->config->xauth.server)
+		if (this->config->host.xauth.server)
 			jam_string(buf, "+XS");
-		if (this->host->config->xauth.client)
+		if (this->config->host.xauth.client)
 			jam_string(buf, "+XC");
 
-		switch (this->host->config->sendcert) {
+		switch (this->config->host.sendcert) {
 		case CERT_NEVERSEND:
 			jam(buf, "+S-C");
 			break;
@@ -669,17 +691,17 @@ static void jam_end_id(struct jambuf *buf, const struct end *this)
 }
 
 static void jam_end_nexthop(struct jambuf *buf, const struct end *this,
-			    const struct end *that, bool filter_rnh,
+			    const struct end *that, bool skip_next_hop,
 			    enum left_right left_right)
 {
 	/* [---hop] */
-	if (that != NULL &&
-	    !filter_rnh &&
-	    !sameaddr(&this->host_nexthop, &that->host_addr)) {
+	if (!skip_next_hop &&
+	    address_is_specified(this->host->nexthop) &&
+	    !address_eq_address(this->host->nexthop, that->host->addr)) {
 		if (left_right == LEFT_END) {
 			jam_string(buf, "---");
 		}
-		jam_address(buf, &this->host_nexthop);
+		jam_address(buf, &this->host->nexthop);
 		if (left_right == RIGHT_END) {
 			jam_string(buf, "---");
 		}
@@ -687,7 +709,7 @@ static void jam_end_nexthop(struct jambuf *buf, const struct end *this,
 }
 
 void jam_end(struct jambuf *buf, const struct end *this, const struct end *that,
-	     enum left_right left_right, lset_t policy, bool filter_rnh)
+	     enum left_right left_right, lset_t policy, bool skip_next_hop)
 {
 	switch (left_right) {
 	case LEFT_END:
@@ -698,11 +720,11 @@ void jam_end(struct jambuf *buf, const struct end *this, const struct end *that,
 		/* [ID+OPTS] */
 		jam_end_id(buf, this);
 		/* ---NEXTHOP */
-		jam_end_nexthop(buf, this, that, filter_rnh, left_right);
+		jam_end_nexthop(buf, this, that, skip_next_hop, left_right);
 		break;
 	case RIGHT_END:
 		/* HOPNEXT--- */
-		jam_end_nexthop(buf, this, that, filter_rnh, left_right);
+		jam_end_nexthop(buf, this, that, skip_next_hop, left_right);
 		/* HOST */
 		jam_end_host(buf, this, policy);
 		/* [ID+OPTS] */
@@ -735,10 +757,9 @@ static char *format_connection(char *buf, size_t buf_len,
 /* spd_route's with end's get copied in xauth.c */
 void unshare_connection_end(struct connection *c, struct end *e)
 {
-	e->id = clone_id(&e->id, "unshare connection id");
 	e->virt = virtual_ip_addref(e->virt, HERE);
 	pexpect(e->sec_label.ptr == NULL);
-	e->host = &c->host[e->config->index];
+	e->host = &c->end[e->config->index].host;
 }
 
 /*
@@ -760,23 +781,7 @@ static void unshare_connection(struct connection *c, struct connection *t/*empla
 
 	c->foodgroup = clone_str(c->foodgroup, "connection foodgroup");
 
-	c->modecfg_dns = clone_str(c->modecfg_dns,
-				"connection modecfg_dns");
-	c->modecfg_domains = clone_str(c->modecfg_domains,
-				"connection modecfg_domains");
-	c->modecfg_banner = clone_str(c->modecfg_banner,
-				"connection modecfg_banner");
-	c->dnshostname = clone_str(c->dnshostname, "connection dnshostname");
-
-	/* duplicate any alias, adding spaces to the beginning and end */
-	c->connalias = clone_str(c->connalias, "connection alias");
-
 	c->vti_iface = clone_str(c->vti_iface, "connection vti_iface");
-
-	c->redirect_to = clone_str(c->redirect_to,\
-					"connection redirect_to");
-	c->accept_redirect_to = clone_str(c->accept_redirect_to,\
-					"connection accept_redirect_to");
 
 	c->interface = iface_endpoint_addref(t->interface);
 
@@ -787,6 +792,10 @@ static void unshare_connection(struct connection *c, struct connection *t/*empla
 		if (sr->spd_next != NULL) {
 			sr->spd_next = clone_thing(*sr->spd_next, "spd clone");
 		}
+	}
+
+	FOR_EACH_THING(end, c->local, c->remote) {
+		end->host.id = clone_id(&end->host.id, "unshare connection id");
 	}
 
 	if (c->pool !=  NULL)
@@ -848,17 +857,29 @@ static diag_t extract_client_afi(const struct whack_message *wm,
 }
 
 static int extract_end(struct connection *c,
-		       struct end *dst,
 		       struct config_end *config_end,
-		       const struct whack_end *src,
+		       struct end *dst,
 		       struct end *other_end,
+		       const struct whack_message *wm,
+		       const struct whack_end *src,
+		       const struct whack_end *other_src,
 		       const struct ip_info *host_afi,
 		       const struct ip_info *client_afi,
 		       struct logger *logger/*connection "..."*/)
 {
-	passert(dst->config == &config_end->client);
+	passert(dst->config == config_end);
 	const char *leftright = dst->config->leftright;
-	bool same_ca = 0;
+	bool same_ca = false;
+
+	/* XXX: still nasty; just less low-level */
+	if (range_size(src->pool_range) > 0) {
+		struct ip_pool *pool; /* ignore */
+		diag_t d = find_addresspool(src->pool_range, &pool);
+		if (d != NULL) {
+			llog_diag(RC_FATAL, logger, &d, "failed to add connection: ");
+			return -1;
+		}
+	}
 
 	/*
 	 * decode id, if any
@@ -866,7 +887,7 @@ static int extract_end(struct connection *c,
 	 * For %fromcert, the load_end_cert*() call will update it.
 	 */
 	if (src->id == NULL) {
-		dst->id.kind = ID_NONE;
+		dst->host->id.kind = ID_NONE;
 	} else {
 		/*
 		 * Cannot report errors due to low level nesting of functions,
@@ -874,14 +895,14 @@ static int extract_end(struct connection *c,
 		 * atoid() will log real failures like illegal DNS chars already,
 		 * and for @string ID's all chars are valid without processing.
 		 */
-		atoid(src->id, &dst->id);
+		atoid(src->id, &dst->host->id);
 	}
 
 	/* decode CA distinguished name, if any */
 	config_end->host.ca = empty_chunk;
 	if (src->ca != NULL) {
 		if (streq(src->ca, "%same")) {
-			same_ca = 1;
+			same_ca = true;
 		} else if (!streq(src->ca, "%any")) {
 			err_t ugh;
 
@@ -893,7 +914,7 @@ static int extract_end(struct connection *c,
 				     leftright, src->ca, ugh);
 			} else {
 				/* now try converting it back; isn't failing this a bug? */
-				ugh = parse_dn(config_end->host.ca);
+				ugh = parse_dn(ASN1(config_end->host.ca));
 				if (ugh != NULL) {
 					llog(RC_LOG, logger,
 					     "error parsing %s CA converted to DN: %s",
@@ -1044,32 +1065,158 @@ static int extract_end(struct connection *c,
 		}
 	}
 
-	/* does id have wildcards? */
-	dst->has_id_wildcards = id_count_wildcards(&dst->id) > 0;
-
 	/* the rest is simple copying of corresponding fields */
 	config_end->host.type = src->host_type;
-	dst->host_addr = src->host_addr;
+	dst->host->addr = src->host_addr;
 	config_end->host.addr_name = clone_str(src->host_addr_name, "host ip");
-	dst->host_nexthop = src->host_nexthop;
+	dst->host->nexthop = src->host_nexthop;
 	dst->host_srcip = src->host_srcip;
-	dst->host_vtiip = src->host_vtiip;
-	dst->ifaceip = src->ifaceip;
+	config_end->client.host_vtiip = src->host_vtiip;
+	config_end->client.ifaceip = src->ifaceip;
 	dst->cat = src->cat;
 	dst->pool_range = src->pool_range;
 
 	config_end->host.xauth.server = src->xauth_server;
 	config_end->host.xauth.client = src->xauth_client;
 	config_end->host.xauth.username = clone_str(src->xauth_username, "xauth username");
-	dst->eap = src->eap;
+	config_end->host.eap = src->eap;
 
-	config_end->host.authby = src->authby;
-
-	if (src->eap == IKE_EAP_NONE && src->authby == AUTHBY_EAPONLY) {
+	if (src->eap == IKE_EAP_NONE && src->auth == AUTH_EAPONLY) {
 		llog(RC_LOG_SERIOUS, logger, "failed to add connection: leftauth/rightauth can only be 'eaponly' when using leftautheap/rightautheap is not 'none'");
 		return -1;
 	}
 
+	/*
+	 * Determine the authentication from auth= and authby=.
+	 */
+
+	if (NEVER_NEGOTIATE(wm->policy) && src->auth != AUTH_UNSET && src->auth != AUTH_NEVER) {
+		/* AUTH_UNSET is updated below */
+		enum_buf ab;
+		llog(RC_FATAL, c->logger,
+		     "failed to add connection: %sauth=%s option is invalid for type=passthrough connection",
+		     leftright, str_enum_short(&keyword_auth_names, src->auth, &ab));
+		return -1;
+	}
+
+	/*
+	 * Note: this checks the whack message (WM), and not the
+	 * connection (C) being construct - it could be done before
+	 * extract_end(), but do it here.
+	 *
+	 * XXX: why not allow this?
+	 */
+	if ((src->auth == AUTH_UNSET) != (other_src->auth == AUTH_UNSET)) {
+		llog(RC_FATAL, c->logger,
+		     "failed to add connection: leftauth= and rightauth= must both be set or both be unset");
+		return -1;
+	}
+
+	/* value starting points */
+	struct authby authby = (NEVER_NEGOTIATE(wm->policy) ? AUTHBY_NEVER :
+				!authby_is_set(wm->authby) ? AUTHBY_DEFAULTS :
+				wm->authby);
+	enum keyword_auth auth = src->auth;
+
+	/*
+	 * IKEv1 determines AUTH from authby= (it ignores auth= and
+	 * bonus bits in authby=foo,bar).
+	 *
+	 * This logic still applies when NEVER_NEGOTIATE() - it turns
+	 * above AUTHBY_NEVER into AUTH_NEVER.
+	 */
+	if (wm->ike_version == IKEv1) {
+		/* override auth= using above authby= */
+		if (auth != AUTH_UNSET) {
+			llog(RC_FATAL, c->logger,
+			     "failed to add connection: %sauth= is not supported by IKEv1", leftright);
+			return -1;
+		}
+		auth = auth_from_authby(authby);
+		/* Force authby= to be consistent with selected AUTH */
+		authby = authby_from_auth(auth);
+		authby.ecdsa = false;
+		authby.rsasig_v1_5 = false;
+		if (!authby_is_set(authby)) {
+			/* just striped ECDSA say */
+			authby_buf ab;
+			llog(RC_FATAL, c->logger,
+			     "failed to add connection: authby=%s is invalid for IKEv1",
+			     str_authby(wm->authby, &ab));
+			return -1;
+		}
+		/* ignore bonus wm->authby (not authby) bits */
+		struct authby exclude = authby_not(authby);
+		struct authby supplied = wm->authby;
+		supplied.rsasig_v1_5 = false;
+		supplied.ecdsa = false;
+		struct authby unexpected = authby_and(supplied, exclude);
+		if (authby_is_set(unexpected)) {
+			authby_buf wb, ub;
+			llog(RC_FATAL, logger,
+			     "failed to add connection: additional %s in authby=%s is not supported by IKEv1",
+			     str_authby(unexpected, &ub),
+			     str_authby(supplied, &wb));
+			return -1;
+		}
+	}
+
+	struct authby authby_mask = {0};
+	switch (auth) {
+	case AUTH_RSASIG:
+		authby_mask = AUTHBY_RSASIG;
+		break;
+	case AUTH_ECDSA:
+		authby_mask = AUTHBY_ECDSA;
+		break;
+	case AUTH_PSK:
+		/* force only bit (not on by default) */
+		authby = (struct authby) { .psk = true, };
+		break;
+	case AUTH_NULL:
+		/* force only bit (not on by default) */
+		authby = (struct authby) { .null = true, };
+		break;
+	case AUTH_UNSET:
+		auth = auth_from_authby(authby);
+		break;
+	case AUTH_EAPONLY:
+		break;
+	case AUTH_NEVER:
+		break;
+	}
+
+	if (authby_is_set(authby_mask)) {
+		authby = authby_and(authby, authby_mask);
+		if (!authby_is_set(authby)) {
+			enum_buf ab;
+			authby_buf pb;
+			llog(RC_LOG_SERIOUS, logger,
+			     "failed to add connection: %sauth=%s expects authby=%s",
+			     leftright,
+			     str_enum_short(&keyword_auth_names, auth, &ab),
+			     str_authby(authby_mask, &pb));
+			return -1;
+		}
+	}
+
+	enum_buf eab;
+	authby_buf wabb;
+	authby_buf eabb;
+	dbg("fake %sauth=%s %sauthby=%s from whack authby %s",
+	    src->leftright, str_enum_short(&keyword_auth_names, auth, &eab),
+	    src->leftright, str_authby(authby, &eabb),
+	    str_authby(wm->authby, &wabb));
+	config_end->host.auth = auth;
+	config_end->host.authby = authby;
+
+	if (src->id != NULL && streq(src->id, "%fromcert")) {
+		if (auth == AUTH_PSK || auth == AUTH_NULL) {
+			llog(RC_FATAL, logger,
+			     "failed to add connection: ID cannot be specified as %%fromcert if PSK or AUTH-NULL is used");
+			return -1;
+		}
+	}
 
 	/* save some defaults */
 	config_end->client.subnet = src->client;
@@ -1124,7 +1271,7 @@ static int extract_end(struct connection *c,
 							     src->protoport);
 	}
 
-	dst->key_from_DNS_on_demand = src->key_from_DNS_on_demand;
+	config_end->host.key_from_DNS_on_demand = src->key_from_DNS_on_demand;
 	config_end->client.updown = clone_str(src->updown, "config_end.client.updown");
 	config_end->host.sendcert = src->sendcert == 0 ? CERT_SENDIFASKED : src->sendcert;
 	config_end->host.ikeport = src->host_ikeport;
@@ -1140,12 +1287,12 @@ static int extract_end(struct connection *c,
 	 * XXX this is WRONG, we should do this asynchronously, as part of
 	 * the normal loading process
 	 */
-	switch (dst->host->config->type) {
+	switch (dst->config->host.type) {
 	case KH_IPHOSTNAME:
 	{
 		err_t er = ttoaddress_dns(shunk1(config_end->host.addr_name),
-					  address_type(&dst->host_addr),
-					  &dst->host_addr);
+					  address_type(&dst->host->addr),
+					  &dst->host->addr);
 		if (er != NULL) {
 			llog(RC_COMMENT, logger,
 			     "failed to convert '%s' at load time: %s",
@@ -1190,46 +1337,6 @@ static int extract_end(struct connection *c,
 	return same_ca;
 }
 
-static diag_t check_connection_end(const struct whack_end *this,
-				   const struct whack_end *that,
-				   const struct whack_message *wm)
-{
-	/* ??? seems like a nasty test (in-band, low-level) */
-	/* XXX: still nasty; just less low-level */
-	if (range_size(this->pool_range) > 0) {
-		struct ip_pool *pool; /* ignore */
-		diag_t d = find_addresspool(this->pool_range, &pool);
-		if (d != NULL) {
-			return d;
-		}
-	}
-
-	/* MAKE this more sane in the face of unresolved IP addresses */
-	if (that->host_type != KH_IPHOSTNAME &&
-	    (address_is_unset(&that->host_addr) || address_is_any(that->host_addr))) {
-		/*
-		 * Other side is wildcard: we must check if other conditions
-		 * met.
-		 */
-		if (this->host_type != KH_IPHOSTNAME &&
-		    (address_is_unset(&this->host_addr) || address_is_any(this->host_addr))) {
-			return diag("connection %s must specify host IP address for our side",
-				    wm->name);
-		}
-	}
-
-	if (this->id != NULL && streq(this->id, "%fromcert")) {
-		lset_t auth_pol = (wm->policy & POLICY_ID_AUTH_MASK);
-
-		if (this->authby == AUTHBY_PSK || this->authby == AUTHBY_NULL ||
-			auth_pol == POLICY_PSK || auth_pol == POLICY_AUTH_NULL) {
-			return diag("ID cannot be specified as %%fromcert if PSK or AUTH-NULL is used");
-		}
-	}
-
-	return NULL; /* happy */
-}
-
 diag_t add_end_cert_and_preload_private_key(CERTCertificate *cert,
 					    struct end *end,
 					    struct config_end *config_end,
@@ -1263,7 +1370,7 @@ diag_t add_end_cert_and_preload_private_key(CERTCertificate *cert,
 	}
 
 	/* XXX: should this be after validity check? */
-	select_nss_cert_id(cert, &end->id);
+	select_nss_cert_id(cert, &end->host->id);
 
 	/* check validity of cert */
 	if (CERT_CheckCertValidTimes(cert, PR_Now(), false) !=
@@ -1273,7 +1380,7 @@ diag_t add_end_cert_and_preload_private_key(CERTCertificate *cert,
 	}
 
 	dbg("loading %s certificate \'%s\' pubkey", leftright, nickname);
-	if (!add_pubkey_from_nss_cert(&pluto_pubkeys, &end->id, cert, logger)) {
+	if (!add_pubkey_from_nss_cert(&pluto_pubkeys, &end->host->id, cert, logger)) {
 		/* XXX: push diag_t into add_pubkey_from_nss_cert()? */
 		return diag("%s certificate \'%s\' pubkey could not be loaded",
 			    leftright, nickname);
@@ -1391,18 +1498,8 @@ static bool extract_connection(const struct whack_message *wm,
 			       struct connection *c)
 {
 	diag_t d;
-
-	struct config *config = alloc_thing(struct config, "root config");
-	c->root_config = config; /* writeable; root only */
-	c->config = config; /* read only; shared */
-
+	struct config *config = c->root_config; /* writeable; root only */
 	passert(c->name != NULL); /* see alloc_connection() */
-
-	if ((wm->policy & POLICY_COMPRESS) && !can_do_IPcomp) {
-		llog(RC_FATAL, c->logger,
-		     "failed to add connection with compress because kernel is not configured to do IPCOMP");
-		return false;
-	}
 
 	if ((wm->policy & POLICY_TUNNEL) == LEMPTY) {
 		if (wm->sa_tfcpad != 0) {
@@ -1424,7 +1521,7 @@ static bool extract_connection(const struct whack_message *wm,
 		}
 	}
 
-	if (LIN(POLICY_AUTH_NEVER, wm->policy)) {
+	if (wm->authby.never) {
 		if (wm->prospective_shunt == SHUNT_UNSET ||
 		    wm->prospective_shunt == SHUNT_TRAP) {
 			llog(RC_FATAL, c->logger,
@@ -1432,18 +1529,19 @@ static bool extract_connection(const struct whack_message *wm,
 			return false;
 		}
 	}
-	if (wm->prospective_shunt != SHUNT_UNSET && wm->prospective_shunt != SHUNT_TRAP) {
-		if ((wm->policy & (POLICY_ID_AUTH_MASK & ~POLICY_AUTH_NEVER)) != LEMPTY) {
+	if (wm->prospective_shunt != SHUNT_UNSET &&
+	    wm->prospective_shunt != SHUNT_TRAP) {
+		if (!authby_eq(wm->authby, (struct authby) { .never = true, })) {
 			llog(RC_FATAL, c->logger,
-				    "failed to add connection: shunt connection cannot have authentication method other then authby=never");
+			     "failed to add connection: shunt connection cannot have authentication method other then authby=never");
 			return false;
 		}
 	} else {
 		switch (wm->policy & (POLICY_AUTHENTICATE | POLICY_ENCRYPT)) {
 		case LEMPTY:
-			if (!LIN(POLICY_AUTH_NEVER, wm->policy)) {
+			if (!wm->authby.never) {
 				llog(RC_FATAL, c->logger,
-					    "failed to add connection: non-shunt connection must have AH or ESP");
+				     "failed to add connection: non-shunt connection must have AH or ESP");
 				return false;
 			}
 			break;
@@ -1467,143 +1565,105 @@ static bool extract_connection(const struct whack_message *wm,
 #endif
 	}
 	config->ike_version = wm->ike_version;
+	static const struct ike_info ike_info[] = {
+		[0] = {
+			.version = 0,
+			.version_name = "INVALID",
+			.sa_type_name[IKE_SA] = "PARENT?!?",
+			.sa_type_name[IPSEC_SA] = "CHILD?!?",
+		},
+		[IKEv1] = {
+			.version = IKEv1,
+			.version_name = "IKEv1",
+			.sa_type_name[IKE_SA] = "ISAKMP SA",
+			.sa_type_name[IPSEC_SA] = "IPsec SA",
+		},
+		[IKEv2] = {
+			.version = IKEv2,
+			.version_name = "IKEv2",
+			.sa_type_name[IKE_SA] = "IKE SA",
+			.sa_type_name[IPSEC_SA] = "Child SA",
+		},
+	};
+	passert(wm->ike_version < elemsof(ike_info));
+	config->ike_info = &ike_info[wm->ike_version];
 
 	if (wm->policy & POLICY_OPPORTUNISTIC &&
-	    c->config->ike_version == IKEv1) {
+	    c->config->ike_version < IKEv2) {
 		llog(RC_FATAL, c->logger,
-			    "failed to add connection: opportunistic connection MUST have IKEv2");
+		     "failed to add connection: opportunistic connection MUST have IKEv2");
 		return false;
 	}
 
 	if (wm->policy & POLICY_MOBIKE &&
-	    c->config->ike_version == IKEv1) {
+	    c->config->ike_version < IKEv2) {
 		llog(RC_FATAL, c->logger,
-			    "failed to add connection: MOBIKE requires IKEv2");
+		     "failed to add connection: MOBIKE requires IKEv2");
 		return false;
 	}
 
 	if (wm->policy & POLICY_IKEV2_ALLOW_NARROWING &&
-	    c->config->ike_version == IKEv1) {
+	    c->config->ike_version < IKEv2) {
 		llog(RC_FATAL, c->logger,
-			    "failed to add connection: narrowing=yes requires IKEv2");
+		     "failed to add connection: narrowing=yes requires IKEv2");
 		return false;
 	}
 
 	if (wm->iketcp != IKE_TCP_NO &&
-	    c->config->ike_version != IKEv2) {
+	    c->config->ike_version < IKEv2) {
 		llog(RC_FATAL, c->logger,
-			    "failed to add connection: enable-tcp= requires IKEv2");
+		     "failed to add connection: enable-tcp= requires IKEv2");
 		return false;
 	}
 
 	if (wm->policy & POLICY_MOBIKE) {
 		if (kernel_ops->migrate_sa_check == NULL) {
 			llog(RC_FATAL, c->logger,
-				    "failed to add connection: MOBIKE not supported by %s interface",
-				    kernel_ops->kern_name);
+			     "failed to add connection: MOBIKE not supported by %s interface",
+			     kernel_ops->interface_name);
 			return false;
 		}
 		/* probe the interface */
 		err_t err = kernel_ops->migrate_sa_check(c->logger);
 		if (err != NULL) {
 			llog(RC_FATAL, c->logger,
-				    "failed to add connection: MOBIKE kernel support missing for %s interface: %s",
-				    kernel_ops->kern_name, err);
+			     "failed to add connection: MOBIKE kernel support missing for %s interface: %s",
+			     kernel_ops->interface_name, err);
 			return false;
 		}
 	}
 
-	if (wm->iketcp != IKE_TCP_NO && (wm->remote_tcpport == 0 || wm->remote_tcpport == 500)) {
-		llog(RC_FATAL, c->logger,
-			    "failed to add connection: tcp-remoteport cannot be 0 or 500");
-		return false;
-	}
+	/* RFC 8229 TCP encap*/
 
-	/* we could complain about a lot more whack strings */
 	if (NEVER_NEGOTIATE(wm->policy)) {
-		if (wm->ike != NULL) {
-			llog(RC_INFORMATIONAL, c->logger,
-				    "ignored ike= option for type=passthrough connection");
-		}
-		if (wm->esp != NULL) {
-			llog(RC_INFORMATIONAL, c->logger,
-				    "ignored esp= option for type=passthrough connection");
-		}
 		if (wm->iketcp != IKE_TCP_NO) {
 			llog(RC_INFORMATIONAL, c->logger,
-				    "ignored enable-tcp= option for type=passthrough connection");
+			     "ignored enable-tcp= option for type=passthrough connection");
 		}
-		if (wm->left.authby != AUTHBY_UNSET || wm->right.authby != AUTHBY_UNSET) {
+		/* cleanup inherited default */
+		c->iketcp = IKE_TCP_NO;
+		c->remote_tcpport = 0;
+	} else {
+		if (wm->iketcp != IKE_TCP_NO && (wm->remote_tcpport == 0 || wm->remote_tcpport == 500)) {
 			llog(RC_FATAL, c->logger,
-				    "failed to add connection: leftauth= / rightauth= options are invalid for type=passthrough connection");
+			     "failed to add connection: tcp-remoteport cannot be 0 or 500");
 			return false;
 		}
-	} else {
-		/* reject all bad combinations of authby with leftauth=/rightauth= */
-		if (wm->left.authby != AUTHBY_UNSET || wm->right.authby != AUTHBY_UNSET) {
-			if (c->config->ike_version == IKEv1) {
-				llog(RC_FATAL, c->logger,
-					    "failed to add connection: leftauth= and rightauth= require ikev2");
-				return false;
-			}
-			if (wm->left.authby == AUTHBY_UNSET || wm->right.authby == AUTHBY_UNSET) {
-				llog(RC_FATAL, c->logger,
-					    "failed to add connection: leftauth= and rightauth= must both be set or both be unset");
-				return false;
-			}
-			/* ensure no conflicts of set left/rightauth with (set or unset) authby= */
-			if (wm->left.authby == wm->right.authby) {
-
-				lset_t auth_pol = (wm->policy & POLICY_ID_AUTH_MASK);
-				const char *conflict = NULL;
-				switch (wm->left.authby) {
-				case AUTHBY_PSK:
-					if (auth_pol != POLICY_PSK && auth_pol != LEMPTY) {
-						conflict = "leftauthby=secret but authby= is not secret";
-					}
-					break;
-				case AUTHBY_NULL:
-					if (auth_pol != POLICY_AUTH_NULL && auth_pol != LEMPTY) {
-						conflict = "leftauthby=null but authby= is not null";
-					}
-					break;
-				case AUTHBY_NEVER:
-					if ((wm->policy & POLICY_ID_AUTH_MASK) != LEMPTY) {
-						conflict = "leftauthby=never but authby= is not never - double huh?";
-					}
-					break;
-				case AUTHBY_RSASIG:
-				case AUTHBY_ECDSA:
-					/* will be fixed later below */
-					break;
-				case AUTHBY_EAPONLY:
-					/* no conflict possible with symmetric POLICY flags */
-					break;
-				default:
-					bad_case(wm->left.authby);
-				}
-				if (conflict != NULL) {
-					policy_buf pb;
-					llog(RC_FATAL, c->logger,
-					     "failed to add connection: leftauth=%s and rightauth=%s conflict with authby=%s, %s",
-					     enum_name(&keyword_authby_names, wm->left.authby),
-					     enum_name(&keyword_authby_names, wm->right.authby),
-					     str_policy(wm->policy & POLICY_ID_AUTH_MASK, &pb),
-					     conflict);
-					return false;
-				}
-			} else {
-				if ((wm->left.authby == AUTHBY_PSK && wm->right.authby == AUTHBY_NULL) ||
-				    (wm->left.authby == AUTHBY_NULL && wm->right.authby == AUTHBY_PSK)) {
-					llog(RC_FATAL, c->logger,
-						    "failed to add connection: cannot mix PSK and NULL authentication (leftauth=%s and rightauth=%s)",
-						    enum_name(&keyword_authby_names, wm->left.authby),
-						    enum_name(&keyword_authby_names, wm->right.authby));
-					return false;
-				}
-			}
-		}
+		c->remote_tcpport = wm->remote_tcpport;
+		c->iketcp = wm->iketcp;
 	}
+
+	/* authentication (proof of identity) */
+
+	if (NEVER_NEGOTIATE(wm->policy)) {
+		dbg("ignore sighash, never negotiate");
+	} else if (c->config->ike_version == IKEv1) {
+		dbg("ignore sighash, IKEv1");
+	} else {
+		config->sighash_policy = wm->sighash_policy;
+	}
+
+	/* some port stuff */
 
 	if (wm->right.protoport.has_port_wildcard && wm->left.protoport.has_port_wildcard) {
 		llog(RC_FATAL, c->logger,
@@ -1642,21 +1702,24 @@ static bool extract_connection(const struct whack_message *wm,
 		client_afi = host_afi;
 	}
 
-	d = check_connection_end(&wm->right, &wm->left, wm);
-	if (d != NULL) {
-		llog_diag(RC_FATAL, c->logger, &d, "failed to add connection: ");
-		return false;
-	}
-	d = check_connection_end(&wm->left, &wm->right, wm);
-	if (d != NULL) {
-		llog_diag(RC_FATAL, c->logger, &d, "failed to add connection: ");
+	/*
+	 * When the other side is wildcard: we must check if other
+	 * conditions met.
+	 *
+	 * MAKE this more sane in the face of unresolved IP
+	 * addresses.
+	 */
+	if (wm->left.host_type != KH_IPHOSTNAME && !address_is_specified(wm->left.host_addr) &&
+	    wm->right.host_type != KH_IPHOSTNAME && !address_is_specified(wm->right.host_addr)) {
+		llog(RC_FATAL, c->logger,
+		     "failed to add connection: must specify host IP address for our side");
 		return false;
 	}
 
 	/* duplicate any alias, adding spaces to the beginning and end */
-	c->connalias = clone_str(wm->connalias, "connection alias");
+	config->connalias = clone_str(wm->connalias, "connection alias");
 
-	c->dnshostname = clone_str(wm->dnshostname, "connection dnshostname");
+	config->dnshostname = clone_str(wm->dnshostname, "connection dnshostname");
 	c->policy = wm->policy;
 
 	switch (wm->prospective_shunt) {
@@ -1733,31 +1796,6 @@ static bool extract_connection(const struct whack_message *wm,
 		config->failure_shunt = SHUNT_NONE;
 	}
 
-	/* ignore IKEv2 ECDSA and legacy RSA policies for IKEv1 connections */
-	if (c->config->ike_version == IKEv1)
-		c->policy = (c->policy & ~(POLICY_ECDSA | POLICY_RSASIG_v1_5));
-	/* ignore symmetrical defaults if we got left/rightauth */
-	if (wm->left.authby != wm->right.authby)
-		c->policy = c->policy & ~POLICY_ID_AUTH_MASK;
-	/* remove default pubkey policy if left/rightauth is specified */
-	if (wm->left.authby == wm->right.authby) {
-		if (wm->left.authby == AUTHBY_RSASIG)
-			c->policy = (c->policy & ~(POLICY_ECDSA));
-		if (wm->left.authby == AUTHBY_ECDSA)
-			c->policy = (c->policy & ~(POLICY_RSASIG | POLICY_RSASIG_v1_5));
-	}
-
-	/* ignore supplied sighash and ECDSA (from defaults) for IKEv1 */
-	if (c->config->ike_version == IKEv2) {
-		config->sighash_policy = wm->sighash_policy;
-	}
-
-	if (NEVER_NEGOTIATE(c->policy)) {
-		/* cleanup inherited default */
-		c->iketcp = IKE_TCP_NO;
-		c->remote_tcpport = 0;
-	}
-
 	/*
 	 * Should ESN be disabled?
 	 *
@@ -1803,178 +1841,154 @@ static bool extract_connection(const struct whack_message *wm,
 		c->policy |= POLICY_ESN_NO;
 	}
 
+	connection_buf cb;
 	policy_buf pb;
-	dbg("added new %s connection %s with policy %s",
-	    enum_name(&ike_version_names, c->config->ike_version),
-	    c->name, str_connection_policies(c, &pb));
+	dbg("added new %s connection "PRI_CONNECTION" with policy %s",
+	    c->config->ike_info->version_name,
+	    pri_connection(c, &cb), str_connection_policies(c, &pb));
+
+	/* IKE cipher suites */
 
 	if (NEVER_NEGOTIATE(wm->policy)) {
-		/* set default to AUTHBY_NEVER if unset and we do not expect to do IKE */
-		if (wm->left.authby == AUTHBY_UNSET && wm->right.authby == AUTHBY_UNSET) {
-			if ((c->policy & POLICY_ID_AUTH_MASK) == LEMPTY) {
-				/* authby= was also not specified - fill in default */
-				c->policy |= POLICY_AUTH_NEVER;
-				policy_buf pb;
-				dbg("no AUTH policy was set for type=passthrough - defaulting to %s",
-				    str_policy(c->policy & POLICY_ID_AUTH_MASK, &pb));
-			}
+		if (wm->ike != NULL) {
+			llog(RC_INFORMATIONAL, c->logger,
+			     "ignored ike= option for type=passthrough connection");
 		}
-	} else {
-		/* set default to RSASIG if unset and we expect to do IKE */
-		if (wm->left.authby == AUTHBY_UNSET && wm->right.authby == AUTHBY_UNSET) {
-			 if ((c->policy & POLICY_ID_AUTH_MASK) == LEMPTY) {
-				/* authby= was also not specified - fill in default */
-				c->policy |= POLICY_DEFAULT;
-				policy_buf pb;
-				dbg("no AUTH policy was set - defaulting to %s",
-				    str_policy(c->policy & POLICY_ID_AUTH_MASK, &pb));
-			}
-		}
+	} else if (!wm->authby.never && (wm->ike != NULL ||
+					 wm->ike_version == IKEv2)) {
+		const struct proposal_policy proposal_policy = {
+			/* logic needs to match pick_initiator() */
+			.version = c->config->ike_version,
+			.alg_is_ok = ike_alg_is_ike,
+			.pfs = LIN(POLICY_PFS, wm->policy),
+			.check_pfs_vs_dh = false,
+			.logger_rc_flags = ALL_STREAMS|RC_LOG,
+			.logger = c->logger, /* on-stack */
+			/* let defaults stumble on regardless */
+			.ignore_parser_errors = (wm->ike == NULL),
+		};
 
-		/* fixup symmetric policy flags based on asymmetric ones */
-		if ((wm->left.authby == AUTHBY_NULL && wm->right.authby == AUTHBY_RSASIG) ||
-		    (wm->left.authby == AUTHBY_RSASIG && wm->right.authby == AUTHBY_NULL)) {
-			c->policy |= POLICY_RSASIG;
-		}
-		if ((wm->left.authby == AUTHBY_NULL && wm->right.authby == AUTHBY_ECDSA) ||
-		    (wm->left.authby == AUTHBY_ECDSA && wm->right.authby == AUTHBY_NULL)) {
-			c->policy |= POLICY_ECDSA;
-		}
+		struct proposal_parser *parser = ike_proposal_parser(&proposal_policy);
+		config->ike_proposals.p = proposals_from_str(parser, wm->ike);
 
-		/* IKE cipher suites */
-
-		if (!LIN(POLICY_AUTH_NEVER, wm->policy) &&
-		    (wm->ike != NULL || c->config->ike_version == IKEv2)) {
-			const struct proposal_policy proposal_policy = {
-				/* logic needs to match pick_initiator() */
-				.version = c->config->ike_version,
-				.alg_is_ok = ike_alg_is_ike,
-				.pfs = LIN(POLICY_PFS, wm->policy),
-				.check_pfs_vs_dh = false,
-				.logger_rc_flags = ALL_STREAMS|RC_LOG,
-				.logger = c->logger, /* on-stack */
-				/* let defaults stumble on regardless */
-				.ignore_parser_errors = (wm->ike == NULL),
-			};
-
-			struct proposal_parser *parser = ike_proposal_parser(&proposal_policy);
-			config->ike_proposals.p = proposals_from_str(parser, wm->ike);
-
-			if (c->config->ike_proposals.p == NULL) {
-				pexpect(parser->diag != NULL); /* something */
-				llog_diag(RC_FATAL, c->logger, &parser->diag,
-					 "failed to add connection: ");
-				free_proposal_parser(&parser);
-				/* caller will free C */
-				return false;
-			}
+		if (c->config->ike_proposals.p == NULL) {
+			pexpect(parser->diag != NULL); /* something */
+			llog_diag(RC_FATAL, c->logger, &parser->diag,
+				  "failed to add connection: ");
 			free_proposal_parser(&parser);
+			/* caller will free C */
+			return false;
+		}
+		free_proposal_parser(&parser);
 
-			/* from here on, error returns should alg_info_free(&c->ike_proposals->ai); */
-
-			LSWDBGP(DBG_BASE, buf) {
-				jam_string(buf, "ike (phase1) algorithm values: ");
-				jam_proposals(buf, c->config->ike_proposals.p);
-			}
-
-			if (c->config->ike_version == IKEv2) {
-				dbg("constructing local IKE proposals for %s", c->name);
-				config->v2_ike_proposals =
-					ikev2_proposals_from_proposals(IKEv2_SEC_PROTO_IKE,
-								       config->ike_proposals.p,
-								       c->logger);
-				llog_v2_proposals(LOG_STREAM/*not-whack*/|RC_LOG, c->logger,
-						  config->v2_ike_proposals,
-						  "IKE SA proposals");
-			}
+		LSWDBGP(DBG_BASE, buf) {
+			jam_string(buf, "ike (phase1) algorithm values: ");
+			jam_proposals(buf, c->config->ike_proposals.p);
 		}
 
-		/* ESP or AH cipher suites (but not both) */
-
-		if (wm->esp != NULL ||
-		    (c->config->ike_version == IKEv2 &&
-		     (c->policy & (POLICY_ENCRYPT|POLICY_AUTHENTICATE)))) {
-			const char *esp = wm->esp != NULL ? wm->esp : "";
-			dbg("from whack: got --esp=%s", esp);
-
-			const struct proposal_policy proposal_policy = {
-				/*
-				 * logic needs to match pick_initiator()
-				 *
-				 * XXX: Once pluto is changed to IKEv1 XOR
-				 * IKEv2 it should be possible to move this
-				 * magic into pluto proper and instead pass a
-				 * simple boolean.
-				 */
-				.version = c->config->ike_version,
-				.alg_is_ok = kernel_alg_is_ok,
-				.pfs = LIN(POLICY_PFS, wm->policy),
-				.check_pfs_vs_dh = true,
-				.logger_rc_flags = ALL_STREAMS|RC_LOG,
-				.logger = c->logger, /* on-stack */
-				/* let defaults stumble on regardless */
-				.ignore_parser_errors = (wm->esp == NULL),
-			};
-
-			/*
-			 * We checked above that exactly one of
-			 * POLICY_ENCRYPT and POLICY_AUTHENTICATE is on.
-			 * The only difference in processing is which
-			 * function is called (and those functions are
-			 * almost identical).
-			 */
-			struct proposal_parser *(*fn)(const struct proposal_policy *policy) =
-				(c->policy & POLICY_ENCRYPT) ? esp_proposal_parser :
-				(c->policy & POLICY_AUTHENTICATE) ? ah_proposal_parser :
-				NULL;
-			passert(fn != NULL);
-			struct proposal_parser *parser = fn(&proposal_policy);
-			config->child_proposals.p = proposals_from_str(parser, wm->esp);
-			if (c->config->child_proposals.p == NULL) {
-				pexpect(parser->diag != NULL);
-				llog_diag(RC_FATAL, c->logger, &parser->diag,
-					 "failed to add connection: ");
-				free_proposal_parser(&parser);
-				/* caller will free C */
-				return false;
-			}
-			free_proposal_parser(&parser);
-
-			/* from here on, error returns should alg_info_free(&c->child_proposals->ai); */
-
-			LSWDBGP(DBG_BASE, buf) {
-				jam_string(buf, "ESP/AH string values: ");
-				jam_proposals(buf, c->config->child_proposals.p);
-			};
-
-			/*
-			 * For IKEv2, also generate the Child proposal
-			 * that will be used during IKE AUTH.
-			 *
-			 * Since a Child SA established during an
-			 * IKE_AUTH exchange does not propose DH
-			 * (keying material is taken from the IKE SA's
-			 * SKEYSEED), DH is stripped from the
-			 * proposals.
-			 *
-			 * Since only things that affect this proposal
-			 * suite are the connection's .policy bits and
-			 * the contents .child_proposals, and
-			 * modifiying those triggers the creation of a
-			 * new connection (true?), the connection can
-			 * be cached.
-			 */
-			if (c->config->ike_version == IKEv2) {
-				/* UNSET_GROUP means strip DH from the proposal. */
-				config->v2_ike_auth_child_proposals =
-					get_v2_child_proposals(c, "loading config", &unset_group,
+		if (c->config->ike_version == IKEv2) {
+			connection_buf cb;
+			dbg("constructing local IKE proposals for "PRI_CONNECTION,
+			    pri_connection(c, &cb));
+			config->v2_ike_proposals =
+				ikev2_proposals_from_proposals(IKEv2_SEC_PROTO_IKE,
+							       config->ike_proposals.p,
 							       c->logger);
-				llog_v2_proposals(LOG_STREAM/*not-whack*/|RC_LOG, c->logger,
-						  config->v2_ike_auth_child_proposals,
-						  "Child SA proposals");
-			}
+			llog_v2_proposals(LOG_STREAM/*not-whack*/|RC_LOG, c->logger,
+					  config->v2_ike_proposals,
+					  "IKE SA proposals");
 		}
+	}
 
+	/* ESP or AH cipher suites (but not both) */
+
+	if (NEVER_NEGOTIATE(wm->policy)) {
+		if (wm->esp != NULL) {
+			llog(RC_INFORMATIONAL, c->logger,
+			     "ignored esp= option for type=passthrough connection");
+		}
+	} else if (wm->esp != NULL ||
+		   (c->config->ike_version == IKEv2 &&
+		    (c->policy & (POLICY_ENCRYPT|POLICY_AUTHENTICATE)))) {
+		const char *esp = wm->esp != NULL ? wm->esp : "";
+		dbg("from whack: got --esp=%s", esp);
+
+		const struct proposal_policy proposal_policy = {
+			/*
+			 * logic needs to match pick_initiator()
+			 *
+			 * XXX: Once pluto is changed to IKEv1 XOR
+			 * IKEv2 it should be possible to move this
+			 * magic into pluto proper and instead pass a
+			 * simple boolean.
+			 */
+			.version = c->config->ike_version,
+			.alg_is_ok = kernel_alg_is_ok,
+			.pfs = LIN(POLICY_PFS, wm->policy),
+			.check_pfs_vs_dh = true,
+			.logger_rc_flags = ALL_STREAMS|RC_LOG,
+			.logger = c->logger, /* on-stack */
+			/* let defaults stumble on regardless */
+			.ignore_parser_errors = (wm->esp == NULL),
+		};
+
+		/*
+		 * We checked above that exactly one of POLICY_ENCRYPT
+		 * and POLICY_AUTHENTICATE is on.  The only difference
+		 * in processing is which function is called (and
+		 * those functions are almost identical).
+		 */
+		struct proposal_parser *(*fn)(const struct proposal_policy *policy) =
+			(c->policy & POLICY_ENCRYPT) ? esp_proposal_parser :
+			(c->policy & POLICY_AUTHENTICATE) ? ah_proposal_parser :
+			NULL;
+		passert(fn != NULL);
+		struct proposal_parser *parser = fn(&proposal_policy);
+		config->child_proposals.p = proposals_from_str(parser, wm->esp);
+		if (c->config->child_proposals.p == NULL) {
+			pexpect(parser->diag != NULL);
+			llog_diag(RC_FATAL, c->logger, &parser->diag,
+				  "failed to add connection: ");
+			free_proposal_parser(&parser);
+			/* caller will free C */
+			return false;
+		}
+		free_proposal_parser(&parser);
+
+		LSWDBGP(DBG_BASE, buf) {
+			jam_string(buf, "ESP/AH string values: ");
+			jam_proposals(buf, c->config->child_proposals.p);
+		};
+
+		/*
+		 * For IKEv2, also generate the Child proposal that
+		 * will be used during IKE AUTH.
+		 *
+		 * Since a Child SA established during an IKE_AUTH
+		 * exchange does not propose DH (keying material is
+		 * taken from the IKE SA's SKEYSEED), DH is stripped
+		 * from the proposals.
+		 *
+		 * Since only things that affect this proposal suite
+		 * are the connection's .policy bits and the contents
+		 * .child_proposals, and modifiying those triggers the
+		 * creation of a new connection (true?), the
+		 * connection can be cached.
+		 */
+		if (c->config->ike_version == IKEv2) {
+			/* UNSET_GROUP means strip DH from the proposal. */
+			config->v2_ike_auth_child_proposals =
+				get_v2_child_proposals(c, "loading config", &unset_group,
+						       c->logger);
+			llog_v2_proposals(LOG_STREAM/*not-whack*/|RC_LOG, c->logger,
+					  config->v2_ike_auth_child_proposals,
+					  "Child SA proposals");
+		}
+	}
+
+	if (NEVER_NEGOTIATE(wm->policy)) {
+		dbg("skipping over misc settings");
+	} else {
 		config->nic_offload = wm->nic_offload;
 		c->sa_ike_life_seconds = wm->sa_ike_life_seconds;
 		c->sa_ipsec_life_seconds = wm->sa_ipsec_life_seconds;
@@ -2018,10 +2032,25 @@ static bool extract_connection(const struct whack_message *wm,
 			}
 		}
 
-		/* RFC 3706 DPD */
-		c->dpd_delay = wm->dpd_delay;
-		c->dpd_timeout = wm->dpd_timeout;
-		c->dpd_action = wm->dpd_action;
+		/* IKEv1's RFC 3706 DPD */
+		config->dpd.action = wm->dpd_action;
+		switch (wm->ike_version) {
+		case IKEv1:
+			if (deltasecs(wm->dpd_delay) > 0 &&
+			    deltasecs(wm->dpd_timeout) > 0) {
+				config->dpd.delay = wm->dpd_delay;
+				config->dpd.timeout = wm->dpd_timeout;
+			} else if (deltasecs(wm->dpd_delay) > 0 ||
+				   deltasecs(wm->dpd_timeout) > 0) {
+				llog(RC_LOG_SERIOUS, c->logger,
+				     "IKEv1 DPD requres both dpddelay and dpdtimeout");
+			}
+			break;
+		case IKEv2:
+			config->dpd.delay = wm->dpd_delay;
+			config->dpd.timeout = wm->dpd_timeout; /* XXX: to-be-deleted */
+			break;
+		}
 
 		/* Cisco interop: remote peer type */
 		c->remotepeertype = wm->remotepeertype;
@@ -2031,25 +2060,43 @@ static bool extract_connection(const struct whack_message *wm,
 		c->encaps = wm->encaps;
 		c->nat_keepalive = wm->nat_keepalive;
 		c->ikev1_natt = wm->ikev1_natt;
-		c->initial_contact = wm->initial_contact;
-		c->cisco_unity = wm->cisco_unity;
-		c->fake_strongswan = wm->fake_strongswan;
-		c->send_vendorid = wm->send_vendorid;
+		config->send_initial_contact = wm->initial_contact;
+		config->send_vid_cisco_unity = wm->cisco_unity;
+		config->send_vid_fake_strongswan = wm->fake_strongswan;
+		config->send_vendorid = wm->send_vendorid;
 		c->send_ca = wm->send_ca;
-		c->xauthby = wm->xauthby;
-		c->xauthfail = wm->xauthfail;
+		config->xauthby = wm->xauthby;
+		config->xauthfail = wm->xauthfail;
 
-		c->modecfg_dns = clone_str(wm->modecfg_dns, "connection modecfg_dns");
-		c->modecfg_domains = clone_str(wm->modecfg_domains, "connection modecfg_domains");
-		c->modecfg_banner = clone_str(wm->modecfg_banner, "connection modecfg_banner");
+		err_t e = ttoaddress_list_num(shunk1(wm->modecfg_dns), ", ",
+					      /* IKEv1 doesn't do IPv6 */
+					      (wm->ike_version == IKEv1 ? &ipv4_info : NULL),
+					      &config->modecfg.dns);
+		if (e != NULL) {
+			llog(RC_FATAL, c->logger,
+			     "failed to add connection: modecfgdns=%s invalid: %s",
+			     wm->modecfg_dns, e);
+			/* caller will free C */
+			return false;
+		}
+
+		config->modecfg.domains = clone_shunk_tokens(shunk1(wm->modecfg_domains),
+							     ", ", HERE);
+		if (wm->ike_version == IKEv1 &&
+		    config->modecfg.domains != NULL &&
+		    config->modecfg.domains[1].ptr != NULL) {
+			llog(RC_LOG_SERIOUS, c->logger,
+			     "IKEv1 only uses the first domain in modecfgdomain=%s",
+			     wm->modecfg_domains);
+			config->modecfg.domains[1] = null_shunk;
+		}
+
+		config->modecfg.banner = clone_str(wm->modecfg_banner, "connection modecfg_banner");
+
 
 		/* RFC 5685 - IKEv2 Redirect mechanism */
-		c->redirect_to = clone_str(wm->redirect_to, "connection redirect_to");
-		c->accept_redirect_to = clone_str(wm->accept_redirect_to, "connection accept_redirect_to");
-
-		/* RFC 8229 TCP encap*/
-		c->remote_tcpport = wm->remote_tcpport;
-		c->iketcp = wm->iketcp;
+		config->redirect.to = clone_str(wm->redirect_to, "connection redirect_to");
+		config->redirect.accept = clone_str(wm->accept_redirect_to, "connection accept_redirect_to");
 
 		/*
 		 * parse mark and mask values form the mark/mask string
@@ -2106,7 +2153,7 @@ static bool extract_connection(const struct whack_message *wm,
 	c->nflog_group = wm->nflog_group;
 	c->sa_priority = wm->sa_priority;
 	c->sa_tfcpad = wm->sa_tfcpad;
-	c->send_no_esp_tfc = wm->send_no_esp_tfc;
+	config->send_no_esp_tfc = wm->send_no_esp_tfc;
 
 	/*
 	 * Since security labels use the same REQID for everything,
@@ -2116,8 +2163,9 @@ static bool extract_connection(const struct whack_message *wm,
 		       wm->ike_version != IKEv2 ? /*generated later*/0 :
 		       wm->sec_label != NULL ? gen_reqid() :
 		       /*generated later*/0);
-	dbg("%s c->sa_reqid=%d because wm->sa_reqid=%d and sec-label=%s",
-	    c->name, c->sa_reqid, wm->sa_reqid,
+	dbg(PRI_CONNECTION" c->sa_reqid=%d because wm->sa_reqid=%d and sec-label=%s",
+	    pri_connection(c, &cb),
+	    c->sa_reqid, wm->sa_reqid,
 	    (wm->ike_version != IKEv2 ? "not-IKEv2" :
 	     wm->sec_label != NULL ? wm->sec_label :
 	     "n/a"));
@@ -2140,37 +2188,15 @@ static bool extract_connection(const struct whack_message *wm,
 	}
 
 	/*
-	 * At this point THIS and THAT are disoriented so
-	 * distinguishing one as local and the other as remote is
-	 * pretty much meaningless.
+	 * Unpack and verify the ends.
 	 *
-	 * Somewhat arbitrarially (as in this is the way it's always
-	 * been) start with:
-	 *
-	 *    LEFT == LOCAL / THIS
-	 *    RIGHT == REMOTE / THAT
+	 * This choice of left/right must match alloc_connection().
 	 */
 
-	c->local = &config->end[LEFT_END]; /* this */
-	c->remote = &config->end[RIGHT_END]; /* that */
-	struct end *client_ends[] = {
-		[LEFT_END] = &c->spd.this,
-		[RIGHT_END] = &c->spd.that,
+	struct end *client_spd[] = {
+		[LEFT_END] = c->end[LEFT_END].client.spd,
+		[RIGHT_END] = c->end[RIGHT_END].client.spd,
 	};
-
-	FOR_EACH_THING(lr, LEFT_END, RIGHT_END) {
-		/* "left" or "right" */
-		const char *leftright =
-			(lr == LEFT_END ? "left" :
-			 lr == RIGHT_END ? "right" :
-			 NULL);
-		passert(leftright != NULL);
-		config->end[lr].client.leftright = leftright;
-		config->end[lr].client.index = lr;
-		client_ends[lr]->host = &c->host[lr]; /*clone must update*/
-		client_ends[lr]->config = &config->end[lr].client;
-		c->host[lr].config = &config->end[lr].host;
-	}
 
 	const struct whack_end *whack_ends[] = {
 		[LEFT_END] = &wm->left,
@@ -2179,73 +2205,64 @@ static bool extract_connection(const struct whack_message *wm,
 
 	int same_ca[LEFT_RIGHT_ROOF] = { 0, };
 
-	FOR_EACH_THING(lr, LEFT_END, RIGHT_END) {
-		int opp = (lr + 1) % LEFT_RIGHT_ROOF;
-		same_ca[lr] = extract_end(c,
-					  client_ends[lr],
-					  &config->end[lr],
-					  whack_ends[lr],
-					  client_ends[opp],
-					  host_afi, client_afi,
-					  c->logger);
-		if (same_ca[lr] < 0) {
+	FOR_EACH_THING(this, LEFT_END, RIGHT_END) {
+		int that = (this + 1) % LEFT_RIGHT_ROOF;
+		same_ca[this] = extract_end(c, &config->end[this],
+					    client_spd[this], client_spd[that],
+					    wm, whack_ends[this], whack_ends[that],
+					    host_afi, client_afi, c->logger);
+		if (same_ca[this] < 0) {
 			return false;
 		}
 	}
 
-	FOR_EACH_THING(lr, LEFT_END, RIGHT_END) {
-		int opp = (lr + 1) % LEFT_RIGHT_ROOF;
-		if (same_ca[opp] == 1) {
-			config->end[opp].host.ca = clone_hunk(config->end[lr].host.ca,
-							     "same ca");
+	FOR_EACH_THING(this, LEFT_END, RIGHT_END) {
+		int that = (this + 1) % LEFT_RIGHT_ROOF;
+		if (same_ca[that] == 1) {
+			config->end[that].host.ca = clone_hunk(config->end[this].host.ca,
+							       "same ca");
 			break;
 		}
 	}
 
-	if (c->local->host.xauth.server || c->remote->host.xauth.server)
+	if (c->local->config->host.xauth.server || c->remote->config->host.xauth.server)
 		c->policy |= POLICY_XAUTH;
 
 	update_ends_from_this_host_addr(&c->spd.this, &c->spd.that);
 	update_ends_from_this_host_addr(&c->spd.that, &c->spd.this);
 
 	/*
-	 * If both left/rightauth is unset, fill it in with
-	 * (preferred) symmetric policy.
+	 * Cross-check the auth= vs authby= results.
 	 */
-	if (wm->left.authby == AUTHBY_UNSET &&
-	    wm->right.authby == AUTHBY_UNSET) {
-		enum keyword_authby authby;
-		if (c->policy & POLICY_RSASIG)
-			authby = AUTHBY_RSASIG;
-		else if (c->policy & POLICY_ECDSA)
-			authby = AUTHBY_ECDSA;
-		else if (c->policy & POLICY_PSK)
-			authby = AUTHBY_PSK;
-		else if (c->policy & POLICY_AUTH_NULL)
-			authby = AUTHBY_NULL;
-		else
-			authby = AUTHBY_UNSET;
-		config->end[LEFT_END].host.authby = authby;
-		config->end[RIGHT_END].host.authby = authby;
-	}
 
-	/* if left/rightauth are set, but symmetric policy is not, fill it in */
-	if (wm->left.authby == wm->right.authby) {
-		switch (wm->left.authby) {
-		case AUTHBY_RSASIG:
-			c->policy |= POLICY_RSASIG;
-			break;
-		case AUTHBY_ECDSA:
-			c->policy |= POLICY_ECDSA;
-			break;
-		case AUTHBY_PSK:
-			c->policy |= POLICY_PSK;
-			break;
-		case AUTHBY_NULL:
-			c->policy |= POLICY_AUTH_NULL;
-			break;
-		default:
-			break;
+	if (NEVER_NEGOTIATE(c->policy)) {
+		if (!PEXPECT(c->logger,
+			     c->local->config->host.auth == AUTH_NEVER &&
+			     c->remote->config->host.auth == AUTH_NEVER)) {
+			return false;
+		}
+	} else {
+		if (c->local->config->host.auth == AUTH_UNSET ||
+		    c->remote->config->host.auth == AUTH_UNSET) {
+			/*
+			 * Since an unset auth is set from authby,
+			 * authby= must have somehow been blanked out
+			 * or left with something useless (such as
+			 * never).
+			 */
+			llog(RC_FATAL, c->logger, "no authentication (auth=, authby=) was set");
+			return false;
+		}
+
+		if ((c->local->config->host.auth == AUTH_PSK && c->remote->config->host.auth == AUTH_NULL) ||
+		    (c->local->config->host.auth == AUTH_NULL && c->remote->config->host.auth == AUTH_PSK)) {
+			llog(RC_FATAL, c->logger,
+			     "failed to add connection: cannot mix PSK and NULL authentication (%sauth=%s and %sauth=%s)",
+			     c->local->config->leftright,
+			     enum_name(&keyword_auth_names, c->local->config->host.auth),
+			     c->remote->config->leftright,
+			     enum_name(&keyword_auth_names, c->remote->config->host.auth));
+			return false;
 		}
 	}
 
@@ -2255,28 +2272,34 @@ static bool extract_connection(const struct whack_message *wm,
 	/* set internal fields */
 	c->instance_serial = 0;
 	c->interface = NULL; /* initializing */
-	c->spd.routing = RT_UNROUTED;
+
+	/* should be true */
+	pexpect(c->spd.routing == RT_UNROUTED);
+	pexpect(c->spd.eroute_owner == SOS_NOBODY);
+	/* leave a breadcrumb */
+	set_spd_routing(&c->spd, RT_UNROUTED);
+	set_spd_owner(&c->spd, SOS_NOBODY);
+
 	c->newest_ike_sa = SOS_NOBODY;
 	c->newest_ipsec_sa = SOS_NOBODY;
-	c->spd.eroute_owner = SOS_NOBODY;
 	c->temp_vars.num_redirects = 0;
 	/*
 	 * is spd.reqid necessary for all c? CK_INSTANCE or CK_PERMANENT
 	 * need one. Does CK_TEMPLATE need one?
 	 */
 	c->spd.reqid = c->sa_reqid == 0 ? gen_reqid() : c->sa_reqid;
-	dbg("%s c->spd.reqid=%d because c->sa_reqid=%d",
-	    c->name, c->spd.reqid, c->sa_reqid);
+	dbg(PRI_CONNECTION" c->spd.reqid=%d because c->sa_reqid=%d",
+	    pri_connection(c, &cb),
+	    c->spd.reqid, c->sa_reqid);
 
 	/*
 	 * determine the wild side (the side that likely won't
 	 * orient).
 	 */
 	struct end *wild_side =
-		(address_is_unset(&c->spd.this.host_addr) ||
-		 address_is_any(c->spd.this.host_addr) ||
-		 c->spd.this.config->protoport.has_port_wildcard ||
-		 c->spd.this.has_id_wildcards) ? &c->spd.this : &c->spd.that;
+		(!address_is_specified(c->local->host.addr) ||
+		 c->spd.this.config->client.protoport.has_port_wildcard ||
+		 id_has_wildcards(&c->local->host.id) ? &c->spd.this : &c->spd.that);
 
 	/* force all oppo connections to have a client */
 	if (c->policy & POLICY_OPPORTUNISTIC) {
@@ -2300,11 +2323,11 @@ static bool extract_connection(const struct whack_message *wm,
 		dbg("connection is group: by policy");
 		c->kind = CK_GROUP;
 		add_group(c);
-	} else if (!NEVER_NEGOTIATE(c->policy) && (address_is_unset(&wild_side->host_addr) ||
-						   address_is_any(wild_side->host_addr))) {
+	} else if (!NEVER_NEGOTIATE(c->policy) &&
+		   !address_is_specified(wild_side->host->addr)) {
 		dbg("connection is template: no remote address yet policy negotiate");
 		c->kind = CK_TEMPLATE;
-	} else if (wild_side->config->protoport.has_port_wildcard) {
+	} else if (wild_side->config->client.protoport.has_port_wildcard) {
 		dbg("connection is template: remote has wildcard port");
 		c->kind = CK_TEMPLATE;
 	} else if (c->config->ike_version == IKEv2 && c->config->sec_label.len > 0) {
@@ -2340,7 +2363,7 @@ static bool extract_connection(const struct whack_message *wm,
 		 * non-instantiations, such as rightsubnet=vnet:%priv
 		 * or rightprotoport=17/%any
 		 *
-		 * passert(address_is_unset(&wild_side->host_addr) || address_is_any(wild_side->host_addr));
+		 * passert(!address_is_specified(wild_side->host->addr))
 		 */
 		passert(wild_side->virt == NULL);
 		wild_side->virt =
@@ -2408,9 +2431,7 @@ void add_connection(const struct whack_message *wm, struct logger *logger)
 	};
 
 	const char *what = (NEVER_NEGOTIATE(c->policy) ? policy_shunt_names[c->config->prospective_shunt] :
-			    c->config->ike_version == IKEv1 ? "IKEv1" :
-			    c->config->ike_version == IKEv2 ? "IKEv2" :
-			    "IKEv?");
+			    c->config->ike_info->version_name);
 	/* connection is good-to-go: log against it */
 	llog(RC_LOG, c->logger, "added %s connection", what);
 	policy_buf pb;
@@ -2491,9 +2512,8 @@ struct connection *add_group_instance(struct connection *group,
 	}
 	t->policy &= ~(POLICY_GROUP | POLICY_GROUTED);
 	t->policy |= POLICY_GROUPINSTANCE; /* mark as group instance for later */
-	t->kind = (address_is_unset(&t->spd.that.host_addr) || address_is_any(t->spd.that.host_addr)) &&
-		!NEVER_NEGOTIATE(t->policy) ?
-		CK_TEMPLATE : CK_INSTANCE;
+	t->kind = (!address_is_specified(t->remote->host.addr) &&
+		   !NEVER_NEGOTIATE(t->policy)) ? CK_TEMPLATE : CK_INSTANCE;
 
 	/* reset log file info */
 	t->log_file_name = NULL;
@@ -2572,14 +2592,14 @@ struct connection *instantiate(struct connection *c,
 		 * - or C is T.IKE and D is C.CHILD (the sec_label is
 		 *   updated below) -> CK_INSTANCE
 		 */
-		pexpect(address_is_specified(c->spd.that.host_addr) || peer_addr != NULL);
+		pexpect(address_is_specified(c->remote->host.addr) || peer_addr != NULL);
 		if (sec_label.len == 0) {
 			kind = CK_TEMPLATE;
 		} else {
 			kind = CK_INSTANCE;
 		}
 	} else {
-		/* pexpect(address_is_specified(c->spd.that.host_addr) || peer_addr != NULL); true??? */
+		/* pexpect(address_is_specified(c->remote->host.addr) || peer_addr != NULL); true??? */
 		kind = CK_INSTANCE;
 	}
 
@@ -2589,16 +2609,15 @@ struct connection *instantiate(struct connection *c,
 	if (peer_id != NULL) {
 		int wildcards;	/* value ignored */
 
-		passert(d->spd.that.id.kind == ID_FROMCERT ||
-			match_id("", peer_id, &d->spd.that.id, &wildcards));
-		d->spd.that.id = *peer_id;
-		d->spd.that.has_id_wildcards = false;
+		passert(d->remote->host.id.kind == ID_FROMCERT ||
+			match_id("", peer_id, &d->remote->host.id, &wildcards));
+		d->remote->host.id = *peer_id;
 	}
 	unshare_connection(d, c);
 	d->kind = kind;
 	passert(oriented(d));
 	if (peer_addr != NULL) {
-		d->spd.that.host_addr = *peer_addr;
+		d->remote->host.addr = *peer_addr;
 	}
 	update_ends_from_this_host_addr(&d->spd.that, &d->spd.this);
 
@@ -2617,11 +2636,19 @@ struct connection *instantiate(struct connection *c,
 	/* since both ends updated; presumably already oriented? */
 	set_policy_prio(d);
 
-	/* set internal fields */
-	d->spd.routing = RT_UNROUTED;
+	/* should still be true */
+#if 0
+	pexpect(d->spd.routing == RT_UNROUTED); /* CK_INSTANCE? */
+	pexpect(d->spd.routing == RT_PROSPECTIVE_EROUTED);  /* CK_GROUPINSTANCE? */
+#endif
+	pexpect(d->spd.eroute_owner == SOS_NOBODY);
+	/* leave another breadcrumb */
+	set_spd_routing(&d->spd, RT_UNROUTED);
+	set_spd_owner(&d->spd, SOS_NOBODY);
+
 	d->newest_ike_sa = SOS_NOBODY;
 	d->newest_ipsec_sa = SOS_NOBODY;
-	d->spd.eroute_owner = SOS_NOBODY;
+
 
 	/* reset log file info */
 	d->log_file_name = NULL;
@@ -2769,15 +2796,15 @@ size_t jam_connection_instance(struct jambuf *buf, const struct connection *c)
 	if (c->policy & POLICY_OPPORTUNISTIC) {
 		s += jam_connection_client(buf, " ", "===",
 					   c->spd.this.client,
-					   c->spd.this.host_addr);
+					   c->local->host.addr);
 		s += jam_string(buf, " ...");
-		s += jam_address(buf, &c->spd.that.host_addr);
+		s += jam_address(buf, &c->remote->host.addr);
 		s += jam_connection_client(buf, "===", "",
 					   c->spd.that.client,
-					   c->spd.that.host_addr);
+					   c->remote->host.addr);
 	} else {
 		s += jam_string(buf, " ");
-		s += jam_address_sensitive(buf, &c->spd.that.host_addr);
+		s += jam_address_sensitive(buf, &c->remote->host.addr);
 	}
 	return s;
 }
@@ -2808,14 +2835,22 @@ size_t jam_connection_policies(struct jambuf *buf, const struct connection *c)
 	lset_t shunt;
 
 	if (c->config->ike_version > 0) {
-		s += jam_enum(buf, &ike_version_names, c->config->ike_version);
+		s += jam_string(buf, c->config->ike_info->version_name);
 		sep = "+";
 	}
 
-	lset_t other = c->policy;
-	if (other != LEMPTY) {
+	lset_t policy = c->policy;
+
+	struct authby authby = c->local->config->host.authby;
+	if (authby_is_set(authby)) {
 		s += jam_string(buf, sep);
-		s += jam_lset_short(buf, &sa_policy_bit_names, "+", other);
+		s += jam_authby(buf, authby);
+		sep = "+";
+	}
+
+	if (policy != LEMPTY) {
+		s += jam_string(buf, sep);
+		s += jam_lset_short(buf, &sa_policy_bit_names, "+", policy);
 		sep = "+";
 	}
 
@@ -3091,8 +3126,9 @@ struct connection *oppo_instantiate(struct connection *c,
 	passert(local_address != NULL);
 	passert(remote_address != NULL);
 	address_buf lb, rb;
-	dbg("oppo instantiating c=\"%s\" with c->routing %s between %s -> %s",
-	    c->name, enum_name(&routing_story, c->spd.routing),
+	connection_buf cb;
+	dbg("oppo instantiating "PRI_CONNECTION" with routing %s between %s -> %s",
+	    pri_connection(c, &cb), enum_name(&routing_story, c->spd.routing),
 	    str_address(local_address, &lb), str_address(remote_address, &rb));
 
 	struct connection *d = instantiate(c, remote_address, remote_id, null_shunk);
@@ -3125,14 +3161,14 @@ struct connection *oppo_instantiate(struct connection *c,
 				selector_from_address_protocol_port(*local_address,
 								    local_protocol,
 								    local_port);
-		} else if (address_eq_address(*local_address, d->spd.this.host_addr)) {
+		} else if (address_eq_address(*local_address, d->local->host.addr)) {
 			/*
 			 * or that it is our private ip in case we are
 			 * behind a port forward.
 			 */
 			update_selector_hport(&d->spd.this.client, 0);
 		} else {
-			passert_fail(c->logger, HERE,
+			llog_passert(c->logger, HERE,
 				     "local address does not match the host or client");
 		}
 	} else {
@@ -3148,7 +3184,7 @@ struct connection *oppo_instantiate(struct connection *c,
 		 * just set the selector and work with that?
 		 */
 		dbg("oppo local has no client; patching damage by instantiate()");
-		passert(address_eq_address(*local_address, d->spd.this.host_addr));
+		passert(address_eq_address(*local_address, d->local->host.addr));
 		d->spd.this.client =
 			selector_from_address_protocol_port(*local_address,
 							    local_protocol,
@@ -3181,7 +3217,7 @@ struct connection *oppo_instantiate(struct connection *c,
 	    selector_protocol(d->spd.that.client)->name,
 	    selector_port(d->spd.that.client).hport);
 
-	if (address_eq_address(*remote_address, d->spd.that.host_addr))
+	if (address_eq_address(*remote_address, d->remote->host.addr))
 		d->spd.that.has_client = false;
 
 	/*
@@ -3190,7 +3226,7 @@ struct connection *oppo_instantiate(struct connection *c,
 	 * If there was another instance eclipsing, we'd be using it.
 	 */
 	if (c->spd.routing == RT_ROUTED_ECLIPSED)
-		d->spd.routing = RT_ROUTED_PROSPECTIVE;
+		set_spd_routing(&d->spd, RT_ROUTED_PROSPECTIVE);
 
 	/*
 	 * Remember if the template is routed:
@@ -3277,11 +3313,12 @@ struct connection *find_outgoing_opportunistic_template(const ip_packet packet)
 		 */
 		FOR_EACH_HOST_PAIR_CONNECTION(p->ip_dev->id_address, unset_address, c) {
 
-			dbg("checking %s", c->name);
+			connection_buf cb;
+			dbg("checking "PRI_CONNECTION, pri_connection(c, &cb));
 
 #if 0
 			/* REMOTE==%any so d can never be an instance */
-			if (c->kind == CK_INSTANCE && c->spd.that.id.kind == ID_NULL) {
+			if (c->kind == CK_INSTANCE && c->remote->host.id.kind == ID_NULL) {
 				connection_buf cb;
 				dbg("skipping unauthenticated "PRI_CONNECTION" with ID_NULL",
 				    pri_connection(c, &cb));
@@ -3439,7 +3476,7 @@ struct connection *route_owner(struct connection *c,
 				continue;
 			if (c_spd->that.client.hport != d_spd->that.client.hport)
 				continue;
-			if (!sameaddr(&c_spd->this.host_addr, &d_spd->this.host_addr))
+			if (!sameaddr(&c_spd->this.host->addr, &d_spd->this.host->addr))
 				continue;
 
 			/*
@@ -3447,11 +3484,15 @@ struct connection *route_owner(struct connection *c,
 			 * in or out marks differ (after masking).
 			 */
 			if (DBGP(DBG_BASE)) {
-				DBG_log(" conn %s mark %" PRIu32 "/%#08" PRIx32 ", %" PRIu32 "/%#08" PRIx32 " vs",
-					c->name, c->sa_marks.in.val, c->sa_marks.in.mask,
+				connection_buf cb;
+				DBG_log(" conn "PRI_CONNECTION" mark %" PRIu32 "/%#08" PRIx32 ", %" PRIu32 "/%#08" PRIx32 " vs",
+					pri_connection(c, &cb),
+					c->sa_marks.in.val, c->sa_marks.in.mask,
 					c->sa_marks.out.val, c->sa_marks.out.mask);
-				DBG_log(" conn %s mark %" PRIu32 "/%#08" PRIx32 ", %" PRIu32 "/%#08" PRIx32,
-					d->name, d->sa_marks.in.val, d->sa_marks.in.mask,
+				connection_buf db;
+				DBG_log(" conn "PRI_CONNECTION" mark %" PRIu32 "/%#08" PRIx32 ", %" PRIu32 "/%#08" PRIx32,
+					pri_connection(d, &db),
+					d->sa_marks.in.val, d->sa_marks.in.mask,
 					d->sa_marks.out.val, d->sa_marks.out.mask);
 			}
 
@@ -3562,28 +3603,27 @@ static void show_one_sr(struct show *s,
 	char topo[CONN_BUF_LEN];
 	ipstr_buf thisipb, thatipb;
 
-	show_comment(s, "\"%s\"%s: %s; %s; eroute owner: #%lu",
-		c->name, instance,
-		format_connection(topo, sizeof(topo), c, sr),
-		enum_name(&routing_story, sr->routing),
-		sr->eroute_owner);
+	show_comment(s, PRI_CONNECTION": %s; %s; eroute owner: #%lu",
+		     c->name, instance,
+		     format_connection(topo, sizeof(topo), c, sr),
+		     enum_name(&routing_story, sr->routing),
+		     sr->eroute_owner);
 
 #define OPT_HOST(h, ipb)  (address_is_specified(h) ? str_address(&h, &ipb) : "unset")
 
 		/* note: this macro generates a pair of arguments */
 #define OPT_PREFIX_STR(pre, s) (s) == NULL ? "" : (pre), (s) == NULL? "" : (s)
 
-	show_comment(s,
-		     "\"%s\"%s:     %s; my_ip=%s; their_ip=%s%s%s%s%s; my_updown=%s;",
+	show_comment(s, PRI_CONNECTION":     %s; my_ip=%s; their_ip=%s%s%s%s%s; my_updown=%s;",
 		     c->name, instance,
 		     oriented(c) ? "oriented" : "unoriented",
 		     OPT_HOST(c->spd.this.host_srcip, thisipb),
 		     OPT_HOST(c->spd.that.host_srcip, thatipb),
-		     OPT_PREFIX_STR("; mycert=", cert_nickname(&c->local->host.cert)),
-		     OPT_PREFIX_STR("; peercert=", cert_nickname(&c->remote->host.cert)),
-		     ((sr->this.config->updown == NULL ||
-		       streq(sr->this.config->updown, "%disabled")) ? "<disabled>"
-		      : sr->this.config->updown));
+		     OPT_PREFIX_STR("; mycert=", cert_nickname(&c->local->config->host.cert)),
+		     OPT_PREFIX_STR("; peercert=", cert_nickname(&c->remote->config->host.cert)),
+		     ((sr->this.config->client.updown == NULL ||
+		       streq(sr->this.config->client.updown, "%disabled")) ? "<disabled>"
+		      : sr->this.config->client.updown));
 
 #undef OPT_HOST
 #undef OPT_PREFIX_STR
@@ -3597,54 +3637,113 @@ static void show_one_sr(struct show *s,
 		((END).CLIENT ? "BOTH??" : "server") : \
 		((END).CLIENT ? "client" : "none"))
 
-	show_comment(s,
-		"\"%s\"%s:   xauth us:%s, xauth them:%s, %s my_username=%s; their_username=%s",
-		c->name, instance,
-		/*
-		 * Both should not be set, but if they are, we want to
-		 * know
-		 */
-		     COMBO(sr->this, host->config->xauth.server, host->config->xauth.client),
-		     COMBO(sr->that, host->config->xauth.server, host->config->xauth.client),
+	show_comment(s, PRI_CONNECTION":   xauth us:%s, xauth them:%s, %s my_username=%s; their_username=%s",
+		     c->name, instance,
+		     /*
+		      * Both should not be set, but if they are, we
+		      * want to know.
+		      */
+		     COMBO(sr->this, config->host.xauth.server, config->host.xauth.client),
+		     COMBO(sr->that, config->host.xauth.server, config->host.xauth.client),
 		     /* should really be an enum name */
-		     (sr->this.host->config->xauth.server ?
-		      c->xauthby == XAUTHBY_FILE ?
-		      "xauthby:file;" :
-		      c->xauthby == XAUTHBY_PAM ?
-		      "xauthby:pam;" :
+		     (sr->this.config->host.xauth.server ?
+		      c->config->xauthby == XAUTHBY_FILE ? "xauthby:file;" :
+		      c->config->xauthby == XAUTHBY_PAM ? "xauthby:pam;" :
 		      "xauthby:alwaysok;" :
 		      ""),
-		     (sr->this.host->config->xauth.username == NULL ? "[any]" :
-		      sr->this.host->config->xauth.username),
-		     (sr->that.host->config->xauth.username == NULL ? "[any]" :
-		      sr->that.host->config->xauth.username));
+		     (sr->this.config->host.xauth.username == NULL ? "[any]" :
+		      sr->this.config->host.xauth.username),
+		     (sr->that.config->host.xauth.username == NULL ? "[any]" :
+		      sr->that.config->host.xauth.username));
 
-	enum_buf auth1, auth2;
-	show_comment(s,
-		     PRI_CONNECTION":   our auth:%s, their auth:%s, our autheap:%s, their autheap:%s;",
-		     c->name, instance,
-		     str_enum_short(&keyword_authby_names, sr->this.host->config->authby, &auth1),
-		     str_enum_short(&keyword_authby_names, sr->that.host->config->authby, &auth2),
-		     sr->this.eap == IKE_EAP_NONE ? "none" : "tls",
-		     sr->that.eap == IKE_EAP_NONE ? "none" : "tls"
-	);
+	SHOW_JAMBUF(RC_COMMENT, s, buf) {
+		const char *who;
+		jam(buf, PRI_CONNECTION":   ", c->name, instance);
+		/*
+		 * When showing the AUTH try to show just the AUTH=
+		 * text (and append the AUTHBY mask when things don't
+		 * match).
+		 *
+		 * For instance, given authby=null and auth=null, just
+		 * show "null".
+		 *
+		 * But there's a twist: when the oriented peer AUTH
+		 * and AUTHBY don't match, show just AUTHBY.  When
+		 * authenticating (at least for IKEv2) AUTH is
+		 * actually ignored - it's AUTHBY that counts.
+		 */
+		who = "our";
+		FOR_EACH_THING(end, &c->local->config->host, &c->remote->config->host) {
+			jam(buf, "%s auth:", who);
+			/*
+			 * EXPECT everything except rsasig_v1_5.
+			 */
+			struct authby expect = authby_from_auth(end->auth);
+			struct authby mask = (oriented(c) && end == &c->local->config->host ? expect : AUTHBY_ALL);
+			expect.rsasig_v1_5 = false;
+			struct authby authby = authby_and(end->authby, mask);
+			if (authby_eq(authby, expect)) {
+				jam_enum_short(buf, &keyword_auth_names, end->auth);
+			} else if (oriented(c) && end == &c->remote->config->host) {
+				jam_authby(buf, end->authby);
+			} else {
+				jam_enum_short(buf, &keyword_auth_names, end->auth);
+				jam_string(buf, "(");
+				jam_authby(buf, authby);
+				jam_string(buf, ")");
+			}
+			who = ", their";
+		}
+		/* eap */
+		who = ", our";
+		FOR_EACH_THING(end, &c->local->config->host, &c->remote->config->host) {
+			jam(buf, "%s autheap:%s", who,
+			    (end->eap == IKE_EAP_NONE ? "none" :
+			     end->eap == IKE_EAP_TLS ? "tls" : "???"));
+			who = ", their";
+		}
+		jam_string(buf, ";");
+	}
 
-	show_comment(s,
-		"\"%s\"%s:   modecfg info: us:%s, them:%s, modecfg policy:%s, dns:%s, domains:%s, cat:%s;",
-		c->name, instance,
-		COMBO(sr->this, modecfg_server, modecfg_client),
-		COMBO(sr->that, modecfg_server, modecfg_client),
+	SHOW_JAMBUF(RC_COMMENT, s, buf) {
+		jam(buf, PRI_CONNECTION":   modecfg info:", c->name, instance);
+		jam(buf, " us:%s,", COMBO(sr->this, modecfg_server, modecfg_client));
+		jam(buf, " them:%s,", COMBO(sr->that, modecfg_server, modecfg_client));
+		jam(buf, " modecfg policy:%s,", (c->policy & POLICY_MODECFG_PULL ? "pull" : "push"));
 
-		(c->policy & POLICY_MODECFG_PULL) ? "pull" : "push",
-		(c->modecfg_dns == NULL) ? "unset" : c->modecfg_dns,
-		(c->modecfg_domains == NULL) ? "unset" : c->modecfg_domains,
-		sr->this.cat ? "set" : "unset");
+		jam_string(buf, " dns:");
+		if (c->config->modecfg.dns == NULL) {
+			jam_string(buf, "unset,");
+		} else {
+			const char *sep = "";
+			for (const ip_address *dns = c->config->modecfg.dns;
+			     dns->is_set; dns++) {
+				jam_string(buf, sep);
+				sep = ", ";
+				jam_address(buf, dns);
+			}
+			jam_string(buf, ",");
+		}
+
+		jam_string(buf, " domains:");
+		if (c->config->modecfg.domains == NULL) {
+			jam_string(buf, "unset,");
+		} else {
+			for (const shunk_t *domain = c->config->modecfg.domains;
+			     domain->ptr != NULL; domain++) {
+				jam_sanitized_hunk(buf, *domain);
+				jam_string(buf, ",");
+			}
+		}
+
+		jam(buf, " cat:%s;", sr->this.cat ? "set" : "unset");
+	}
 
 #undef COMBO
 
-	if (c->modecfg_banner != NULL) {
-		show_comment(s, "\"%s\"%s: banner:%s;",
-		c->name, instance, c->modecfg_banner);
+	if (c->config->modecfg.banner != NULL) {
+		show_comment(s, PRI_CONNECTION": banner:%s;",
+			     c->name, instance, c->config->modecfg.banner);
 	}
 
 	/*
@@ -3657,14 +3756,16 @@ static void show_one_sr(struct show *s,
 	 */
 	if (sr->this.sec_label.len > 0) {
 		/* negotiated (IKEv2) */
-		show_comment(s, "\"%s\"%s:   sec_label:"PRI_SHUNK,
-			     c->name, instance, pri_shunk(sr->this.sec_label));
+		show_comment(s, PRI_CONNECTION":   sec_label:"PRI_SHUNK,
+			     c->name, instance,
+			     pri_shunk(sr->this.sec_label));
 	} else if (c->config->sec_label.len > 0) {
 		/* configured */
 		show_comment(s, "\"%s\"%s:   sec_label:"PRI_SHUNK,
 			     c->name, instance, pri_shunk(c->config->sec_label));
 	} else {
-		show_comment(s, "\"%s\"%s:   sec_label:unset;", c->name, instance);
+		show_comment(s, PRI_CONNECTION":   sec_label:unset;",
+			     c->name, instance);
 	}
 }
 
@@ -3711,68 +3812,67 @@ void show_one_connection(struct show *s,
 	}
 
 	/* Show CAs */
-	if (c->local->host.ca.ptr != NULL || c->remote->host.ca.ptr != NULL) {
+	if (c->local->config->host.ca.ptr != NULL || c->remote->config->host.ca.ptr != NULL) {
 		dn_buf this_ca, that_ca;
-		show_comment(s,
-			  "\"%s\"%s:   CAs: '%s'...'%s'",
-			  c->name,
-			  instance,
-			  str_dn_or_null(c->local->host.ca, "%any", &this_ca),
-			  str_dn_or_null(c->remote->host.ca, "%any", &that_ca));
+		show_comment(s, PRI_CONNECTION":   CAs: '%s'...'%s'",
+			     c->name, instance,
+			     str_dn_or_null(ASN1(c->local->config->host.ca), "%any", &this_ca),
+			     str_dn_or_null(ASN1(c->remote->config->host.ca), "%any", &that_ca));
 	}
 
-	show_comment(s,
-		"\"%s\"%s:   ike_life: %jds; ipsec_life: %jds; replay_window: %u; rekey_margin: %jds; rekey_fuzz: %lu%%; keyingtries: %lu;",
-		c->name,
-		instance,
-		deltasecs(c->sa_ike_life_seconds),
-		deltasecs(c->sa_ipsec_life_seconds),
-		c->sa_replay_window,
-		deltasecs(c->sa_rekey_margin),
-		c->sa_rekey_fuzz,
-		c->sa_keying_tries);
+	show_comment(s, PRI_CONNECTION":   ike_life: %jds; ipsec_life: %jds; replay_window: %u; rekey_margin: %jds; rekey_fuzz: %lu%%; keyingtries: %lu;",
+		     c->name, instance,
+		     deltasecs(c->sa_ike_life_seconds),
+		     deltasecs(c->sa_ipsec_life_seconds),
+		     c->sa_replay_window,
+		     deltasecs(c->sa_rekey_margin),
+		     c->sa_rekey_fuzz,
+		     c->sa_keying_tries);
 
-	show_comment(s,
-		  "\"%s\"%s:   retransmit-interval: %jdms; retransmit-timeout: %jds; iketcp:%s; iketcp-port:%d;",
-		  c->name,
-		  instance,
-		  deltamillisecs(c->config->retransmit_interval),
-		  deltasecs(c->config->retransmit_timeout),
-		  c->iketcp == IKE_TCP_NO ? "no" : c->iketcp == IKE_TCP_ONLY ? "yes" :
-			c->iketcp == IKE_TCP_FALLBACK ? "fallback" : "<BAD VALUE>",
-		  c->remote_tcpport);
+	show_comment(s, PRI_CONNECTION":   retransmit-interval: %jdms; retransmit-timeout: %jds; iketcp:%s; iketcp-port:%d;",
+		     c->name, instance,
+		     deltamillisecs(c->config->retransmit_interval),
+		     deltasecs(c->config->retransmit_timeout),
+		     c->iketcp == IKE_TCP_NO ? "no" : c->iketcp == IKE_TCP_ONLY ? "yes" :
+		     c->iketcp == IKE_TCP_FALLBACK ? "fallback" : "<BAD VALUE>",
+		     c->remote_tcpport);
 
-	show_comment(s,
-		  "\"%s\"%s:   initial-contact:%s; cisco-unity:%s; fake-strongswan:%s; send-vendorid:%s; send-no-esp-tfc:%s;",
-		  c->name, instance,
-		  bool_str(c->initial_contact),
-		  bool_str(c->cisco_unity),
-		  bool_str(c->fake_strongswan),
-		  bool_str(c->send_vendorid),
-		  bool_str(c->send_no_esp_tfc));
+	SHOW_JAMBUF(RC_COMMENT, s, buf) {
+		jam(buf, PRI_CONNECTION":  ", c->name, instance);
+		jam(buf, " initial-contact:%s;", bool_str(c->config->send_initial_contact));
+		jam(buf, " cisco-unity:%s;", bool_str(c->config->send_vid_cisco_unity));
+		jam(buf, " fake-strongswan:%s;", bool_str(c->config->send_vid_fake_strongswan));
+		jam(buf, " send-vendorid:%s;", bool_str(c->config->send_vendorid));
+		jam(buf, " send-no-esp-tfc:%s;", bool_str(c->config->send_no_esp_tfc));
+	}
 
 	if (c->policy_next != NULL) {
-		show_comment(s,
-			"\"%s\"%s:   policy_next: %s",
-			c->name, instance, c->policy_next->name);
+		show_comment(s, PRI_CONNECTION":   policy_next: %s",
+			     c->name, instance, c->policy_next->name);
 	}
 
-	policy_buf pb;
-	show_comment(s, PRI_CONNECTION":   policy: %s%s%s%s;",
-		     c->name, instance,
-		     str_connection_policies(c, &pb),
-		     (c->spd.this.key_from_DNS_on_demand ||
-		      c->spd.that.key_from_DNS_on_demand) ? "; " : "",
-		     (c->spd.this.key_from_DNS_on_demand ? "+lKOD" : ""),
-		     (c->spd.that.key_from_DNS_on_demand ? "+rKOD" : ""));
+	SHOW_JAMBUF(RC_COMMENT, s, buf) {
+		jam(buf, PRI_CONNECTION":   policy: ", c->name, instance);
+		jam_connection_policies(buf, c);
+		if (c->local->config->host.key_from_DNS_on_demand ||
+		    c->remote->config->host.key_from_DNS_on_demand) {
+			jam_string(buf, "; ");
+			if (c->local->config->host.key_from_DNS_on_demand) {
+				jam_string(buf, "+lKOD");
+			}
+			if (c->remote->config->host.key_from_DNS_on_demand) {
+				jam_string(buf, "+rKOD");
+			}
+		}
+		jam_string(buf, ";");
+	}
 
 	if (c->config->ike_version == IKEv2) {
 		lset_buf hashpolbuf;
-		const char *hashstr = str_lset(&sighash_policy_bit_names,
-					       c->config->sighash_policy,
-					       &hashpolbuf);
-		show_comment(s, "\"%s\"%s:   v2-auth-hash-policy: %s;",
-			c->name, instance, hashstr);
+		show_comment(s, PRI_CONNECTION":   v2-auth-hash-policy: %s;",
+			     c->name, instance,
+			     str_lset_short(&ikev2_hash_algorithm_names, "+",
+					    c->config->sighash_policy, &hashpolbuf));
 	}
 
 	if (c->connmtu != 0)
@@ -3791,8 +3891,7 @@ void show_one_connection(struct show *s,
 		strcpy(satfcstr, "none");
 
 	policy_prio_buf prio;
-	show_comment(s,
-		  "\"%s\"%s:   conn_prio: %s; interface: %s; metric: %u; mtu: %s; sa_prio:%s; sa_tfc:%s;",
+	show_comment(s, PRI_CONNECTION":   conn_prio: %s; interface: %s; metric: %u; mtu: %s; sa_prio:%s; sa_tfc:%s;",
 		     c->name, instance,
 		     str_policy_prio(c->policy_prio, &prio),
 		     ifn,
@@ -3812,11 +3911,9 @@ void show_one_connection(struct show *s,
 		strcpy(markstr, "unset");
 	}
 
-	show_comment(s,
-		     "\"%s\"%s:   nflog-group: %s; mark: %s; vti-iface:%s; "
-		     "vti-routing:%s; vti-shared:%s;"
-		     " nic-offload:%s;",
-		     c->name, instance, nflogstr, markstr,
+	show_comment(s, PRI_CONNECTION":   nflog-group: %s; mark: %s; vti-iface:%s; vti-routing:%s; vti-shared:%s; nic-offload:%s;",
+		     c->name, instance,
+		     nflogstr, markstr,
 		     c->vti_iface == NULL ? "unset" : c->vti_iface,
 		     bool_str(c->vti_routing),
 		     bool_str(c->vti_shared),
@@ -3827,42 +3924,74 @@ void show_one_connection(struct show *s,
 		id_buf thisidb;
 		id_buf thatidb;
 
-	show_comment(s,
-		"\"%s\"%s:   our idtype: %s; our id=%s; their idtype: %s; their id=%s",
-		c->name, instance,
-		enum_name(&ike_id_type_names, c->spd.this.id.kind),
-		str_id(&c->spd.this.id, &thisidb),
-		enum_name(&ike_id_type_names, c->spd.that.id.kind),
-		str_id(&c->spd.that.id, &thatidb));
+		show_comment(s, PRI_CONNECTION":   our idtype: %s; our id=%s; their idtype: %s; their id=%s",
+			     c->name, instance,
+			     enum_name(&ike_id_type_names, c->local->host.id.kind),
+			     str_id(&c->local->host.id, &thisidb),
+			     enum_name(&ike_id_type_names, c->remote->host.id.kind),
+			     str_id(&c->remote->host.id, &thatidb));
 	}
 
-	/* slightly complicated stuff to avoid extra crap */
-	show_comment(s,
-		"\"%s\"%s:   dpd: %s; delay:%ld; timeout:%ld; nat-t: encaps:%s; nat_keepalive:%s; ikev1_natt:%s",
-		c->name, instance,
-		enum_name(&dpd_action_names, c->dpd_action),
-		(long) deltasecs(c->dpd_delay),
-		(long) deltasecs(c->dpd_timeout),
-		(c->encaps == yna_auto) ? "auto" :
-		    bool_str(c->encaps == yna_yes),
-		bool_str(c->nat_keepalive),
-		(c->ikev1_natt == NATT_BOTH) ? "both" :
-		 (c->ikev1_natt == NATT_RFC) ? "rfc" :
-		 (c->ikev1_natt == NATT_DRAFTS) ? "drafts" : "none"
-		);
+	switch (c->config->ike_version) {
+	case IKEv1:
+	{
+		enum_buf eb;
+		show_comment(s, PRI_CONNECTION":   dpd: %s; action:%s; delay:%jds; timeout:%jds",
+			     c->name, instance,
+			     (deltasecs(c->config->dpd.delay) > 0 &&
+			      deltasecs(c->config->dpd.timeout) > 0 ? "active" : "passive"),
+			     str_enum_short(&dpd_action_names, c->config->dpd.action, &eb),
+			     deltasecs(c->config->dpd.delay),
+			     deltasecs(c->config->dpd.timeout));
+		break;
+	}
+	case IKEv2:
+	{
+		enum_buf eb;
+		show_comment(s, PRI_CONNECTION":   liveness: %s; dpdaction:%s; dpddelay:%jds; retransmit-timeout:%jds",
+			     c->name, instance,
+			     deltasecs(c->config->dpd.delay) > 0 ? "active" : "passive",
+			     str_enum_short(&dpd_action_names, c->config->dpd.action, &eb),
+			     deltasecs(c->config->dpd.delay),
+			     deltasecs(c->config->retransmit_timeout));
+		break;
+	}
+	}
+
+	SHOW_JAMBUF(RC_COMMENT, s, buf) {
+		jam(buf, PRI_CONNECTION":   nat-traversal: encaps:%s",
+		    c->name, instance,
+		    (c->encaps == yna_auto ? "auto" :
+		     bool_str(c->encaps == yna_yes)));
+		jam_string(buf, "; keepalive:");
+		if (c->nat_keepalive) {
+			jam(buf, "%jds", deltasecs(nat_keepalive_period));
+		} else {
+			jam_string(buf, bool_str(false));
+		}
+		if (c->config->ike_version == IKEv1) {
+			jam_string(buf, "; ikev1-method:");
+			switch (c->ikev1_natt) {
+			case NATT_BOTH: jam_string(buf, "rfc+drafts"); break;
+			case NATT_RFC: jam_string(buf, "rfc"); break;
+			case NATT_DRAFTS: jam_string(buf, "drafts"); break;
+			case NATT_NONE: jam_string(buf, "none"); break;
+			default: bad_case(c->ikev1_natt);
+			}
+		}
+	}
 
 	if (!lmod_empty(c->extra_debugging)) {
 		SHOW_JAMBUF(RC_COMMENT, s, buf) {
-			jam(buf, "\"%s\"%s:   debug: ",
+			jam(buf, PRI_CONNECTION":   debug: ",
 			    c->name, instance);
 			jam_lmod(buf, &debug_names, "+", c->extra_debugging);
 		}
 	}
 
 	SHOW_JAMBUF(RC_COMMENT, s, buf) {
-		jam(buf, "\"%s\"%s:   newest ISAKMP SA: #%lu; newest IPsec SA: #%lu; conn serial: "PRI_CO"",
-		    c->name,
-		    instance,
+		jam(buf, PRI_CONNECTION":   newest ISAKMP SA: #%lu; newest IPsec SA: #%lu; conn serial: "PRI_CO"",
+		    c->name, instance,
 		    c->newest_ike_sa,
 		    c->newest_ipsec_sa,
 		    pri_co(c->serialno));
@@ -3874,11 +4003,10 @@ void show_one_connection(struct show *s,
 		}
 	}
 
-	if (c->connalias != NULL) {
-		show_comment(s, "\"%s\"%s:   aliases: %s",
-			     c->name,
-			     instance,
-			     c->connalias);
+	if (c->config->connalias != NULL) {
+		show_comment(s, PRI_CONNECTION":   aliases: %s",
+			     c->name, instance,
+			     c->config->connalias);
 	}
 
 	show_ike_alg_connection(s, c, instance);
@@ -3946,13 +4074,16 @@ void connection_delete_unused_instance(struct connection **cp,
 	*cp = NULL;
 
 	if (c->kind != CK_INSTANCE) {
-		dbg("connection %s is not an instance, skipping delete-unused", c->name);
+		connection_buf cb;
+		dbg("connection "PRI_CONNECTION" is not an instance, skipping delete-unused",
+		    pri_connection(c, &cb));
 		return;
 	}
 
 	if (connection_is_pending(c)) {
-		dbg("connection instance %s is pending, skipping delete-unused",
-		    c->name);
+		connection_buf cb;
+		dbg("connection "PRI_CONNECTION" is pending, skipping delete-unused",
+		    pri_connection(c, &cb));
 		return;
 	}
 
@@ -3963,8 +4094,9 @@ void connection_delete_unused_instance(struct connection **cp,
 		 * If this connection instance was previously for an
 		 * established sa planning to revive, don't delete.
 		 */
-		dbg("connection instance %s with serial "PRI_CO" is being revived, skipping delete-unused",
-		    c->name, pri_co(c->serialno));
+		connection_buf cb;
+		dbg("connection "PRI_CONNECTION" with serial "PRI_CO" is being revived, skipping delete-unused",
+		    pri_connection(c, &cb), pri_co(c->serialno));
 		return;
 	}
 
@@ -3974,12 +4106,15 @@ void connection_delete_unused_instance(struct connection **cp,
 		.where = HERE,
 	};
 	if (next_state_new2old(&sf)) {
-		dbg("connection instance %s in use by #%lu, skipping delete-unused",
-		    c->name, sf.st->st_serialno);
+		connection_buf cb;
+		dbg("connection "PRI_CONNECTION" in use by #%lu, skipping delete-unused",
+		    pri_connection(c, &cb), sf.st->st_serialno);
 		return;
 	}
 
-	dbg("connection instance %s is not being used, deleting", c->name);
+	connection_buf cb;
+	dbg("connection "PRI_CONNECTION" is not being used, deleting",
+	    pri_connection(c, &cb));
 	/* XXX: something better? */
 	fd_delref(&c->logger->global_whackfd);
 	c->logger->global_whackfd = fd_addref(whackfd);
@@ -3987,42 +4122,55 @@ void connection_delete_unused_instance(struct connection **cp,
 }
 
 /*
- * A template connection's eroute can be eclipsed by
- * either a %hold or an eroute for an instance iff
- * the template is a /32 -> /32. This requires some special casing.
+ * Return the template template connection's eroute that has been
+ * eclipsed by either a %hold or an eroute for an instance.
+ *
+ * This can be the case IFF the template is a /32 -> /32.  This
+ * requires some special casing.
+ *
+ * XXX: Based on the pexpect() it can can be reduced to just walking
+ * the from_serial list; since this stuff never has multiple
+ * spd_routes, can just assume there's one.
  */
-long eclipse_count = 0;
 
-struct connection *eclipsed(const struct connection *c, struct spd_route **esrp /*OUT*/)
+struct spd_route *eclipsing(const struct spd_route *sr)
 {
-	/*
-	 * This function was changed in freeswan 2.02 and since
-	 * then has never worked because it always returned NULL.
-	 * It should be caught by the testing/pluto/co-terminal test cases.
-	 * ??? DHR doesn't know how much of this is true.
-	 */
-
-	/* ??? this logic seems broken: it doesn't try all spd_routes of c */
-
-	/* XXX This logic also predates support for protoports, which isn't handled below */
-
-	struct connection_filter cq = { .where = HERE, };
-	while (next_connection_new2old(&cq)) {
-		struct connection *ue = cq.c;
-
-		for (struct spd_route *srue = &ue->spd; srue != NULL; srue =srue->spd_next) {
-			for (const struct spd_route *src = &c->spd; src != NULL; src = src->spd_next) {
-				if (srue->routing == RT_ROUTED_ECLIPSED &&
-				    selector_range_eq_selector_range(src->this.client, srue->this.client) &&
-				    selector_range_eq_selector_range(src->that.client, srue->that.client)) {
-					dbg("%s eclipsed %s", c->name, ue->name);
-					*esrp = srue;
-					return ue;
-				}
-			}
-		}
+	if (sr->connection->kind != CK_INSTANCE &&
+	    sr->connection->kind != CK_GOING_AWAY) {
+		enum_buf kb;
+		connection_buf cb;
+		dbg(PRI_CONNECTION" is not eclipsing, kind %s needs to be an instance (or GOING_AWAY, ugh)",
+		    pri_connection(sr->connection, &cb),
+		    str_enum(&connection_kind_names, sr->connection->kind, &kb));
+		/* don't consider sec_labels */
+		return NULL;
 	}
-	*esrp = NULL;
+
+	/*
+	 * Starting with the SR's connection parent, Walk the parent
+	 * chain looking for a connection with an eclipsed SPD.
+	 */
+	for (struct connection *c = connection_by_serialno(sr->connection->serial_from);
+	     c != NULL;
+	     c = connection_by_serialno(c->serial_from)) {
+		struct spd_route *srue = &c->spd;
+		if (srue->routing != RT_ROUTED_ECLIPSED) {
+			continue;
+		}
+		/*
+		 * Eclipsable connections can have only one SPD; rest
+		 * just sanity checks.
+		 */
+		pexpect(srue->spd_next == NULL);
+		pexpect(eclipsable(srue));
+		pexpect(selector_range_eq_selector_range(sr->this.client, srue->this.client));
+		pexpect(selector_range_eq_selector_range(sr->that.client, srue->that.client));
+		connection_buf cb, ub;
+		dbg(PRI_CONNECTION" eclipsing "PRI_CONNECTION,
+		    pri_connection(sr->connection, &cb),
+		    pri_connection(srue->connection, &ub));
+		return srue;
+	}
 	return NULL;
 }
 
@@ -4063,7 +4211,7 @@ uint32_t calculate_sa_prio(const struct connection *c, bool oe_shunt)
 	/* Determine the base priority (2 bits) (0 is manual by user). */
 	unsigned base;
 	if (LIN(POLICY_GROUPINSTANCE, c->policy)) {
-		if (LIN(POLICY_AUTH_NULL, c->policy)) {
+		if (c->remote->config->host.authby.null) {
 			base = 3; /* opportunistic anonymous */
 		} else {
 			base = 2; /* opportunistic */
@@ -4146,9 +4294,9 @@ so_serial_t get_newer_sa_from_connection(struct state *st)
 bool same_peer_ids(const struct connection *c, const struct connection *d,
 		   const struct id *peer_id)
 {
-	return same_id(&c->spd.this.id, &d->spd.this.id) &&
-	       same_id(peer_id == NULL ? &c->spd.that.id : peer_id,
-		       &d->spd.that.id);
+	return same_id(&c->local->host.id, &d->local->host.id) &&
+	       same_id(peer_id == NULL ? &c->remote->host.id : peer_id,
+		       &d->remote->host.id);
 }
 
 void check_connection(struct connection *c, where_t where)
@@ -4157,4 +4305,10 @@ void check_connection(struct connection *c, where_t where)
 	for (struct spd_route *sr = &c->spd; sr != NULL; sr = sr->spd_next) {
 		check_db_spd_route(sr, c->logger, where);
 	}
+}
+
+/* seems to be a good spot for now */
+bool dpd_active_locally(const struct connection *c)
+{
+	return deltasecs(c->config->dpd.delay) != 0;
 }

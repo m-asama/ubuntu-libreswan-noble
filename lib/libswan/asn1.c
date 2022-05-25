@@ -31,12 +31,12 @@
  * If the oid is listed in the oid_names table then the corresponding
  * position in the oid_names table is returned otherwise -1 is returned
  */
-int known_oid(chunk_t object)
+int known_oid(asn1_t object)
 {
 	int oid = 0;
 
 	while (object.len > 0) {
-		if (oid_names[oid].octet == *object.ptr) {
+		if (oid_names[oid].octet == *(const uint8_t*)object.ptr) {
 			object.len--;
 			object.ptr++;
 			if (object.len == 0) {
@@ -67,65 +67,6 @@ int known_oid(chunk_t object)
 }
 
 /*
- * Skip tag and decode the length in bytes of an ASN.1 object.
- * Blob is updated to reflect the tag and length have been consumed
- */
-size_t asn1_length(chunk_t *blob)
-{
-	uint8_t n;
-	size_t len;
-
-	if (blob->len < 2)
-	{
-		dbg("insufficient number of octets to parse ASN.1 length");
-		return ASN1_INVALID_LENGTH;
-	}
-
-	/* advance from tag field on to length field */
-	blob->ptr++;
-	blob->len--;
-
-	/* read first octet of length field */
-	n = *blob->ptr++;
-	blob->len--;
-
-	if ((n & 0x80) == 0) { /* single length octet */
-		if (n > blob->len) {
-			dbg("number of length octets is larger than ASN.1 object");
-			return ASN1_INVALID_LENGTH;
-		}
-		return n;
-	}
-
-	/* composite length, determine number of length octets */
-	n &= 0x7f;
-
-	if (n > blob->len) {
-		dbg("number of length octets is larger than ASN.1 object");
-		return ASN1_INVALID_LENGTH;
-	}
-
-	if (n > sizeof(len)) {
-		dbg("number of length octets is larger than limit of %zd octets",
-		    sizeof(len));
-		return ASN1_INVALID_LENGTH;
-	}
-
-	len = 0;
-
-	while (n-- > 0) {
-		len = 256 * len + *blob->ptr++;
-		blob->len--;
-	}
-	if (len > blob->len) {
-		dbg("length is larger than remaining blob size");
-		return ASN1_INVALID_LENGTH;
-	}
-
-	return len;
-}
-
-/*
  * codes ASN.1 lengths up to a size of 16'777'215 bytes
  */
 void code_asn1_length(size_t length, chunk_t *code)
@@ -152,44 +93,54 @@ void code_asn1_length(size_t length, chunk_t *code)
 }
 
 /*
- * Determines if a character string is of type ASN.1 printableString.
+ * Determines if a character string is of type ASN.1 PrintableString.
  * See https://en.wikipedia.org/w/index.php?title=PrintableString
  */
-bool is_printablestring(chunk_t str)
+
+bool is_asn1_printablestring(shunk_t str)
 {
 	/*
-	 * printable string character set:
+	 * Map ASCII character onto a printable bit.  The printable
+	 * characters are:
+	 *
 	 * "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 '()+,-./:=?"
+	 *
+	 * Each byte contains a bit mask of valid characters.  The
+	 * most-significant bit contains the first character's bit,
+	 * and so on (so &0x80 checks the left-most character).
 	 */
-	static const unsigned char printable_set[] = {
-		0201u,	/* 0x20        '  (first is the real SPACE) */
-		0373u,	/* 0x28 () +,-./ */
-		0377u,	/* 0x30 01234567 */
-		0247u,	/* 0x38 89:  = ? */
-		0376u,	/* 0x40  ABCDEFG */
-		0377u,	/* 0x48 HIJKLMNO */
-		0377u,	/* 0x50 PQRSTUVW */
-		0007u,	/* 0x58 XYZ      */
-		0376u,	/* 0x60  abcdefg */
-		0377u,	/* 0x68 hijklmno */
-		0377u,	/* 0x70 pqrstuvw */
-		0007u,	/* 0x78 xyz      */
+	static const uint8_t printable_set[256 / 8] = {
+		0000u,	/* 0x00            */
+		0000u,	/* 0x08            */
+		0000u,	/* 0x10            */
+		0000u,	/* 0x18            */
+		0201u,	/* 0x20          '  (first is the real SPACE) */
+		0337u,	/* 0x28 ()  +, -./ */
+		0377u,	/* 0x30 01 234 567 */
+		0345u,	/* 0x38 89 :   = ? */
+		0177u,	/* 0x40  A BCD EFG */
+		0377u,	/* 0x48 HI JKL MNO */
+		0377u,	/* 0x50 PQ RST UVW */
+		0340u,	/* 0x58 XY Z       */
+		0177u,	/* 0x60  a bcd efg */
+		0377u,	/* 0x68 hi jkl mno */
+		0377u,	/* 0x70 pq rst uvw */
+		0340u,	/* 0x78 xy z      */
 	};
 
+	const uint8_t *s = str.ptr;
 	for (unsigned i = 0; i < str.len; i++) {
 		/*
-		 * Tricky test.
-		 * The first part checks if the current character is
-		 * within the range of graphical characters (0x20 - 0x7f).
-		 * It saves a branch instruction by exploiting the way
-		 * underflow of unsigned subtraction yields a large number.
-		 * If the character is in range, we check it by subscripting
-		 * its bit within printable_set[].
+		 * Check if the bit within printable_set[] is set.
+		 * Left shift the mask so that 0x80 checks the bit.
 		 */
-		unsigned u = (unsigned)str.ptr[i] - 0x20u;
-		if (!(u <= 0x7fU - 0x20u &&
-		      (printable_set[u / 8u] & 1u << (u % 8u))))
+		uint8_t u = s[i];
+		uint8_t ps = printable_set[u / 8];
+		uint8_t pb = ps << (u % 8);
+		/* printf("checking '%c' %o %x\n", u, ps, pb); */
+		if (!(pb & 0x80)) {
 			return false;
+		}
 	}
 	return true;
 }
@@ -197,29 +148,135 @@ bool is_printablestring(chunk_t str)
 /*
  * tests if a blob contains a valid ASN.1 set or sequence
  */
-bool is_asn1(chunk_t blob)
+err_t asn1_ok(asn1_t blob)
 {
-	unsigned len;
+	err_t e;
 
-	if (blob.len < 1) {
-		dbg("  cert blob is empty: not binary ASN.1");
-		return false;
+	enum asn1_type type;
+	e = unwrap_asn1_type(&blob, &type);
+	if (e != NULL) {
+		return e;
 	}
 
-	switch (blob.ptr[0]) {
+	switch (type) {
 	case ASN1_SEQUENCE:
 	case ASN1_SET:
 		break;	/* looks OK */
 	default:
-		dbg("  cert blob content is not binary ASN.1");
-		return false;
+		return "content is not binary ASN.1";
 	}
 
-	len = asn1_length(&blob);
-	if (len != blob.len) {
-		dbg("  cert blob size (%zu) does not match ASN.1 coded length (%u)",
-		    blob.len, len);
-		return false;
+	size_t length;
+	e = unwrap_asn1_length(&blob, &length);
+	if (e != NULL) {
+		return e;
 	}
-	return true;
+
+	return NULL;
+}
+
+err_t unwrap_asn1_type(asn1_t *cursor, enum asn1_type *ty)
+{
+	*ty = 0;
+
+	const uint8_t *b = hunk_get(cursor, sizeof(uint8_t));
+	if (b == NULL) {
+		return "missing ASN.1 type";
+	}
+
+	*ty = *b;
+	return NULL;
+}
+
+/*
+ * Decode the length in bytes of an ASN.1 object.
+ * CURSOR is updated to reflect the length that was consumed.
+ */
+
+err_t unwrap_asn1_length(asn1_t *cursor, size_t *length)
+{
+	*length = 0;
+
+	/* read first octet of length field */
+	const uint8_t *np = hunk_get_thing(cursor, uint8_t);
+	if (np == NULL) {
+		return "insufficient number of octets to parse ASN.1 length";
+	}
+
+	uint8_t n = *np;
+	if ((n & 0x80) == 0) { /* single length octet */
+		if (n > cursor->len) {
+			return "number of length octets is larger than ASN.1 object";
+		}
+		*length = n;
+		return NULL;
+	}
+
+	/* composite length, determine number of length octets */
+	n &= 0x7f;
+	if (n > sizeof(*length)) {
+		return "number of length octets overflows size_t";
+	}
+
+	const uint8_t *lp = hunk_get(cursor, n);
+	if (lp == NULL) {
+		return "number of length octets is larger than ASN.1 object";
+	}
+
+	size_t len = 0;
+	while (n-- > 0) {
+		len = 256 * len + *lp++;
+	}
+	if (len > cursor->len) {
+		return "remaining ASN.1 object is shorter than length";
+	}
+
+	*length = len;
+	return NULL;
+}
+
+/*
+ * Unwrap <length><content>.
+ */
+
+err_t unwrap_asn1_value(asn1_t *cursor, size_t length, asn1_t *contents)
+{
+	/* XXX: redundant */
+	if (length > cursor->len) {
+		return "ASN.1 length larger than space";
+	}
+
+	contents->ptr = cursor->ptr;
+	contents->len = length;
+	cursor->ptr += length;
+	cursor->len -= length;
+	return NULL;
+}
+
+err_t unwrap_asn1_tlv(asn1_t *cursor, enum asn1_type ty, asn1_t *value)
+{
+	err_t e;
+
+	enum asn1_type type;
+	e = unwrap_asn1_type(cursor, &type);
+	if (e != NULL) {
+		return e;
+	}
+
+	if (ty != type) {
+		return "unexpected ASN.1 type";
+	}
+
+	size_t length;
+	e = unwrap_asn1_length(cursor, &length);
+	if (e != NULL) {
+		return e;
+	}
+
+	e = unwrap_asn1_value(cursor, length, value);
+	if (e != NULL) {
+		return e;
+	}
+
+	return NULL;
 }

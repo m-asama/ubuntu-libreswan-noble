@@ -47,6 +47,7 @@
 #include "ike_alg.h"
 #include "ike_alg_encrypt.h"
 #include "ike_alg_integ.h"
+#include "ike_alg_ipcomp.h"	/* for ike_alg_ipcomp_deflate */
 #include "ikev1_db_ops.h"
 #include "lswfips.h" /* for libreswan_fipsmode */
 #include "crypt_prf.h"
@@ -228,7 +229,7 @@ static bool ikev1_verify_esp(const struct connection *c,
 		llog(RC_LOG_SERIOUS, logger,
 			    "unsupported ESP Transform %s from %s",
 			    ta->ta_encrypt->common.fqn,
-			    str_address_sensitive(&c->spd.that.host_addr, &epb));
+			    str_address_sensitive(&c->remote->host.addr, &epb));
 		return false; /* try another */
 	}
 
@@ -265,12 +266,12 @@ static bool ikev1_verify_esp(const struct connection *c,
 	 * know?
 	 */
 	if (ta->ta_prf != NULL) {
-		pexpect_fail(logger, HERE, "ESP IPsec Transform refused: contains unexpected PRF %s",
+		llog_pexpect(logger, HERE, "ESP IPsec Transform refused: contains unexpected PRF %s",
 			     ta->ta_prf->common.fqn);
 		return false;
 	}
 	if (ta->ta_dh != NULL) {
-		pexpect_fail(logger, HERE, "ESP IPsec Transform refused: contains unexpected DH %s",
+		llog_pexpect(logger, HERE, "ESP IPsec Transform refused: contains unexpected DH %s",
 			     ta->ta_dh->common.fqn);
 		return false;
 	}
@@ -303,22 +304,22 @@ static bool ikev1_verify_ah(const struct connection *c,
 		return false;       /* try another */
 	}
 	if (ta->ta_encrypt != NULL) {
-		pexpect_fail(logger, HERE,
+		llog_pexpect(logger, HERE,
 			     "AH IPsec Transform refused: contains unexpected encryption %s",
 			     ta->ta_encrypt->common.fqn);
 		return false;
 	}
 	if (ta->ta_prf != NULL) {
-		pexpect_fail(logger, HERE, "AH IPsec Transform refused: contains unexpected PRF %s",
+		llog_pexpect(logger, HERE, "AH IPsec Transform refused: contains unexpected PRF %s",
 			     ta->ta_prf->common.fqn);
 		return false;
 	}
 	if (ta->ta_integ == NULL) {
-		pexpect_fail(logger, HERE, "AH IPsec Transform refused: missing integrity algorithm");
+		llog_pexpect(logger, HERE, "AH IPsec Transform refused: missing integrity algorithm");
 		return false;
 	}
 	if (ta->ta_dh != NULL) {
-		pexpect_fail(logger, HERE, "AH IPsec Transform refused: contains unexpected DH %s",
+		llog_pexpect(logger, HERE, "AH IPsec Transform refused: contains unexpected DH %s",
 			     ta->ta_dh->common.fqn);
 		return false;
 	}
@@ -472,7 +473,7 @@ static struct db_context *kernel_alg_db_new(struct child_proposals proposals,
 				success = false;	/* ??? should we break? */
 		}
 	} else {
-		pexpect_fail(logger, HERE, "%s", "proposals should be non-NULL");
+		llog_pexpect(logger, HERE, "%s", "proposals should be non-NULL");
 	}
 
 	if (!success) {
@@ -514,7 +515,7 @@ struct db_sa *v1_kernel_alg_makedb(lset_t policy,
 		    str_policy(pm, &pb));
 
 		/* make copy, to keep from freeing the static policies */
-		const struct db_sa *db = &ipsec_sadb[pm >> POLICY_IPSEC_SHIFT];
+		const struct db_sa *db = IKEv1_ipsec_db_sa(pm);
 		struct db_sa *sadb = sa_copy_sa(db, HERE);
 		sadb->parentSA = false;
 		return sadb;
@@ -610,7 +611,7 @@ static struct ike_proposals v1_default_ike_proposals(struct logger *logger)
 	struct proposal_parser *parser = ike_proposal_parser(&policy);
 	struct ike_proposals defaults = { .p = proposals_from_str(parser, NULL), };
 	if (defaults.p == NULL) {
-		pexpect_fail(logger, HERE,
+		llog_pexpect(logger, HERE,
 			     "Invalid IKEv1 default algorithms: %s",
 			     str_diag(parser->diag));
 	}
@@ -659,7 +660,7 @@ static struct db_sa *oakley_alg_mergedb(struct ike_proposals ike_proposals,
 
 		const struct encrypt_desc *enc_desc = algs.encrypt;
 		if (eklen != 0 && !encrypt_has_key_bit_length(enc_desc, eklen)) {
-			pexpect_fail(logger, HERE,
+			llog_pexpect(logger, HERE,
 				     "IKEv1 proposal with ENCRYPT%s (specified) keylen:%d, not valid, should have been dropped",
 				     enc_desc->common.fqn,
 				     eklen);
@@ -1398,32 +1399,51 @@ fail:
 	return false;
 }
 
-/** Handle long form of duration attribute.
+/**
+ * Handle long form of duration attribute.
+ *
  * The code is can only handle values that can fit in unsigned long.
  * "Clamping" is probably an acceptable way to impose this limitation.
  *
  * @param pbs PB Stream
  * @return uint32_t duration, in seconds.
+ *
+ * Technical nit, there's only one bit involved: ISAKMP_ATTR_AF_MASK
+ * == ISAKMP_ATTR_AF_TV == 0x8000 and ISAKMP_ATTR_AF_TLV is zero.
  */
-static uint32_t decode_long_duration(pb_stream *pbs)
+static uint32_t decode_life_duration(const struct isakmp_attribute *a,
+				     struct pbs_in *pbs)
 {
-	uint32_t val = 0;
-
-	/* ignore leading zeros */
-	while (pbs_left(pbs) != 0 && *pbs->cur == '\0')
-		pbs->cur++;
-
-	if (pbs_left(pbs) > sizeof(val)) {
-		/* "clamp" too large value to max representable value */
-		val -= 1; /* portable way to get to maximum value */
-		dbg("   too large duration clamped to: %" PRIu32, val);
-	} else {
-		/* decode number */
-		while (pbs_left(pbs) != 0)
-			val = (val << BITS_PER_BYTE) | *pbs->cur++;
-		dbg("   long duration: %" PRIu32, val);
+	switch (a->isaat_af_type & ISAKMP_ATTR_AF_MASK) {
+	case ISAKMP_ATTR_AF_TV:
+	{
+		uint32_t val = a->isaat_lv;
+		dbg("   basic duration: %" PRIu32 " (TV)", val);
+		return val;
 	}
-	return val;
+	case ISAKMP_ATTR_AF_TLV:
+	{
+		/* ignore leading zeros */
+		while (pbs_left(pbs) != 0 && *pbs->cur == '\0') {
+			pbs->cur++;
+		}
+
+		uint32_t val = 0;
+		if (pbs_left(pbs) > sizeof(val)) {
+			/* "clamp" too large value to max representable value */
+			val = UINT32_MAX;
+			dbg("   too large long duration clamped to: %" PRIu32, val);
+		} else {
+			/* decode number */
+			while (pbs_left(pbs) != 0) {
+				val = (val << BITS_PER_BYTE) | *pbs->cur++;
+			}
+			dbg("   long duration: %" PRIu32 " (TVL)", val);
+		}
+		return val;
+	}
+	}
+	bad_case(a->isaat_af_type);
 }
 
 /* Preparse the body of an IKEv1 ISAKMP SA Payload and find which policy is
@@ -1433,77 +1453,77 @@ static uint32_t decode_long_duration(pb_stream *pbs)
  * All we want for the moment is to know whether peer is using RSA or PSK.
  * NOTE: sa_pbs is passed by value so the caller's PBS is unchanged!
  */
-lset_t preparse_isakmp_sa_body(pb_stream sa_pbs /* by value! */)
-{
-	pb_stream proposal_pbs;
-	struct isakmp_proposal proposal;
-	pb_stream trans_pbs;
-	struct isakmp_transform trans;
-	struct isakmp_attribute a;
-	pb_stream attr_pbs;
-	uint32_t ipsecdoisit;
-	unsigned trans_left;
-	lset_t policy = LEMPTY;
-	diag_t d;
 
-	d = pbs_in_struct(&sa_pbs, &ipsec_sit_desc, &ipsecdoisit, sizeof(ipsecdoisit), NULL);
+diag_t preparse_isakmp_sa_body(struct pbs_in sa_pbs /* by value! */,
+			       struct authby *authby_out, bool *xauth_out)
+{
+	diag_t d;
+	bool xauth = false;
+	struct authby authby = {0};
+	*authby_out = authby;
+	*xauth_out = xauth;
+
+	uint32_t ipsecdoisit;
+	d = pbs_in_struct(&sa_pbs, &ipsec_sit_desc,
+			  &ipsecdoisit, sizeof(ipsecdoisit), NULL);
 	if (d != NULL) {
-		pfree_diag(&d); /* ignore error! */
-		return LEMPTY;
+		return d;
 	}
 
-	d = pbs_in_struct(&sa_pbs, &isakmp_proposal_desc, &proposal, sizeof(proposal), &proposal_pbs);
+	struct pbs_in proposal_pbs;
+	struct isakmp_proposal proposal;
+	d = pbs_in_struct(&sa_pbs, &isakmp_proposal_desc,
+			  &proposal, sizeof(proposal), &proposal_pbs);
 	if (d != NULL) {
-		pfree_diag(&d); /* ignore error! */
-		return LEMPTY;
+		return d;
 	}
 
 	if (proposal.isap_spisize > MAX_ISAKMP_SPI_SIZE)
-		return LEMPTY;
+		return diag("proposal SPI size is too big");
 
 	if (proposal.isap_spisize > 0) {
 		uint8_t junk_spi[MAX_ISAKMP_SPI_SIZE];
 
 		d = pbs_in_raw(&proposal_pbs, junk_spi, proposal.isap_spisize, "Oakley SPI");
 		if (d != NULL) {
-			pfree_diag(&d); /* ignore error! */
-			return LEMPTY;
+			return d;
 		}
 	}
 
-	trans_left = proposal.isap_notrans;
-	while (trans_left-- != 0) {
+	for (unsigned trans_left = proposal.isap_notrans; trans_left > 0; trans_left--) {
+		struct pbs_in trans_pbs;
+		struct isakmp_transform trans;
 		diag_t d = pbs_in_struct(&proposal_pbs, &isakmp_isakmp_transform_desc,
-					 &trans, sizeof(trans),
-					 &trans_pbs);
+					 &trans, sizeof(trans), &trans_pbs);
 		if (d != NULL) {
-			pfree_diag(&d); /* ignore error! */
-			return LEMPTY;
+			return d;
 		}
 
 		while (pbs_left(&trans_pbs) >= isakmp_oakley_attribute_desc.size) {
+			struct pbs_in attr_pbs;
+			struct isakmp_attribute attr;
 			diag_t d = pbs_in_struct(&trans_pbs, &isakmp_oakley_attribute_desc,
-						 &a, sizeof(a),
-						 &attr_pbs);
+						 &attr, sizeof(attr), &attr_pbs);
 			if (d != NULL) {
-				pfree_diag(&d); /* ignore error! */
-				return LEMPTY;
+				return d;
 			}
 
-			switch (a.isaat_af_type) {
+			switch (attr.isaat_af_type) {
 			case OAKLEY_AUTHENTICATION_METHOD | ISAKMP_ATTR_AF_TV:
-				switch (a.isaat_lv) {
+				switch (attr.isaat_lv) {
 				case XAUTHInitPreShared:
-					policy |= POLICY_XAUTH;
-					/* fallthrough */
+					xauth = true;
+					authby.psk = true;
+					break;
 				case OAKLEY_PRESHARED_KEY:
-					policy |= POLICY_PSK;
+					authby.psk = true;
 					break;
 				case XAUTHInitRSA:
-					policy |= POLICY_XAUTH;
-					/* fallthrough */
+					xauth = true;
+					authby.rsasig = true;
+					break;
 				case OAKLEY_RSA_SIG:
-					policy |= POLICY_RSASIG;
+					authby.rsasig = true;
 					break;
 				}
 				break;
@@ -1511,19 +1531,9 @@ lset_t preparse_isakmp_sa_body(pb_stream sa_pbs /* by value! */)
 		}
 	}
 
-	/*
-	 * These policy bits will be used in a call to find_host_connection.
-	 * The meaning is: each of these present bits must be present
-	 * in a connection's policy.
-	 *
-	 * If both PSK and RSASIG are present now, that means that
-	 * either is acceptable.  The right way to express this is
-	 * to turn both off!
-	 */
-	if (LIN(POLICY_PSK | POLICY_RSASIG, policy))
-		policy &= ~(POLICY_PSK | POLICY_RSASIG);
-
-	return policy;
+	*authby_out = authby;
+	*xauth_out = xauth;
+	return NULL;
 }
 
 static bool ikev1_verify_ike(const struct trans_attrs *ta,
@@ -1541,7 +1551,7 @@ static bool ikev1_verify_ike(const struct trans_attrs *ta,
 		return false;
 	}
 	if (ta->ta_integ != NULL) {
-		pexpect_fail(logger, HERE, "OAKLEY proposal refused: contains unexpected integrity %s",
+		llog_pexpect(logger, HERE, "OAKLEY proposal refused: contains unexpected integrity %s",
 			     ta->ta_prf->common.fqn);
 		return false;
 	}
@@ -1607,12 +1617,12 @@ static bool ikev1_verify_ike(const struct trans_attrs *ta,
  *
  * This routine is used by main_inI1_outR1() and main_inR1_outI2().
  */
-notification_t parse_isakmp_sa_body(pb_stream *sa_pbs,		/* body of input SA Payload */
-				    const struct isakmp_sa *sa,	/* header of input SA Payload */
-				    pb_stream *r_sa_pbs,	/* if non-NULL, where to emit winning SA */
-				    bool selection,		/* if this SA is a selection, only one transform
+v1_notification_t parse_isakmp_sa_body(struct pbs_in *sa_pbs,		/* body of input SA Payload */
+				       const struct isakmp_sa *sa,	/* header of input SA Payload */
+				       struct pbs_out *r_sa_pbs,	/* if non-NULL, where to emit winning SA */
+				       bool selection,		/* if this SA is a selection, only one transform
 								 * can appear. */
-				    struct state *const st)	/* current state object */
+				       struct state *const st)	/* current state object */
 {
 	diag_t d;
 	const struct connection *const c = st->st_connection;
@@ -1632,15 +1642,15 @@ notification_t parse_isakmp_sa_body(pb_stream *sa_pbs,		/* body of input SA Payl
 			 * this is the initiator, we have proposed, they have answered,
 			 * and we must decide if they proposed what we wanted.
 			 */
-			xauth_init |= spd->this.host->config->xauth.client;
-			xauth_resp |= spd->this.host->config->xauth.server;
+			xauth_init |= spd->this.config->host.xauth.client;
+			xauth_resp |= spd->this.config->host.xauth.server;
 		} else {
 			/*
 			 * this is the responder, they have proposed to us, what
 			 * are we willing to be?
 			 */
-			xauth_init |= spd->this.host->config->xauth.server;
-			xauth_resp |= spd->this.host->config->xauth.client;
+			xauth_init |= spd->this.config->host.xauth.server;
+			xauth_resp |= spd->this.config->host.xauth.client;
 		}
 	}
 
@@ -1650,7 +1660,7 @@ notification_t parse_isakmp_sa_body(pb_stream *sa_pbs,		/* body of input SA Payl
 		log_state(RC_LOG_SERIOUS, st, "Unknown/unsupported DOI %s",
 			  enum_show(&doi_names, sa->isasa_doi, &b));
 		/* XXX Could send notification back */
-		return DOI_NOT_SUPPORTED;	/* reject whole SA */
+		return v1N_DOI_NOT_SUPPORTED;	/* reject whole SA */
 	}
 
 	/* Situation */
@@ -1659,7 +1669,7 @@ notification_t parse_isakmp_sa_body(pb_stream *sa_pbs,		/* body of input SA Payl
 	d = pbs_in_struct(sa_pbs, &ipsec_sit_desc, &ipsecdoisit, sizeof(ipsecdoisit), NULL);
 	if (d != NULL) {
 		llog_diag(RC_LOG, st->st_logger, &d, "%s", "");
-		return SITUATION_NOT_SUPPORTED;	/* reject whole SA */
+		return v1N_SITUATION_NOT_SUPPORTED;	/* reject whole SA */
 	}
 
 	if (ipsecdoisit != SIT_IDENTITY_ONLY) {
@@ -1667,7 +1677,7 @@ notification_t parse_isakmp_sa_body(pb_stream *sa_pbs,		/* body of input SA Payl
 		log_state(RC_LOG_SERIOUS, st, "unsupported IPsec DOI situation (%s)",
 			  str_lset(&sit_bit_names, ipsecdoisit, &lb));
 		/* XXX Could send notification back */
-		return SITUATION_NOT_SUPPORTED;	/* reject whole SA */
+		return v1N_SITUATION_NOT_SUPPORTED;	/* reject whole SA */
 	}
 
 	/* The rules for ISAKMP SAs are scattered.
@@ -1683,7 +1693,7 @@ notification_t parse_isakmp_sa_body(pb_stream *sa_pbs,		/* body of input SA Payl
 			  &proposal_pbs);
 	if (d != NULL) {
 		llog_diag(RC_LOG, st->st_logger, &d, "%s", "");
-		return PAYLOAD_MALFORMED;	/* reject whole SA */
+		return v1N_PAYLOAD_MALFORMED;	/* reject whole SA */
 	}
 
 	if (proposal.isap_pnp != ISAKMP_NEXT_NONE) {
@@ -1691,7 +1701,7 @@ notification_t parse_isakmp_sa_body(pb_stream *sa_pbs,		/* body of input SA Payl
 		log_state(RC_LOG_SERIOUS, st,
 			  "Proposal Payload must be alone in Oakley SA; found %s following Proposal",
 			  enum_show(&ikev1_payload_names, proposal.isap_pnp, &b));
-		return PAYLOAD_MALFORMED;	/* reject whole SA */
+		return v1N_PAYLOAD_MALFORMED;	/* reject whole SA */
 	}
 
 	if (proposal.isap_protoid != PROTO_ISAKMP) {
@@ -1699,7 +1709,7 @@ notification_t parse_isakmp_sa_body(pb_stream *sa_pbs,		/* body of input SA Payl
 		log_state(RC_LOG_SERIOUS, st,
 			  "unexpected Protocol ID (%s) found in Oakley Proposal",
 			  enum_show(&ikev1_protocol_names, proposal.isap_protoid, &b));
-		return INVALID_PROTOCOL_ID;	/* reject whole SA */
+		return v1N_INVALID_PROTOCOL_ID;	/* reject whole SA */
 	}
 
 	/* Just what should we accept for the SPI field?
@@ -1731,20 +1741,20 @@ notification_t parse_isakmp_sa_body(pb_stream *sa_pbs,		/* body of input SA Payl
 		diag_t d = pbs_in_raw(&proposal_pbs, junk_spi, proposal.isap_spisize, "Oakley SPI");
 		if (d != NULL) {
 			llog_diag(RC_LOG_SERIOUS, st->st_logger, &d, "%s", "");
-			return PAYLOAD_MALFORMED;	/* reject whole SA */
+			return v1N_PAYLOAD_MALFORMED;	/* reject whole SA */
 		}
 	} else {
 		log_state(RC_LOG_SERIOUS, st,
 			  "invalid SPI size (%u) in Oakley Proposal",
 			  (unsigned)proposal.isap_spisize);
-		return INVALID_SPI;	/* reject whole SA */
+		return v1N_INVALID_SPI;	/* reject whole SA */
 	}
 
 	if (selection && proposal.isap_notrans != 1) {
 		log_state(RC_LOG_SERIOUS, st,
 			  "a single Transform is required in a selecting Oakley Proposal; found %u",
 			  (unsigned)proposal.isap_notrans);
-		return BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
+		return v1N_BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
 	}
 
 	/* for each transform payload... */
@@ -1756,7 +1766,7 @@ notification_t parse_isakmp_sa_body(pb_stream *sa_pbs,		/* body of input SA Payl
 		if (no_trans_left == 0) {
 			log_state(RC_LOG_SERIOUS, st,
 				  "number of Transform Payloads disagrees with Oakley Proposal Payload");
-			return BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
+			return v1N_BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
 		}
 
 		uint16_t life_type = 0;	/* initialized to silence GCC */
@@ -1773,14 +1783,14 @@ notification_t parse_isakmp_sa_body(pb_stream *sa_pbs,		/* body of input SA Payl
 					 &trans, sizeof(trans), &trans_pbs);
 		if (d != NULL) {
 			llog_diag(RC_LOG, st->st_logger, &d, "%s", "");
-			return BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
+			return v1N_BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
 		}
 
 		if (trans.isat_transnum <= last_transnum) {
 			/* picky, picky, picky */
 			log_state(RC_LOG_SERIOUS, st,
 				  "Transform Numbers are not monotonically increasing in Oakley Proposal");
-			return BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
+			return v1N_BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
 		}
 		last_transnum = trans.isat_transnum;
 
@@ -1790,7 +1800,7 @@ notification_t parse_isakmp_sa_body(pb_stream *sa_pbs,		/* body of input SA Payl
 				  "expected KEY_IKE but found %s in Oakley Transform",
 				  enum_show(&isakmp_transformid_names,
 					    trans.isat_transid, &b));
-			return INVALID_TRANSFORM_ID;	/* reject whole SA */
+			return v1N_INVALID_TRANSFORM_ID;	/* reject whole SA */
 		}
 
 		uint8_t *attr_start = trans_pbs.cur;
@@ -1821,7 +1831,7 @@ notification_t parse_isakmp_sa_body(pb_stream *sa_pbs,		/* body of input SA Payl
 						 &a, sizeof(a), &attr_pbs);
 			if (d != NULL) {
 				llog_diag(RC_LOG_SERIOUS, st->st_logger, &d, "invalid transform: ");
-				return BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
+				return v1N_BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
 			}
 
 			passert((a.isaat_af_type & ISAKMP_ATTR_RTYPE_MASK) <
@@ -1833,7 +1843,7 @@ notification_t parse_isakmp_sa_body(pb_stream *sa_pbs,		/* body of input SA Payl
 					  "repeated %s attribute in Oakley Transform %u",
 					  enum_show(&oakley_attr_names, a.isaat_af_type, &b),
 					  trans.isat_transnum);
-				return BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
+				return v1N_BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
 			}
 
 			seen_attrs |= LELEM(
@@ -1885,9 +1895,6 @@ notification_t parse_isakmp_sa_body(pb_stream *sa_pbs,		/* body of input SA Payl
 
 			case OAKLEY_AUTHENTICATION_METHOD | ISAKMP_ATTR_AF_TV:
 			{
-				lset_t iap = st->st_policy &
-					     POLICY_ID_AUTH_MASK;
-
 				/* check that authentication method is acceptable */
 				switch (val) {
 				case XAUTHInitPreShared:
@@ -1921,7 +1928,7 @@ notification_t parse_isakmp_sa_body(pb_stream *sa_pbs,		/* body of input SA Payl
 					}
 psk_common:
 
-					if ((iap & POLICY_PSK) == LEMPTY) {
+					if (c->remote->config->host.auth != AUTH_PSK) {
 						UGH("policy does not allow OAKLEY_PRESHARED_KEY authentication");
 					} else {
 						/* check that we can find a proper preshared secret */
@@ -1932,10 +1939,10 @@ psk_common:
 							id_buf hid;
 
 							UGH("Can't authenticate: no preshared key found for `%s' and `%s'",
-							    str_id(&c->spd.this.id, &mid),
+							    str_id(&c->local->host.id, &mid),
 							    remote_id_was_instantiated(c) ?
 							    "%any" :
-							    str_id(&c->spd.that.id, &hid));
+							    str_id(&c->remote->host.id, &hid));
 						} else if (DBGP(DBG_PRIVATE) || DBGP(DBG_CRYPT)) {
 							DBG_dump_hunk("User PSK:", *pss);
 						}
@@ -1974,7 +1981,7 @@ psk_common:
 					}
 rsasig_common:
 					/* Accept if policy specifies RSASIG or is default */
-					if ((iap & POLICY_RSASIG) == LEMPTY) {
+					if (c->remote->config->host.auth != AUTH_RSASIG) {
 						UGH("policy does not allow OAKLEY_RSA_SIG authentication");
 					} else {
 						/* We'd like to check
@@ -2026,7 +2033,7 @@ rsasig_common:
 						log_state(RC_LOG_SERIOUS, st,
 							  "attribute OAKLEY_LIFE_TYPE value %s repeated",
 							  enum_show(&oakley_lifetime_names, val, &b));
-						return BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
+						return v1N_BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
 					}
 					seen_durations |= LELEM(val);
 					life_type = val;
@@ -2042,9 +2049,8 @@ rsasig_common:
 				break;
 
 			case OAKLEY_LIFE_DURATION | ISAKMP_ATTR_AF_TLV:
-				val = decode_long_duration(&attr_pbs);
-				/* FALL THROUGH */
 			case OAKLEY_LIFE_DURATION | ISAKMP_ATTR_AF_TV:
+				val = decode_life_duration(&a, &attr_pbs);
 				if (!LHAS(seen_attrs, OAKLEY_LIFE_TYPE)) {
 					UGH("OAKLEY_LIFE_DURATION attribute not preceded by OAKLEY_LIFE_TYPE attribute");
 					break;
@@ -2112,7 +2118,7 @@ rsasig_common:
 
 		while (ok) {
 
-			if ((st->st_policy & POLICY_PSK) &&
+			if (c->remote->config->host.auth == AUTH_PSK &&
 			    pss != &empty_chunk &&
 			    pss != NULL &&
 			    ta.ta_prf != NULL) {
@@ -2164,7 +2170,7 @@ rsasig_common:
 						  "missing mandatory attribute(s) %s in Oakley Transform %u",
 						  str_lset(&oakley_attr_bit_names, missing, &lb),
 						  trans.isat_transnum);
-					return BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
+					return v1N_BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
 				}
 			}
 
@@ -2214,7 +2220,7 @@ rsasig_common:
 
 			/* copy over the results */
 			st->st_oakley = ta;
-			return NOTHING_WRONG;	/* accept SA */
+			return v1N_NOTHING_WRONG;	/* accept SA */
 		}
 
 		/* transform rejected: on to next transform */
@@ -2225,7 +2231,7 @@ rsasig_common:
 			if (no_trans_left != 0) {
 				log_state(RC_LOG_SERIOUS, st,
 					  "number of Transform Payloads disagrees with Oakley Proposal Payload");
-				return BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
+				return v1N_BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
 			}
 			break;
 		}
@@ -2234,11 +2240,11 @@ rsasig_common:
 			log_state(RC_LOG_SERIOUS, st,
 				  "unexpected %s payload in Oakley Proposal",
 				  enum_show(&ikev1_payload_names, proposal.isap_pnp, &b));
-			return BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
+			return v1N_BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
 		}
 	}
 	log_state(RC_LOG_SERIOUS, st, "no acceptable Oakley Transform");
-	return NO_PROPOSAL_CHOSEN;	/* reject whole SA */
+	return v1N_NO_PROPOSAL_CHOSEN;	/* reject whole SA */
 }
 
 /* Initialize st_oakley field of state for use when initiating in
@@ -2251,9 +2257,9 @@ rsasig_common:
  */
 
 /* XXX MCR. I suspect that actually all of this is redundant */
-bool init_aggr_st_oakley(struct state *st, lset_t policy)
+bool init_aggr_st_oakley(struct ike_sa *ike)
 {
-	const struct connection *c = st->st_connection;
+	const struct connection *c = ike->sa.st_connection;
 
 	/*
 	 * Construct the proposals by combining IKE_PROPOSALS with the
@@ -2266,7 +2272,7 @@ bool init_aggr_st_oakley(struct state *st, lset_t policy)
 	 */
 	struct db_sa *revised_sadb;
 	{
-		const struct db_sa *sadb = IKEv1_oakley_am_sadb(policy, c);
+		const struct db_sa *sadb = IKEv1_oakley_aggr_mode_db_sa(c);
 		const struct db_attr *auth = &sadb->prop_conjs[0].props[0].trans[0].attrs[2];
 		passert(auth->type.oakley == OAKLEY_AUTHENTICATION_METHOD);
 		enum ikev1_auth_method auth_method = auth->val;
@@ -2276,7 +2282,7 @@ bool init_aggr_st_oakley(struct state *st, lset_t policy)
 		 */
 		revised_sadb = v1_ike_alg_make_sadb(c->config->ike_proposals,
 						    auth_method, true,
-						    st->st_logger);
+						    ike->sa.st_logger);
 	}
 
 	if (revised_sadb == NULL)
@@ -2330,7 +2336,7 @@ bool init_aggr_st_oakley(struct state *st, lset_t policy)
 	ta.ta_dh = ikev1_get_ike_dh_desc(grp->val); /* OAKLEY_GROUP_DESCRIPTION */
 	passert(ta.ta_dh != NULL);
 
-	st->st_oakley = ta;
+	ike->sa.st_oakley = ta;
 
 	free_sa(&revised_sadb);
 	return true;
@@ -2425,9 +2431,11 @@ static bool parse_ipsec_transform(struct isakmp_transform *trans,
 
 	switch (proto) {
 	case PROTO_IPCOMP:
-		attrs->transattrs.ta_comp = trans->isat_transid;
+		/* could be NULL */
+		attrs->transattrs.ta_ipcomp = ikev1_get_kernel_ipcomp_desc(trans->isat_transid);
 		break;
 	case PROTO_IPSEC_ESP:
+		/* could be NULL */
 		attrs->transattrs.ta_encrypt = ikev1_get_kernel_encrypt_desc(trans->isat_transid);
 		break;
 	case PROTO_IPSEC_AH:
@@ -2515,9 +2523,8 @@ static bool parse_ipsec_transform(struct isakmp_transform *trans,
 			break;
 
 		case SA_LIFE_DURATION | ISAKMP_ATTR_AF_TLV:
-			val = decode_long_duration(&attr_pbs);
-			/* FALL THROUGH */
 		case SA_LIFE_DURATION | ISAKMP_ATTR_AF_TV:
+			val = decode_life_duration(&a, &attr_pbs);
 			ipcomp_inappropriate = false;
 			if (!LHAS(seen_attrs, SA_LIFE_TYPE)) {
 				log_state(RC_LOG_SERIOUS, st,
@@ -2847,11 +2854,11 @@ static void echo_proposal(struct isakmp_proposal r_proposal,    /* proposal to e
 	close_output_pbs(&r_proposal_pbs);
 }
 
-notification_t parse_ipsec_sa_body(pb_stream *sa_pbs,           /* body of input SA Payload */
-				   const struct isakmp_sa *sa,  /* header of input SA Payload */
-				   pb_stream *r_sa_pbs,         /* if non-NULL, where to emit body of winning SA */
-				   bool selection,              /* if this SA is a selection, only one transform may appear */
-				   struct state *st)            /* current state object */
+v1_notification_t parse_ipsec_sa_body(struct pbs_in *sa_pbs,           /* body of input SA Payload */
+				      const struct isakmp_sa *sa,  /* header of input SA Payload */
+				      struct pbs_out *r_sa_pbs,         /* if non-NULL, where to emit body of winning SA */
+				      bool selection,              /* if this SA is a selection, only one transform may appear */
+				      struct state *st)            /* current state object */
 {
 	diag_t d;
 	const struct connection *c = st->st_connection;
@@ -2869,14 +2876,14 @@ notification_t parse_ipsec_sa_body(pb_stream *sa_pbs,           /* body of input
 		log_state(RC_LOG_SERIOUS, st, "Unknown or unsupported DOI %s",
 			  enum_show(&doi_names, sa->isasa_doi, &b));
 		/* XXX Could send notification back */
-		return DOI_NOT_SUPPORTED;	/* reject whole SA */
+		return v1N_DOI_NOT_SUPPORTED;	/* reject whole SA */
 	}
 
 	/* Situation */
 	d = pbs_in_struct(sa_pbs, &ipsec_sit_desc, &ipsecdoisit, sizeof(ipsecdoisit), NULL);
 	if (d != NULL) {
 		llog_diag(RC_LOG, st->st_logger, &d, "%s", "");
-		return SITUATION_NOT_SUPPORTED;	/* reject whole SA */
+		return v1N_SITUATION_NOT_SUPPORTED;	/* reject whole SA */
 	}
 
 	if (ipsecdoisit != SIT_IDENTITY_ONLY) {
@@ -2884,7 +2891,7 @@ notification_t parse_ipsec_sa_body(pb_stream *sa_pbs,           /* body of input
 		log_state(RC_LOG_SERIOUS, st, "unsupported IPsec DOI situation (%s)",
 			  str_lset(&sit_bit_names, ipsecdoisit, &lb));
 		/* XXX Could send notification back */
-		return SITUATION_NOT_SUPPORTED;	/* reject whole SA */
+		return v1N_SITUATION_NOT_SUPPORTED;	/* reject whole SA */
 	}
 
 	/* The rules for IPsec SAs are scattered.
@@ -2905,7 +2912,7 @@ notification_t parse_ipsec_sa_body(pb_stream *sa_pbs,           /* body of input
 			  &next_proposal_pbs);
 	if (d != NULL) {
 		llog_diag(RC_LOG, st->st_logger, &d, "%s", "");
-		return BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
+		return v1N_BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
 	}
 
 	/* for each conjunction of proposals... */
@@ -2929,7 +2936,7 @@ notification_t parse_ipsec_sa_body(pb_stream *sa_pbs,           /* body of input
 			ipcomp_seen = false;
 		const ip_protocol *inner_proto = NULL;
 		bool tunnel_mode = false;
-		uint16_t well_known_cpi = 0;
+		const struct ipcomp_desc *well_known_cpi = NULL;
 
 		pb_stream
 			ah_trans_pbs,
@@ -2967,17 +2974,17 @@ notification_t parse_ipsec_sa_body(pb_stream *sa_pbs,           /* body of input
 							      "CPI filler");
 					if (d != NULL) {
 						llog_diag(RC_LOG, st->st_logger, &d, "%s", "");
-						return INVALID_SPI;	/* reject whole SA */
+						return v1N_INVALID_SPI;	/* reject whole SA */
 					}
 					if (!all_zero(filler, sizeof(filler))) {
-						return INVALID_SPI;	/* reject whole SA */
+						return v1N_INVALID_SPI;	/* reject whole SA */
 					}
 				} else if (next_proposal.isap_spisize !=
 					   IPCOMP_CPI_SIZE) {
 					log_state(RC_LOG_SERIOUS, st,
 						  "IPsec Proposal with improper CPI size (%u)",
 						  next_proposal.isap_spisize);
-					return INVALID_SPI;	/* reject whole SA */
+					return v1N_INVALID_SPI;	/* reject whole SA */
 				}
 
 				/* We store CPI in the low order of a network order
@@ -2992,7 +2999,7 @@ notification_t parse_ipsec_sa_body(pb_stream *sa_pbs,           /* body of input
 						      "CPI");
 				if (d != NULL) {
 					llog_diag(RC_LOG, st->st_logger, &d, "%s", "");
-					return INVALID_SPI;	/* reject whole SA */
+					return v1N_INVALID_SPI;	/* reject whole SA */
 				}
 
 				/* If sanity ruled, CPIs would have to be such that
@@ -3005,12 +3012,12 @@ notification_t parse_ipsec_sa_body(pb_stream *sa_pbs,           /* body of input
 				 */
 				switch (ntohl(next_spi)) {
 				case IPCOMP_DEFLATE:
-					well_known_cpi = ntohl(next_spi);
+					well_known_cpi = &ike_alg_ipcomp_deflate;
 					next_spi = uniquify_peer_cpi(next_spi, st, 0);
 					if (next_spi == 0) {
 						log_state(RC_LOG_SERIOUS, st,
 							  "IPsec Proposal contains well-known CPI that I cannot uniquify");
-						return INVALID_SPI;	/* reject whole SA */
+						return v1N_INVALID_SPI;	/* reject whole SA */
 					}
 					break;
 				default:
@@ -3021,7 +3028,7 @@ notification_t parse_ipsec_sa_body(pb_stream *sa_pbs,           /* body of input
 						log_state(RC_LOG_SERIOUS, st,
 							  "IPsec Proposal contains CPI from non-negotiated range (0x%" PRIx32 ")",
 							  ntohl(next_spi));
-						return INVALID_SPI;	/* reject whole SA */
+						return v1N_INVALID_SPI;	/* reject whole SA */
 					}
 					break;
 				}
@@ -3033,7 +3040,7 @@ notification_t parse_ipsec_sa_body(pb_stream *sa_pbs,           /* body of input
 					log_state(RC_LOG_SERIOUS, st,
 						  "IPsec Proposal with improper SPI size (%u)",
 						  next_proposal.isap_spisize);
-					return INVALID_SPI;	/* reject whole SA */
+					return v1N_INVALID_SPI;	/* reject whole SA */
 				}
 
 				diag_t d = pbs_in_raw(&next_proposal_pbs,
@@ -3042,7 +3049,7 @@ notification_t parse_ipsec_sa_body(pb_stream *sa_pbs,           /* body of input
 						      "SPI");
 				if (d != NULL) {
 					llog_diag(RC_LOG, st->st_logger, &d, "%s", "");
-					return INVALID_SPI;	/* reject whole SA */
+					return v1N_INVALID_SPI;	/* reject whole SA */
 				}
 
 				/* SPI value 0 is invalid and values 1-255 are reserved to IANA.
@@ -3053,7 +3060,7 @@ notification_t parse_ipsec_sa_body(pb_stream *sa_pbs,           /* body of input
 					log_state(RC_LOG_SERIOUS, st,
 						  "IPsec Proposal contains invalid SPI (0x%" PRIx32 ")",
 						  ntohl(next_spi));
-					return INVALID_SPI;	/* reject whole SA */
+					return v1N_INVALID_SPI;	/* reject whole SA */
 				}
 			}
 
@@ -3068,7 +3075,7 @@ notification_t parse_ipsec_sa_body(pb_stream *sa_pbs,           /* body of input
 				if (ah_seen) {
 					log_state(RC_LOG_SERIOUS, st,
 						  "IPsec SA contains two simultaneous AH Proposals");
-					return BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
+					return v1N_BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
 				}
 				ah_seen = true;
 				ah_prop_pbs = next_proposal_pbs;
@@ -3080,7 +3087,7 @@ notification_t parse_ipsec_sa_body(pb_stream *sa_pbs,           /* body of input
 				if (esp_seen) {
 					log_state(RC_LOG_SERIOUS, st,
 						  "IPsec SA contains two simultaneous ESP Proposals");
-					return BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
+					return v1N_BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
 				}
 				esp_seen = true;
 				esp_prop_pbs = next_proposal_pbs;
@@ -3092,7 +3099,7 @@ notification_t parse_ipsec_sa_body(pb_stream *sa_pbs,           /* body of input
 				if (ipcomp_seen) {
 					log_state(RC_LOG_SERIOUS, st,
 						  "IPsec SA contains two simultaneous IPCOMP Proposals");
-					return BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
+					return v1N_BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
 				}
 				ipcomp_seen = true;
 				ipcomp_prop_pbs = next_proposal_pbs;
@@ -3107,7 +3114,7 @@ notification_t parse_ipsec_sa_body(pb_stream *sa_pbs,           /* body of input
 					  "unexpected Protocol ID (%s) in IPsec Proposal",
 					  enum_show(&ikev1_protocol_names,
 						    next_proposal.isap_protoid, &b));
-				return INVALID_PROTOCOL_ID;	/* reject whole SA */
+				return v1N_INVALID_PROTOCOL_ID;	/* reject whole SA */
 			}
 			}
 
@@ -3120,7 +3127,7 @@ notification_t parse_ipsec_sa_body(pb_stream *sa_pbs,           /* body of input
 				log_state(RC_LOG_SERIOUS, st,
 					  "unexpected in Proposal: %s",
 					  enum_show(&ikev1_payload_names, next_proposal.isap_pnp, &b));
-				return BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
+				return v1N_BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
 			}
 
 			diag_t d = pbs_in_struct(sa_pbs, &isakmp_proposal_desc,
@@ -3128,7 +3135,7 @@ notification_t parse_ipsec_sa_body(pb_stream *sa_pbs,           /* body of input
 						 &next_proposal_pbs);
 			if (d != NULL) {
 				llog_diag(RC_LOG, st->st_logger, &d, "%s", "");
-				return BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
+				return v1N_BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
 			}
 		} while (next_proposal.isap_proposal == propno);
 
@@ -3157,7 +3164,7 @@ notification_t parse_ipsec_sa_body(pb_stream *sa_pbs,           /* body of input
 							   tn == ah_proposal.isap_notrans - 1,
 							   PROTO_IPSEC_AH,
 							   st))
-					return BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
+					return v1N_BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
 
 				previous_transnum = ah_trans.isat_transnum;
 
@@ -3193,7 +3200,7 @@ notification_t parse_ipsec_sa_body(pb_stream *sa_pbs,           /* body of input
 						  ah_attrs.transattrs.ta_integ->common.fqn,
 						  enum_show(&ah_transformid_names,
 							    ah_trans.isat_transid, &b));
-					return BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
+					return v1N_BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
 				}
 				break;                  /* we seem to be happy */
 			}
@@ -3226,7 +3233,7 @@ notification_t parse_ipsec_sa_body(pb_stream *sa_pbs,           /* body of input
 				      tn == esp_proposal.isap_notrans - 1,
 				      PROTO_IPSEC_ESP,
 				      st))
-					return BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
+					return v1N_BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
 
 				previous_transnum = esp_trans.isat_transnum;
 
@@ -3248,7 +3255,7 @@ notification_t parse_ipsec_sa_body(pb_stream *sa_pbs,           /* body of input
 				    !ah_seen) {
 					LSWDBGP(DBG_BASE, buf) {
 						jam_string(buf, "ESP from ");
-						jam_address(buf, &c->spd.that.host_addr);
+						jam_address(buf, &c->remote->host.addr);
 						jam_string(buf, " must either have AUTH or be combined with AH");
 					}
 					continue; /* try another */
@@ -3275,14 +3282,14 @@ notification_t parse_ipsec_sa_body(pb_stream *sa_pbs,           /* body of input
 			address_buf b;
 			dbg("policy for "PRI_CONNECTION" requires encryption but ESP not in Proposal from %s",
 			    pri_connection(c, &cib),
-			    str_address(&c->spd.that.host_addr, &b));
+			    str_address(&c->remote->host.addr, &b));
 			continue; /* we needed encryption, but didn't find ESP */
 		} else if ((st->st_policy & POLICY_AUTHENTICATE) && !ah_seen) {
 			connection_buf cib;
 			address_buf b;
 			dbg("policy for \"%s\"%s requires authentication but none in Proposal from %s",
 			    pri_connection(c, &cib),
-			    str_address(&c->spd.that.host_addr, &b));
+			    str_address(&c->remote->host.addr, &b));
 			continue; /* we need authentication, but we found neither ESP nor AH */
 		}
 
@@ -3295,62 +3302,56 @@ notification_t parse_ipsec_sa_body(pb_stream *sa_pbs,           /* body of input
 				connection_buf cib;
 				log_state(RC_LOG, st,
 					  "compression proposed by %s, but policy for "PRI_CONNECTION" forbids it",
-					  str_address(&c->spd.that.host_addr, &b),
+					  str_address(&c->remote->host.addr, &b),
 					  pri_connection(c, &cib));
-				return BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
+				return v1N_BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
 			}
 
-			if (!can_do_IPcomp) {
-				ipstr_buf b;
-
+			if (well_known_cpi != NULL && !ah_seen && !esp_seen) {
 				log_state(RC_LOG, st,
-					  "compression proposed by %s, but kernel has no IPCOMP support",
-					  ipstr(&c->spd.that.host_addr, &b));
-				return BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
-			}
-
-			if (well_known_cpi != 0 && !ah_seen && !esp_seen) {
-				log_state(RC_LOG, st,
-					  "illegal proposal: bare IPCOMP used with well-known CPI");
-				return BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
+					  "illegal proposal: bare IPCOMP used with well-known CPI %s",
+					  well_known_cpi->common.fqn);
+				return v1N_BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
 			}
 
 			for (tn = 0; tn != ipcomp_proposal.isap_notrans;
 			     tn++) {
-				if (!parse_ipsec_transform(
-				       &ipcomp_trans,
-				       &ipcomp_attrs,
-				       &ipcomp_prop_pbs,
-				       &ipcomp_trans_pbs,
-				       &isakmp_ipcomp_transform_desc,
-				       previous_transnum,
-				       selection,
-				       tn == ipcomp_proposal.isap_notrans - 1,
-				       PROTO_IPCOMP,
-				       st))
-					return BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
+				if (!parse_ipsec_transform(&ipcomp_trans,
+							   &ipcomp_attrs,
+							   &ipcomp_prop_pbs,
+							   &ipcomp_trans_pbs,
+							   &isakmp_ipcomp_transform_desc,
+							   previous_transnum,
+							   selection,
+							   tn == ipcomp_proposal.isap_notrans - 1,
+							   PROTO_IPCOMP,
+							   st)) {
+					return v1N_BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
+				}
 
 				previous_transnum = ipcomp_trans.isat_transnum;
 
-				if (well_known_cpi != 0 &&
-				    ipcomp_attrs.transattrs.ta_comp != well_known_cpi) {
-					log_state(RC_LOG, st,
-						  "illegal proposal: IPCOMP well-known CPI disagrees with transform");
-					return BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
-				}
-
-				switch (ipcomp_attrs.transattrs.ta_comp) {
-				case IPCOMP_DEFLATE: /* all we can handle! */
-					break;
-
-				default:
-				{
-					address_buf b;
-					dbg("unsupported IPCOMP Transform %d from %s",
-					    ipcomp_attrs.transattrs.ta_comp,
-					    str_address(&c->spd.that.host_addr, &b));
+				if (ipcomp_attrs.transattrs.ta_ipcomp == NULL) {
+					dbg("ignoring IPCOMP proposal with NULL or unknown ID");
 					continue; /* try another */
 				}
+
+				if (well_known_cpi != NULL &&
+				    ipcomp_attrs.transattrs.ta_ipcomp != well_known_cpi) {
+					log_state(RC_LOG, st,
+						  "illegal proposal: IPCOMP well-known CPI %s disagrees with transform %s",
+						  well_known_cpi->common.fqn,
+						  ipcomp_attrs.transattrs.ta_ipcomp->common.fqn);
+					return v1N_BAD_PROPOSAL_SYNTAX;	/* reject whole SA */
+				}
+
+				/* all we can handle! */
+				if (ipcomp_attrs.transattrs.ta_ipcomp != &ike_alg_ipcomp_deflate) {
+					address_buf b;
+					dbg("unsupported IPCOMP Transform %s from %s",
+					    ipcomp_attrs.transattrs.ta_ipcomp->common.fqn,
+					    str_address(&c->remote->host.addr, &b));
+					continue; /* try another */
 				}
 
 				if (ah_seen &&
@@ -3369,7 +3370,7 @@ notification_t parse_ipsec_sa_body(pb_stream *sa_pbs,           /* body of input
 				continue; /* we didn't find a nice one */
 
 			ipcomp_attrs.spi = ipcomp_cpi;
-			inner_proto = &ip_protocol_comp;
+			inner_proto = &ip_protocol_ipcomp;
 			if (ipcomp_attrs.mode == ENCAPSULATION_MODE_TUNNEL)
 				tunnel_mode = true;
 		}
@@ -3424,7 +3425,7 @@ notification_t parse_ipsec_sa_body(pb_stream *sa_pbs,           /* body of input
 					      &ipcomp_trans_pbs,
 					      &c->spd,
 					      tunnel_mode &&
-						inner_proto == &ip_protocol_comp,
+						inner_proto == &ip_protocol_ipcomp,
 					      st->st_logger);
 			}
 
@@ -3454,9 +3455,9 @@ notification_t parse_ipsec_sa_body(pb_stream *sa_pbs,           /* body of input
 			st->st_ipcomp.peer_lastused = mononow();
 		}
 
-		return NOTHING_WRONG;	/* accept this transform! */
+		return v1N_NOTHING_WRONG;	/* accept this transform! */
 	}
 
 	log_state(RC_LOG_SERIOUS, st, "no acceptable Proposal in IPsec SA");
-	return NO_PROPOSAL_CHOSEN;	/* reject whole SA */
+	return v1N_NO_PROPOSAL_CHOSEN;	/* reject whole SA */
 }

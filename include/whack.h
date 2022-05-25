@@ -36,6 +36,7 @@
 #include "ip_subnet.h"
 #include "ip_protoport.h"
 #include "ip_cidr.h"
+#include "authby.h"
 
 #ifndef DEFAULT_RUNDIR
 # define DEFAULT_RUNDIR "/run/pluto/"
@@ -73,7 +74,7 @@
  * and because whack is a separate program from pluto.
  */
 struct whack_end {
-	char *leftright;	/* either "left" or "right" */
+	const char *leftright;	/* either "left" or "right" (not shipped) */
 
 	char *id;		/* id string (if any) -- decoded by pluto */
 	char *ca;		/* distinguished name string (if any) -- parsed by pluto */
@@ -88,7 +89,7 @@ struct whack_end {
 	char *ckaid;
 	char *rsasigkey;
 
-	enum keyword_authby authby;
+	enum keyword_auth auth;
 
 	enum keyword_host host_type;
 	ip_address host_addr;
@@ -172,6 +173,7 @@ struct whack_message {
 	enum ike_version ike_version;
 
 	lset_t policy;
+	struct authby authby;
 	lset_t sighash_policy;
 	enum shunt_policy prospective_shunt;
 	enum shunt_policy negotiation_shunt;
@@ -414,7 +416,7 @@ struct whackpacker {
 
 extern err_t pack_whack_msg(struct whackpacker *wp);
 extern bool unpack_whack_msg(struct whackpacker *wp, struct logger *logger);
-extern void clear_end(struct whack_end *e);
+extern void clear_end(const char *leftright, struct whack_end *e);
 
 extern size_t whack_get_secret(char *buf, size_t bufsize);
 extern int whack_get_value(char *buf, size_t bufsize);

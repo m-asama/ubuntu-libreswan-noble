@@ -55,6 +55,7 @@
 #include "whack.h"
 #include "ip_address.h"
 #include "ip_info.h"
+#include "timescale.h"
 
 #include "ipsecconf/confread.h" /* for DEFAULT_UPDOWN */
 #include <net/if.h> /* for IFNAMSIZ */
@@ -78,7 +79,7 @@ static void help(void)
 		"	[--ikeport <port-number>] [--srcip <ip-address>] \\\n"
 		"	[--vtiip <ip-address>/mask] \\\n"
 		"	[--updown <updown>] \\\n"
-		"	[--authby <psk | rsasig | ecdsa | null>] \\\n"
+		"	[--authby <psk | rsasig | rsa | ecdsa | null | eaponly>] \\\n"
 		"	[--autheap <none | tls>] \\\n"
 		"	[--groups <access control groups>] \\\n"
 		"	[--cert <friendly_name> | --ckaid <ckaid>] \\\n"
@@ -224,17 +225,15 @@ static const char *name = NULL;
 
 static const char *remote_host = NULL;
 
-static bool auth_specified = false;
-
 /*
  * Print a string as a diagnostic, then exit whack unhappily
  *
  * @param mess The error message to print when exiting
  * @return NEVER
  */
-static void diag(const char *mess) NEVER_RETURNS;
+static void diagw(const char *mess) NEVER_RETURNS;
 
-static void diag(const char *mess)
+static void diagw(const char *mess)
 {
 	if (mess != NULL) {
 		fprintf(stderr, "whack error: ");
@@ -260,12 +259,12 @@ static void diagq(err_t ugh, const char *this)
 {
 	if (ugh != NULL) {
 		if (this == NULL) {
-			diag(ugh);
+			diagw(ugh);
 		} else {
 			char buf[120];	/* arbitrary limit */
 
 			snprintf(buf, sizeof(buf), "%s \"%s\"", ugh, this);
-			diag(buf);
+			diagw(buf);
 		}
 	}
 }
@@ -443,11 +442,11 @@ enum option_enums {
 	CD_CONNIPV4,
 	CD_CONNIPV6,
 
-	CD_RETRANSMIT_T,
-	CD_RETRANSMIT_I,
+	CD_RETRANSMIT_TIMEOUT,
+	CD_RETRANSMIT_INTERVAL,
 	CD_IKELIFETIME,
 	CD_IPSECLIFETIME,
-	CD_RKMARGIN,
+	CD_REKEYMARGIN,
 	CD_RKFUZZ,
 	CD_KTRIES,
 	CD_REPLAY_W,
@@ -484,21 +483,30 @@ enum option_enums {
 #   define CD_LAST CD_INTERMEDIATE	/* last connection description */
 
 /*
- * Algorithm options (just because CD_ was full)
+ * Proof-of-identity options (just because CD_ was full) that fill in
+ * the .authby and .sighash_policy fields.
  */
-#define ALGO_FIRST	ALGO_RSASIG
-	ALGO_RSASIG, /* SHA1 and (for IKEv2) SHA2 */
-	ALGO_RSA_SHA1,
-	ALGO_RSA_SHA2,
-	ALGO_RSA_SHA2_256,
-	ALGO_RSA_SHA2_384,
-	ALGO_RSA_SHA2_512,
-	ALGO_ECDSA, /* no SHA1 support */
-	ALGO_ECDSA_SHA2_256,
-	ALGO_ECDSA_SHA2_384,
-	ALGO_ECDSA_SHA2_512,
+#define OPT_AUTHBY_FIRST	OPT_AUTHBY_RSASIG
+	OPT_AUTHBY_PSK,
+	OPT_AUTHBY_AUTH_NEVER,
+	OPT_AUTHBY_AUTH_NULL,
+	OPT_AUTHBY_RSASIG, /* SHA1 and (for IKEv2) SHA2 */
+	OPT_AUTHBY_RSA_SHA1,
+	OPT_AUTHBY_RSA_SHA2,
+	OPT_AUTHBY_RSA_SHA2_256,
+	OPT_AUTHBY_RSA_SHA2_384,
+	OPT_AUTHBY_RSA_SHA2_512,
+	OPT_AUTHBY_ECDSA, /* no SHA1 support */
+	OPT_AUTHBY_ECDSA_SHA2_256,
+	OPT_AUTHBY_ECDSA_SHA2_384,
+	OPT_AUTHBY_ECDSA_SHA2_512,
+#define OPT_AUTHBY_LAST	OPT_AUTHBY_ECDSA_SHA2_512
 
-#define ALGO_LAST	ALGO_ECDSA_SHA2_512
+/*
+ * Proof of identity options that set .auth (yes the options are
+ * called authby, contradicting config files).
+ */
+
 
 /*
  * Shunt policies
@@ -679,14 +687,7 @@ static const struct option long_opts[] = {
 	/* option for cert rotation */
 
 #define PS(o, p)	{ o, no_argument, NULL, CDP_SINGLETON + POLICY_##p##_IX + OO }
-	PS("psk", PSK),
 	PS("intermediate", INTERMEDIATE),
-	/* These require more complicated settings now, done below
-	 * PS("rsasig", RSASIG),
-	 * PS("ecdsa", ECDSA),
-	 */
-	PS("auth-never", AUTH_NEVER),
-	PS("auth-null", AUTH_NULL),
 
 	PS("encrypt", ENCRYPT),
 	PS("authenticate", AUTHENTICATE),
@@ -729,8 +730,8 @@ static const struct option long_opts[] = {
 	{ "fake-strongswan", no_argument, NULL, CD_FAKE_STRONGSWAN + OO },
 	PS("mobike", MOBIKE),
 
-	{ "dpddelay", required_argument, NULL, CD_DPDDELAY + OO + NUMERIC_ARG },
-	{ "dpdtimeout", required_argument, NULL, CD_DPDTIMEOUT + OO + NUMERIC_ARG },
+	{ "dpddelay", required_argument, NULL, CD_DPDDELAY + OO },
+	{ "dpdtimeout", required_argument, NULL, CD_DPDTIMEOUT + OO },
 	{ "dpdaction", required_argument, NULL, CD_DPDACTION + OO },
 	{ "send-redirect", required_argument, NULL, CD_SEND_REDIRECT + OO },
 	{ "redirect-to", required_argument, NULL, CD_REDIRECT_TO + OO },
@@ -770,13 +771,13 @@ static const struct option long_opts[] = {
 	{ "sendca", required_argument, NULL, CD_SEND_CA + OO },
 	{ "ipv4", no_argument, NULL, CD_CONNIPV4 + OO },
 	{ "ipv6", no_argument, NULL, CD_CONNIPV6 + OO },
-	{ "ikelifetime", required_argument, NULL, CD_IKELIFETIME + OO + NUMERIC_ARG },
-	{ "ipseclifetime", required_argument, NULL, CD_IPSECLIFETIME + OO + NUMERIC_ARG },
-	{ "retransmit-timeout", required_argument, NULL, CD_RETRANSMIT_T + OO + NUMERIC_ARG },
-	{ "retransmit-interval", required_argument, NULL, CD_RETRANSMIT_I + OO + NUMERIC_ARG },
-	{ "rekeymargin", required_argument, NULL, CD_RKMARGIN + OO + NUMERIC_ARG },
+	{ "ikelifetime", required_argument, NULL, CD_IKELIFETIME + OO },
+	{ "ipseclifetime", required_argument, NULL, CD_IPSECLIFETIME + OO },
+	{ "retransmit-timeout", required_argument, NULL, CD_RETRANSMIT_TIMEOUT + OO },
+	{ "retransmit-interval", required_argument, NULL, CD_RETRANSMIT_INTERVAL + OO },
+	{ "rekeymargin", required_argument, NULL, CD_REKEYMARGIN + OO },
 	/* OBSOLETE */
-	{ "rekeywindow", required_argument, NULL, CD_RKMARGIN + OO + NUMERIC_ARG },
+	{ "rekeywindow", required_argument, NULL, CD_REKEYMARGIN + OO + NUMERIC_ARG },
 	{ "rekeyfuzz", required_argument, NULL, CD_RKFUZZ + OO + NUMERIC_ARG },
 	{ "keyingtries", required_argument, NULL, CD_KTRIES + OO + NUMERIC_ARG },
 	{ "replay-window", required_argument, NULL, CD_REPLAY_W + OO + NUMERIC_ARG },
@@ -787,18 +788,22 @@ static const struct option long_opts[] = {
 	{ "remote-peer-type", required_argument, NULL, CD_REMOTEPEERTYPE + OO },
 	{ "nic-offload", required_argument, NULL, CD_NIC_OFFLOAD + OO},
 
-	{ "rsasig", no_argument, NULL, ALGO_RSASIG + OO },
-	{ "ecdsa", no_argument, NULL, ALGO_ECDSA + OO },
-	{ "ecdsa-sha2", no_argument, NULL, ALGO_ECDSA + OO },
-	{ "ecdsa-sha2_256", no_argument, NULL, ALGO_ECDSA_SHA2_256 + OO },
-	{ "ecdsa-sha2_384", no_argument, NULL, ALGO_ECDSA_SHA2_384 + OO },
-	{ "ecdsa-sha2_512", no_argument, NULL, ALGO_ECDSA_SHA2_512 + OO },
-	{ "rsa-sha1", no_argument, NULL, ALGO_RSA_SHA1 + OO },
-	{ "rsa-sha2", no_argument, NULL, ALGO_RSA_SHA2 + OO },
-	{ "rsa-sha2_256", no_argument, NULL, ALGO_RSA_SHA2_256 + OO },
-	{ "rsa-sha2_384", no_argument, NULL, ALGO_RSA_SHA2_384 + OO },
-	{ "rsa-sha2_512", no_argument, NULL, ALGO_RSA_SHA2_512 + OO },
-
+#define AB(NAME, ENUM) { NAME, no_argument, NULL, OPT_AUTHBY_##ENUM + OO, }
+	AB("psk", PSK),
+	AB("auth-never", AUTH_NEVER),
+	AB("auth-null", AUTH_NULL),
+	AB("rsasig", RSASIG),
+	AB("ecdsa", ECDSA),
+	AB("ecdsa-sha2", ECDSA),
+	AB("ecdsa-sha2_256", ECDSA_SHA2_256),
+	AB("ecdsa-sha2_384", ECDSA_SHA2_384),
+	AB("ecdsa-sha2_512", ECDSA_SHA2_512),
+	AB("rsa-sha1", RSA_SHA1),
+	AB("rsa-sha2", RSA_SHA2),
+	AB("rsa-sha2_256", RSA_SHA2_256),
+	AB("rsa-sha2_384", RSA_SHA2_384),
+	AB("rsa-sha2_512", RSA_SHA2_512),
+#undef AB
 
 	{ "ikev1", no_argument, NULL, CD_IKEv1 + OO },
 	{ "ikev1-allow", no_argument, NULL, CD_IKEv1 + OO }, /* obsolete name */
@@ -907,7 +912,7 @@ static const struct ip_info *get_address_family(struct family *family)
 
 static ip_address get_address_any(struct family *family)
 {
-	return get_address_family(family)->address.any;
+	return get_address_family(family)->address.unspec;
 }
 
 struct sockaddr_un ctl_addr = {
@@ -917,6 +922,14 @@ struct sockaddr_un ctl_addr = {
 	.sun_len = sizeof(struct sockaddr_un),
 #endif
 };
+
+static void optarg_to_deltatime(deltatime_t *deltatime, const struct timescale *timescale)
+{
+	diag_t diag = ttodeltatime(optarg, deltatime, timescale);
+	if (diag != NULL) {
+		diagw(str_diag(diag));
+	}
+}
 
 /* ??? there seems to be no consequence for invalid life_time. */
 static void check_life_time(deltatime_t life, time_t raw_limit,
@@ -934,7 +947,7 @@ static void check_life_time(deltatime_t life, time_t raw_limit,
 			 which,
 			 (long)deltasecs(life),
 			 (long)deltasecs(limit));
-		diag(buf);
+		diagw(buf);
 	}
 	if ((msg->policy & POLICY_DONT_REKEY) == LEMPTY && !deltatime_cmp(mint, <, life)) {
 		char buf[200];	/* arbitrary limit */
@@ -946,7 +959,7 @@ static void check_life_time(deltatime_t life, time_t raw_limit,
 			 (long)deltasecs(msg->sa_rekey_margin),
 			 msg->sa_rekey_fuzz,
 			 (long)deltasecs(mint));
-		diag(buf);
+		diagw(buf);
 	}
 }
 
@@ -954,11 +967,11 @@ static void check_end(struct whack_end *this, struct whack_end *that,
 		      const struct ip_info *haf, const struct ip_info *caf)
 {
 	if (haf != NULL && haf != address_type(&this->host_addr))
-		diag("address family of host inconsistent");
+		diagw("address family of host inconsistent");
 
 	if (this->client.is_set) {
 		if (caf != subnet_type(&this->client))
-			diag("address family of client subnet inconsistent");
+			diagw("address family of client subnet inconsistent");
 	} else {
 		/* fill in anyaddr-anyaddr aka ::/128 as (missing) client subnet */
 		this->client = unset_subnet;
@@ -1019,11 +1032,13 @@ int main(int argc, char **argv)
 	assert(LST_LAST - LST_FIRST < LELEM_ROOF);
 	assert(END_LAST - END_FIRST < LELEM_ROOF);
 	assert(CD_LAST - CD_FIRST < LELEM_ROOF);
-	assert(ALGO_LAST - ALGO_FIRST < LELEM_ROOF);
+	assert(OPT_AUTHBY_LAST - OPT_AUTHBY_FIRST < LELEM_ROOF);
 
 	zero(&msg);	/* ??? pointer fields might not be NULLed */
 
-	clear_end(&msg.right);	/* left set from this after --to */
+	clear_end("left", &msg.left);
+	clear_end("right", &msg.right);
+	struct whack_end *end = &msg.left;
 
 	struct family host_family = { 0, };
 	struct family client_family = { 0, };
@@ -1193,12 +1208,12 @@ int main(int argc, char **argv)
 				      long_opts[long_index].name);
 			cdp_seen |= f;
 			opts1_seen |= LELEM(OPT_CD);
-		} else if (ALGO_FIRST <= c && c <= ALGO_LAST) {
+		} else if (OPT_AUTHBY_FIRST <= c && c <= OPT_AUTHBY_LAST) {
 			/*
  			 * ALGO options all translate into two lset's
  			 * msg.policy and msg.sighash
  			 */
-			lset_t f = LELEM(c - ALGO_FIRST);
+			lset_t f = LELEM(c - OPT_AUTHBY_FIRST);
 
 			if (algo_seen & f)
 				diagq("duplicated flag",
@@ -1223,7 +1238,7 @@ int main(int argc, char **argv)
 		/* diagnostic already printed by getopt_long */
 		case '?' - OPTION_OFFSET:
 			/* print no additional diagnostic, but exit sadly */
-			diag(NULL);
+			diagw(NULL);
 			/* not actually reached */
 			break;
 
@@ -1249,7 +1264,7 @@ int main(int argc, char **argv)
 			if (snprintf(ctl_addr.sun_path,
 				     sizeof(ctl_addr.sun_path),
 				     "%s/pluto.ctl", optarg) == -1)
-				diag("Invalid rundir for sun_addr");
+				diagw("Invalid rundir for sun_addr");
 
 			continue;
 
@@ -1257,7 +1272,7 @@ int main(int argc, char **argv)
 			if (snprintf(ctl_addr.sun_path,
 				     sizeof(ctl_addr.sun_path),
 				     "%s", optarg) == -1)
-				diag("Invalid ctlsocket for sun_addr");
+				diagw("Invalid ctlsocket for sun_addr");
 
 			continue;
 
@@ -1278,7 +1293,7 @@ int main(int argc, char **argv)
 
 		case OPT_IKEBUF:	/* --ike-socket-bufsize <bufsize> */
 			if (opt_whole < 1500) {
-				diag("Ignoring extremely unwise IKE buffer size choice");
+				diagw("Ignoring extremely unwise IKE buffer size choice");
 			} else {
 				msg.ike_buf_size = opt_whole;
 				msg.whack_listen = true;
@@ -1387,9 +1402,11 @@ int main(int argc, char **argv)
 		case OPT_DELETECRASH:	/* --crash <ip-address> */
 			msg.whack_crash = true;
 			opt_to_address(&host_family, &msg.whack_crash_peer);
-			if (address_is_any(msg.whack_crash_peer)) {
-				diagq("0.0.0.0 or 0::0 isn't a valid client address",
-				      optarg);
+			if (!address_is_specified(msg.whack_crash_peer)) {
+				/* either :: or 0.0.0.0; unset rejected */
+				address_buf ab;
+				diagq("invalid --crash <address>",
+				      str_address(&msg.whack_crash_peer, &ab));
 			}
 			continue;
 
@@ -1410,7 +1427,7 @@ int main(int argc, char **argv)
 			} else if (streq(optarg, "auto")) {
 				msg.global_redirect = GLOBAL_REDIRECT_AUTO;
 			} else {
-				diag("invalid option argument for --global-redirect (allowed arguments: yes, no, auto)");
+				diagw("invalid option argument for --global-redirect (allowed arguments: yes, no, auto)");
 			}
 			continue;
 
@@ -1525,17 +1542,21 @@ int main(int argc, char **argv)
 
 		case OPT_OPPO_HERE:	/* --oppohere <ip-address> */
 			opt_to_address(&client_family, &msg.oppo.local.address);
-			if (address_is_any(msg.oppo.local.address)) {
-				diagq("0.0.0.0 or 0::0 isn't a valid client address",
-				      optarg);
+			if (!address_is_specified(msg.oppo.local.address)) {
+				/* either :: or 0.0.0.0; unset rejected */
+				address_buf ab;
+				diagq("invalid --opphere <address>",
+				      str_address(&msg.oppo.local.address, &ab));
 			}
 			continue;
 
 		case OPT_OPPO_THERE:	/* --oppothere <ip-address> */
 			opt_to_address(&client_family, &msg.oppo.remote.address);
-			if (address_is_any(msg.oppo.remote.address)) {
-				diagq("0.0.0.0 or 0::0 isn't a valid client address",
-				      optarg);
+			if (!address_is_specified(msg.oppo.remote.address)) {
+				/* either :: or 0.0.0.0; unset rejected */
+				address_buf ab;
+				diagq("invalid --oppothere <address>",
+				      str_address(&msg.oppo.remote.address, &ab));
 			}
 			continue;
 
@@ -1593,22 +1614,22 @@ int main(int argc, char **argv)
 			lset_t new_policy;
 			if (streq(optarg, "%any")) {
 				new_policy = LEMPTY;
-				msg.right.host_addr = get_address_any(&host_family);
+				end->host_addr = get_address_any(&host_family);
 			} else if (streq(optarg, "%opportunistic")) {
 				/* always use tunnel mode; mark as opportunistic */
 				new_policy = POLICY_TUNNEL | POLICY_OPPORTUNISTIC;
-				msg.right.host_addr = get_address_any(&host_family);
+				end->host_addr = get_address_any(&host_family);
 			} else if (streq(optarg, "%group")) {
 				/* always use tunnel mode; mark as group */
 				new_policy = POLICY_TUNNEL | POLICY_GROUP;
-				msg.right.host_addr = get_address_any(&host_family);
+				end->host_addr = get_address_any(&host_family);
 			} else if (streq(optarg, "%opportunisticgroup")) {
 				/* always use tunnel mode; mark as opportunistic */
 				new_policy = POLICY_TUNNEL | POLICY_OPPORTUNISTIC | POLICY_GROUP;
-				msg.right.host_addr = get_address_any(&host_family);
+				end->host_addr = get_address_any(&host_family);
 			} else if (msg.left.id != NULL && !streq(optarg, "%null")) {
 				new_policy = LEMPTY;
-				if (opt_ttoaddress_num(&host_family, &msg.right.host_addr) == NULL) {
+				if (opt_ttoaddress_num(&host_family, &end->host_addr) == NULL) {
 					/*
 					 * we have a proper numeric IP
 					 * address.
@@ -1621,7 +1642,7 @@ int main(int argc, char **argv)
 					 * the syntax.
 					 */
 					msg.dnshostname = optarg;
-					opt_ttoaddress_dns(&host_family, &msg.right.host_addr);
+					opt_ttoaddress_dns(&host_family, &end->host_addr);
 					/*
 					 * we don't fail here.  pluto
 					 * will re-check the DNS later
@@ -1629,7 +1650,7 @@ int main(int argc, char **argv)
 				}
 			} else {
 				new_policy = LEMPTY;
-				opt_to_address(&host_family, &msg.right.host_addr);
+				opt_to_address(&host_family, &end->host_addr);
 			}
 
 			msg.policy |= new_policy;
@@ -1641,9 +1662,9 @@ int main(int argc, char **argv)
 					 * --client to 0.0.0.0/0
 					 * or IPV6 equivalent
 					 */
-					msg.right.client = get_address_family(&client_family)->subnet.all;
+					end->client = get_address_family(&client_family)->subnet.all;
 				}
-				pexpect(msg.right.client.is_set);
+				pexpect(end->client.is_set);
 			}
 			if (new_policy & POLICY_GROUP) {
 				/*
@@ -1651,27 +1672,27 @@ int main(int argc, char **argv)
 				 * user: it will come from the group's file.
 				 */
 				if (LHAS(end_seen, END_CLIENT - END_FIRST))
-					diag("--host %group clashes with --client");
+					diagw("--host %group clashes with --client");
 
 				end_seen |= LELEM(END_CLIENT - END_FIRST);
 			}
 			if (new_policy & POLICY_OPPORTUNISTIC)
-				msg.right.key_from_DNS_on_demand = true;
+				end->key_from_DNS_on_demand = true;
 			continue;
 		}
 
 		case END_ID:	/* --id <identity> */
-			msg.right.id = optarg;	/* decoded by Pluto */
+			end->id = optarg;	/* decoded by Pluto */
 			continue;
 
 		case END_SENDCERT:	/* --sendcert */
 			if (streq(optarg, "yes") || streq(optarg, "always")) {
-				msg.right.sendcert = CERT_ALWAYSSEND;
+				end->sendcert = CERT_ALWAYSSEND;
 			} else if (streq(optarg,
 					 "no") || streq(optarg, "never")) {
-				msg.right.sendcert = CERT_NEVERSEND;
+				end->sendcert = CERT_NEVERSEND;
 			} else if (streq(optarg, "ifasked")) {
-				msg.right.sendcert = CERT_SENDIFASKED;
+				end->sendcert = CERT_SENDIFASKED;
 			} else {
 				diagq("whack sendcert value is not legal",
 				      optarg);
@@ -1680,26 +1701,26 @@ int main(int argc, char **argv)
 			continue;
 
 		case END_CERT:	/* --cert <path> */
-			if (msg.right.ckaid != NULL)
-				diag("only one --cert <nickname> or --ckaid <ckaid> allowed");
-			msg.right.cert = optarg;	/* decoded by Pluto */
+			if (end->ckaid != NULL)
+				diagw("only one --cert <nickname> or --ckaid <ckaid> allowed");
+			end->cert = optarg;	/* decoded by Pluto */
 			continue;
 
 		case END_CKAID:	/* --ckaid <ckaid> */
-			if (msg.right.cert != NULL)
-				diag("only one --cert <nickname> or --ckaid <ckaid> allowed");
+			if (end->cert != NULL)
+				diagw("only one --cert <nickname> or --ckaid <ckaid> allowed");
 			/* try parsing it; the error isn't the most specific */
 			const char *ugh = ttodata(optarg, 0, 16, NULL, 0, NULL);
 			diagq(ugh, optarg);
-			msg.right.ckaid = optarg;	/* decoded by Pluto */
+			end->ckaid = optarg;	/* decoded by Pluto */
 			continue;
 
 		case END_CA:	/* --ca <distinguished name> */
-			msg.right.ca = optarg;	/* decoded by Pluto */
+			end->ca = optarg;	/* decoded by Pluto */
 			continue;
 
 		case END_GROUPS:	/* --groups <access control groups> */
-			msg.right.groups = optarg;	/* decoded by Pluto */
+			end->groups = optarg;	/* decoded by Pluto */
 			continue;
 
 		case END_IKEPORT:	/* --ikeport <port-number> */
@@ -1707,82 +1728,83 @@ int main(int argc, char **argv)
 				diagq("<port-number> must be a number between 1 and 65535",
 					optarg);
 			}
-			msg.right.host_ikeport = opt_whole;
+			end->host_ikeport = opt_whole;
 			continue;
 
 		case END_NEXTHOP:	/* --nexthop <ip-address> */
 			if (streq(optarg, "%direct")) {
-				msg.right.host_nexthop = get_address_any(&host_family);
+				end->host_nexthop = get_address_any(&host_family);
 			} else {
-				opt_to_address(&host_family, &msg.right.host_nexthop);
+				opt_to_address(&host_family, &end->host_nexthop);
 			}
 			continue;
 
 		case END_SRCIP:	/* --srcip <ip-address> */
-			opt_to_address(&host_family, &msg.right.host_srcip);
+			opt_to_address(&host_family, &end->host_srcip);
 			continue;
 
 		case END_VTIIP:	/* --vtiip <ip-address/mask> */
-			opt_to_cidr(&client_family, &msg.right.host_vtiip);
+			opt_to_cidr(&client_family, &end->host_vtiip);
 			continue;
 
 		/*
-		 * --authby secret | rsasig | null
+		 * --authby secret | rsasig | rsa | ecdsa | null | eaponly
 		 *  Note: auth-never cannot be asymmetrical
 		 */
 		case END_AUTHBY:
-			auth_specified = true;
 			if (streq(optarg, "psk"))
-				msg.right.authby = AUTHBY_PSK;
+				end->auth = AUTH_PSK;
 			else if (streq(optarg, "null"))
-				msg.right.authby = AUTHBY_NULL;
-			else if (streq(optarg, "rsasig"))
-				msg.right.authby = AUTHBY_RSASIG;
+				end->auth = AUTH_NULL;
+			else if (streq(optarg, "rsasig") || streq(optarg, "rsa"))
+				end->auth = AUTH_RSASIG;
 			else if (streq(optarg, "ecdsa"))
-				msg.right.authby = AUTHBY_ECDSA;
-			else diag("authby option is not one of psk, ecdsa, rsasig or null");
+				end->auth = AUTH_ECDSA;
+			else if (streq(optarg, "eaponly"))
+				end->auth = AUTH_EAPONLY;
+			else
+				diagw("authby option is not one of psk, ecdsa, rsasig, rsa, null or eaponly");
 			continue;
 
 		case END_AUTHEAP:
 			if (streq(optarg, "tls"))
-				msg.right.eap = IKE_EAP_TLS;
+				end->eap = IKE_EAP_TLS;
 			else if (streq(optarg, "none"))
-				msg.right.eap = IKE_EAP_NONE;
-			else diag("--autheap option is not one of none, tls");
+				end->eap = IKE_EAP_NONE;
+			else diagw("--autheap option is not one of none, tls");
 			continue;
 
 		case END_CLIENT:	/* --client <subnet> */
 			if (startswith(optarg, "vhost:") ||
 			    startswith(optarg, "vnet:")) {
-				msg.right.virt = optarg;
+				end->virt = optarg;
 			} else {
-				opt_to_subnet(&client_family, &msg.right.client, logger);
-				pexpect(msg.right.client.is_set);
+				opt_to_subnet(&client_family, &end->client, logger);
+				pexpect(end->client.is_set);
 			}
 			msg.policy |= POLICY_TUNNEL;	/* client => tunnel */
 			continue;
 
 		/* --clientprotoport <protocol>/<port> */
 		case END_CLIENTPROTOPORT:
-			diagq(ttoprotoport(optarg, &msg.right.protoport),
+			diagq(ttoprotoport(optarg, &end->protoport),
 				optarg);
 			continue;
 
 		case END_DNSKEYONDEMAND:	/* --dnskeyondemand */
-			msg.right.key_from_DNS_on_demand = true;
+			end->key_from_DNS_on_demand = true;
 			continue;
 
 		case END_UPDOWN:	/* --updown <updown> */
-			msg.right.updown = optarg;
+			end->updown = optarg;
 			continue;
 
 		case CD_TO:	/* --to */
 			/* process right end, move it to left, reset it */
 			if (!LHAS(end_seen, END_HOST - END_FIRST))
-				diag("connection missing --host before --to");
+				diagw("connection missing --host before --to");
 
-			msg.left = msg.right;
-			clear_end(&msg.right);
+			end = &msg.right;
 			end_seen = LEMPTY;
 			continue;
 
@@ -1792,18 +1814,11 @@ int main(int argc, char **argv)
 		{
 			const enum ike_version ike_version = IKEv1 + c - CD_IKEv1;
 			if (msg.ike_version != 0 && msg.ike_version != ike_version) {
-				diag("connection can no longer have --ikev1 and --ikev2");
+				diagw("connection can no longer have --ikev1 and --ikev2");
 			}
 			msg.ike_version = ike_version;
 			continue;
 		}
-
-		/* RSASIG/ECDSA need more than a single policy bit */
-		case CDP_SINGLETON + POLICY_PSK_IX:	/* --psk */
-		case CDP_SINGLETON + POLICY_AUTH_NEVER_IX:	/* --auth-never */
-		case CDP_SINGLETON + POLICY_AUTH_NULL_IX:	/* --auth-null */
-			auth_specified = true;
-			/* FALL THROUGH */
 
 		case CDP_SINGLETON + POLICY_ENCRYPT_IX:	/* --encrypt */
 		/* --authenticate */
@@ -1879,24 +1894,24 @@ int main(int argc, char **argv)
 			msg.failure_shunt = c - CDS_FAILURE;
 			continue;
 
-		case CD_RETRANSMIT_T:	/* --retransmit-timeout <seconds> */
-			msg.retransmit_timeout = deltatime(opt_whole);
+		case CD_RETRANSMIT_TIMEOUT:	/* --retransmit-timeout <seconds> */
+			optarg_to_deltatime(&msg.retransmit_timeout, &timescale_seconds);
 			continue;
 
-		case CD_RETRANSMIT_I:	/* --retransmit-interval <msecs> */
-			msg.retransmit_interval = deltatime_ms(opt_whole);
+		case CD_RETRANSMIT_INTERVAL:	/* --retransmit-interval <milliseconds> (not seconds) */
+			optarg_to_deltatime(&msg.retransmit_interval, &timescale_milliseconds);
 			continue;
 
 		case CD_IKELIFETIME:	/* --ikelifetime <seconds> */
-			msg.sa_ike_life_seconds = deltatime(opt_whole);
+			optarg_to_deltatime(&msg.sa_ike_life_seconds, &timescale_seconds);
 			continue;
 
 		case CD_IPSECLIFETIME:	/* --ipseclifetime <seconds> */
-			msg.sa_ipsec_life_seconds = deltatime(opt_whole);
+			optarg_to_deltatime(&msg.sa_ipsec_life_seconds, &timescale_seconds);
 			continue;
 
-		case CD_RKMARGIN:	/* --rekeymargin <seconds> */
-			msg.sa_rekey_margin = deltatime(opt_whole);
+		case CD_REKEYMARGIN:	/* --rekeymargin <seconds> */
+			optarg_to_deltatime(&msg.sa_rekey_margin, &timescale_seconds);
 			continue;
 
 		case CD_RKFUZZ:	/* --rekeyfuzz <percentage> */
@@ -1939,7 +1954,7 @@ int main(int argc, char **argv)
 			else if (streq(optarg, "no"))
 				msg.encaps = yna_no;
 			else
-				diag("--encaps options are 'auto', 'yes' or 'no'");
+				diagw("--encaps options are 'auto', 'yes' or 'no'");
 			continue;
 
 		case CD_NIC_OFFLOAD:  /* --nic-offload */
@@ -1950,7 +1965,7 @@ int main(int argc, char **argv)
 			else if (streq(optarg, "auto"))
 				msg.nic_offload = yna_auto;
 			else
-				diag("--nic-offload options are 'no', 'yes' or 'auto'");
+				diagw("--nic-offload options are 'no', 'yes' or 'auto'");
 			continue;
 
 		case CD_NO_NAT_KEEPALIVE:	/* --no-nat_keepalive */
@@ -1967,7 +1982,7 @@ int main(int argc, char **argv)
 			else if (streq(optarg, "none"))
 				msg.ikev1_natt = NATT_NONE;
 			else
-				diag("--ikev1-natt options are 'both', 'rfc' or 'drafts'");
+				diagw("--ikev1-natt options are 'both', 'rfc' or 'drafts'");
 			continue;
 
 		case CD_INITIAL_CONTACT:	/* --initialcontact */
@@ -1982,12 +1997,12 @@ int main(int argc, char **argv)
 			msg.fake_strongswan = true;
 			continue;
 
-		case CD_DPDDELAY:	/* --dpddelay */
-			msg.dpd_delay = deltatime(opt_whole);
+		case CD_DPDDELAY:	/* --dpddelay <seconds> */
+			optarg_to_deltatime(&msg.dpd_delay, &timescale_seconds);
 			continue;
 
-		case CD_DPDTIMEOUT:	/* --dpdtimeout */
-			msg.dpd_timeout = deltatime(opt_whole);
+		case CD_DPDTIMEOUT:	/* --dpdtimeout <seconds> */
+			optarg_to_deltatime(&msg.dpd_timeout, &timescale_seconds);
 			continue;
 
 		case CD_DPDACTION:	/* --dpdaction */
@@ -2017,7 +2032,7 @@ int main(int argc, char **argv)
 			else if (streq(optarg, "auto"))
 				new_policy = LEMPTY;	/* avoid compiler error for no expression */
 			else
-				diag("--send-redirect options are 'yes', 'no' or 'auto'");
+				diagw("--send-redirect options are 'yes', 'no' or 'auto'");
 
 			msg.policy = msg.policy & ~(POLICY_SEND_REDIRECT_MASK);
 			msg.policy |= new_policy;
@@ -2037,7 +2052,7 @@ int main(int argc, char **argv)
 			else if (streq(optarg, "no"))
 				new_policy |= LEMPTY;
 			else
-				diag("--accept-redirect options are 'yes' and 'no'");
+				diagw("--accept-redirect options are 'yes' and 'no'");
 
 			if (new_policy != LEMPTY)
 				msg.policy |= new_policy;
@@ -2083,7 +2098,7 @@ int main(int argc, char **argv)
 			else if (streq(optarg, "fallback"))
 				msg.iketcp = IKE_TCP_FALLBACK;
 			else
-				diag("--tcp-options are 'yes', 'no' or 'fallback'");
+				diagw("--tcp-options are 'yes', 'no' or 'fallback'");
 			continue;
 
 		case CD_LABELED_IPSEC:	/* obsolete --labeledipsec */
@@ -2095,62 +2110,63 @@ int main(int argc, char **argv)
 			msg.sec_label = optarg;
 			continue;
 
-		case ALGO_RSASIG: /* --rsasig */
-			auth_specified = true;
-			msg.policy |= POLICY_RSASIG;
-			msg.policy |= POLICY_RSASIG_v1_5;
+
+		/* RSASIG/ECDSA need more than a single policy bit */
+		case OPT_AUTHBY_PSK:		/* --psk */
+			msg.authby.psk = true;
+			continue;
+		case OPT_AUTHBY_AUTH_NEVER:	/* --auth-never */
+			msg.authby.never = true;
+			continue;
+		case OPT_AUTHBY_AUTH_NULL:	/* --auth-null */
+			msg.authby.null = true;
+			continue;
+		case OPT_AUTHBY_RSASIG: /* --rsasig */
+			msg.authby.rsasig = true;
+			msg.authby.rsasig_v1_5 = true;
 			msg.sighash_policy |= POL_SIGHASH_SHA2_256;
 			msg.sighash_policy |= POL_SIGHASH_SHA2_384;
 			msg.sighash_policy |= POL_SIGHASH_SHA2_512;
 			continue;
-		case ALGO_RSA_SHA1: /* --rsa-sha1 */
-			auth_specified = true;
-			msg.policy |= POLICY_RSASIG_v1_5;
+		case OPT_AUTHBY_RSA_SHA1: /* --rsa-sha1 */
+			msg.authby.rsasig_v1_5 = true;
 			continue;
-		case ALGO_RSA_SHA2: /* --rsa-sha2 */
-			auth_specified = true;
-			msg.policy |= POLICY_RSASIG;
+		case OPT_AUTHBY_RSA_SHA2: /* --rsa-sha2 */
+			msg.authby.rsasig = true;
 			msg.sighash_policy |= POL_SIGHASH_SHA2_256;
 			msg.sighash_policy |= POL_SIGHASH_SHA2_384;
 			msg.sighash_policy |= POL_SIGHASH_SHA2_512;
 			continue;
-		case ALGO_RSA_SHA2_256:	/* --rsa-sha2_256 */
-			auth_specified = true;
+		case OPT_AUTHBY_RSA_SHA2_256:	/* --rsa-sha2_256 */
+			msg.authby.rsasig = true;
 			msg.sighash_policy |= POL_SIGHASH_SHA2_256;
-			msg.policy |= POLICY_RSASIG;
 			continue;
-		case ALGO_RSA_SHA2_384:	/* --rsa-sha2_384 */
-			auth_specified = true;
+		case OPT_AUTHBY_RSA_SHA2_384:	/* --rsa-sha2_384 */
+			msg.authby.rsasig = true;
 			msg.sighash_policy |= POL_SIGHASH_SHA2_384;
-			msg.policy |= POLICY_RSASIG;
 			continue;
-		case ALGO_RSA_SHA2_512:	/* --rsa-sha2_512 */
-			auth_specified = true;
+		case OPT_AUTHBY_RSA_SHA2_512:	/* --rsa-sha2_512 */
+			msg.authby.rsasig = true;
 			msg.sighash_policy |= POL_SIGHASH_SHA2_512;
-			msg.policy |= POLICY_RSASIG;
 			continue;
 
-		case ALGO_ECDSA: /* --ecdsa and --ecdsa-sha2 */
-			auth_specified = true;
-			msg.policy |= POLICY_ECDSA;
+		case OPT_AUTHBY_ECDSA: /* --ecdsa and --ecdsa-sha2 */
+			msg.authby.ecdsa = true;
 			msg.sighash_policy |= POL_SIGHASH_SHA2_256;
 			msg.sighash_policy |= POL_SIGHASH_SHA2_384;
 			msg.sighash_policy |= POL_SIGHASH_SHA2_512;
 			continue;
-		case ALGO_ECDSA_SHA2_256:	/* --ecdsa-sha2_256 */
-			auth_specified = true;
+		case OPT_AUTHBY_ECDSA_SHA2_256:	/* --ecdsa-sha2_256 */
+			msg.authby.ecdsa = true;
 			msg.sighash_policy |= POL_SIGHASH_SHA2_256;
-			msg.policy |= POLICY_ECDSA;
 			continue;
-		case ALGO_ECDSA_SHA2_384:	/* --ecdsa-sha2_384 */
-			auth_specified = true;
+		case OPT_AUTHBY_ECDSA_SHA2_384:	/* --ecdsa-sha2_384 */
+			msg.authby.ecdsa = true;
 			msg.sighash_policy |= POL_SIGHASH_SHA2_384;
-			msg.policy |= POLICY_ECDSA;
 			continue;
-		case ALGO_ECDSA_SHA2_512:	/* --ecdsa-sha2_512 */
-			auth_specified = true;
+		case OPT_AUTHBY_ECDSA_SHA2_512:	/* --ecdsa-sha2_512 */
+			msg.authby.ecdsa = true;
 			msg.sighash_policy |= POL_SIGHASH_SHA2_512;
-			msg.policy |= POLICY_ECDSA;
 			continue;
 
 		case CD_CONNIPV4:	/* --ipv4; mimic --ipv6 */
@@ -2161,7 +2177,7 @@ int main(int argc, char **argv)
 
 			if (LHAS(cd_seen, CD_CONNIPV6 - CD_FIRST)) {
 				/* i.e., --ipv6 ... --ipv4 */
-				diag("--ipv4 conflicts with --ipv6");
+				diagw("--ipv4 conflicts with --ipv6");
 			}
 
 			if (host_family.used_by != NULL) {
@@ -2170,19 +2186,6 @@ int main(int argc, char **argv)
 			}
 			host_family.used_by = long_opts[long_index].name;
 			host_family.type = &ipv4_info;
-
-			/*
-			 * Consider defaulting client_family to
-			 * AF_INET6.  Do so only if it hasn't yet been
-			 * specified or used.
-			 */
-			if (LDISJOINT(cd_seen,
-				      LELEM(CD_TUNNELIPV4 - CD_FIRST) |
-				      LELEM(CD_TUNNELIPV6 - CD_FIRST)) &&
-			    client_family.used_by == NULL) {
-				client_family.used_by = long_opts[long_index].name;
-				client_family.type = &ipv4_info;
-			}
 			continue;
 
 		case CD_CONNIPV6:	/* --ipv6; mimic ipv4 */
@@ -2193,7 +2196,7 @@ int main(int argc, char **argv)
 
 			if (LHAS(cd_seen, CD_CONNIPV4 - CD_FIRST)) {
 				/* i.e., --ipv4 ... --ipv6 */
-				diag("--ipv6 conflicts with --ipv4");
+				diagw("--ipv6 conflicts with --ipv4");
 			}
 
 			if (host_family.used_by != NULL) {
@@ -2202,24 +2205,11 @@ int main(int argc, char **argv)
 			}
 			host_family.used_by = long_opts[long_index].name;
 			host_family.type = &ipv6_info;
-
-			/*
-			 * Consider defaulting client_family to
-			 * AF_INET6.  Do so only if it hasn't yet been
-			 * specified or used.
-			 */
-			if (LDISJOINT(cd_seen,
-				      LELEM(CD_TUNNELIPV4 - CD_FIRST) |
-				      LELEM(CD_TUNNELIPV6 - CD_FIRST)) &&
-			    client_family.used_by == NULL) {
-				client_family.used_by = long_opts[long_index].name;
-				client_family.type = &ipv6_info;
-			}
 			continue;
 
 		case CD_TUNNELIPV4:	/* --tunnelipv4 */
 			if (LHAS(cd_seen, CD_TUNNELIPV6 - CD_FIRST))
-				diag("--tunnelipv4 conflicts with --tunnelipv6");
+				diagw("--tunnelipv4 conflicts with --tunnelipv6");
 			if (client_family.used_by != NULL)
 				diagq("--tunnelipv4 must precede", client_family.used_by);
 			client_family.used_by = long_opts[long_index].name;
@@ -2228,7 +2218,7 @@ int main(int argc, char **argv)
 
 		case CD_TUNNELIPV6:	/* --tunnelipv6 */
 			if (LHAS(cd_seen, CD_TUNNELIPV4 - CD_FIRST))
-				diag("--tunnelipv6 conflicts with --tunnelipv4");
+				diagw("--tunnelipv6 conflicts with --tunnelipv4");
 			if (client_family.used_by != NULL)
 				diagq("--tunnelipv6 must precede", client_family.used_by);
 			client_family.used_by = long_opts[long_index].name;
@@ -2236,11 +2226,11 @@ int main(int argc, char **argv)
 			continue;
 
 		case END_XAUTHSERVER:	/* --xauthserver */
-			msg.right.xauth_server = true;
+			end->xauth_server = true;
 			continue;
 
 		case END_XAUTHCLIENT:	/* --xauthclient */
-			msg.right.xauth_client = true;
+			end->xauth_client = true;
 			continue;
 
 		case OPT_USERNAME:	/* --username, was --xauthname */
@@ -2249,7 +2239,7 @@ int main(int argc, char **argv)
 			 * if this is going to be an conn definition, so do
 			 * both actions
 			 */
-			msg.right.xauth_username = optarg;
+			end->xauth_username = optarg;
 			gotusername = true;
 			/* ??? why does this length include NUL? */
 			usernamelen = jam_str(xauthusername, sizeof(xauthusername),
@@ -2266,15 +2256,15 @@ int main(int argc, char **argv)
 			continue;
 
 		case END_MODECFGCLIENT:	/* --modeconfigclient */
-			msg.right.modecfg_client = true;
+			end->modecfg_client = true;
 			continue;
 
 		case END_MODECFGSERVER:	/* --modeconfigserver */
-			msg.right.modecfg_server = true;
+			end->modecfg_server = true;
 			continue;
 
 		case END_ADDRESSPOOL:	/* --addresspool */
-			diagq(ttorange(optarg, NULL, &msg.right.pool_range), optarg);
+			diagq(ttorange(optarg, NULL, &end->pool_range), optarg);
 			continue;
 
 		case CD_MODECFGDNS:	/* --modecfgdns */
@@ -2374,7 +2364,7 @@ int main(int argc, char **argv)
 				snprintf(buf, sizeof(buf),
 					"invalid nflog-group value - range must be 1-65535 \"%s\"",
 					optarg);
-				diag(buf);
+				diagw(buf);
 			}
 			msg.nflog_group = opt_whole;
 			continue;
@@ -2388,7 +2378,7 @@ int main(int argc, char **argv)
 					"invalid reqid value - range must be 1-%u \"%s\"",
 					IPSEC_MANUAL_REQID_MAX,
 					optarg);
-				diag(buf);
+				diagw(buf);
 			}
 
 			msg.sa_reqid = opt_whole;
@@ -2501,14 +2491,15 @@ int main(int argc, char **argv)
 
 	switch (msg.ike_version) {
 	case IKEv1:
-		if (msg.policy & POLICY_ECDSA)
-			diag("connection cannot specify --ecdsa and --ikev1");
+		if (msg.authby.ecdsa) {
+			diagw("connection cannot specify --ecdsa and --ikev1");
+		}
 		/* delete any inherited sighash_poliyc from --rsasig including sha2 */
 		msg.sighash_policy = LEMPTY;
 		break;
 	case IKEv2:
 		if (msg.policy & POLICY_AGGRESSIVE)
-			diag("connection cannot specify --ikev2 and --aggressive");
+			diagw("connection cannot specify --ikev2 and --aggressive");
 		break;
 	}
 
@@ -2516,16 +2507,16 @@ int main(int argc, char **argv)
 		msg.tunnel_addr_family = client_family.type->af;
 	}
 
-	if (!auth_specified) {
-		/* match the parser loading defaults to whack defaults */
-		msg.policy |= POLICY_RSASIG;
-		if (msg.ike_version == IKEv2) {
-			msg.policy |= POLICY_RSASIG_v1_5;
-			msg.policy |= POLICY_ECDSA;
-			msg.sighash_policy |= POL_SIGHASH_SHA2_256;
-			msg.sighash_policy |= POL_SIGHASH_SHA2_384;
-			msg.sighash_policy |= POL_SIGHASH_SHA2_512;
-		}
+	if (!authby_is_set(msg.authby)) {
+		/*
+		 * Since any option potentially setting SIGHASH bits
+		 * always sets AUTHBY, check that.
+		 *
+		 * Mimic addconn's behaviour: specifying auth= (yes,
+		 * whack calls it --authby) does not clear the
+		 * policy_authby defaults.  That is left to pluto.
+		 */
+		msg.sighash_policy |= POL_SIGHASH_DEFAULTS;
 	}
 
 	if (optind != argc) {
@@ -2547,7 +2538,7 @@ int main(int argc, char **argv)
 	switch (opts1_seen & (LELEM(OPT_OPPO_HERE) | LELEM(OPT_OPPO_THERE))) {
 	case LELEM(OPT_OPPO_HERE):
 	case LELEM(OPT_OPPO_THERE):
-		diag("--oppohere and --oppothere must be used together");
+		diagw("--oppohere and --oppothere must be used together");
 		/*NOTREACHED*/
 	case LELEM(OPT_OPPO_HERE) | LELEM(OPT_OPPO_THERE):
 		msg.whack_oppo_initiate = true;
@@ -2561,20 +2552,23 @@ int main(int argc, char **argv)
 	/* check connection description */
 	if (LHAS(opts1_seen, OPT_CD)) {
 		if (!LHAS(cd_seen, CD_TO - CD_FIRST))
-			diag("connection description option, but no --to");
+			diagw("connection description option, but no --to");
 
 		if (!LHAS(end_seen, END_HOST - END_FIRST))
-			diag("connection missing --host after --to");
+			diagw("connection missing --host after --to");
 
 		if (msg.policy & POLICY_OPPORTUNISTIC) {
-			if ((msg.policy & (POLICY_PSK | POLICY_RSASIG)) !=
-			    POLICY_RSASIG)
-				diag("only RSASIG is supported for opportunism");
+			if (msg.authby.psk) {
+				diagw("PSK is not supported for opportunism");
+			}
+			if (!authby_has_digsig(msg.authby)) {
+				diagw("only Digital Signatures are supported for opportunism");
+			}
 
 			if ((msg.policy & POLICY_PFS) == 0)
-				diag("PFS required for opportunism");
+				diagw("PFS required for opportunism");
 			if ((msg.policy & POLICY_ENCRYPT) == 0)
-				diag("encryption required for opportunism");
+				diagw("encryption required for opportunism");
 		}
 
 		check_end(&msg.left, &msg.right, host_family.type, client_family.type);
@@ -2582,18 +2576,19 @@ int main(int argc, char **argv)
 
 		if (subnet_type(&msg.left.client) !=
 		    subnet_type(&msg.right.client))
-			diag("endpoints clash: one is IPv4 and the other is IPv6");
+			diagw("endpoints clash: one is IPv4 and the other is IPv6");
 
-		if (msg.policy & POLICY_AUTH_NEVER) {
+		if (msg.authby.never) {
 			if (msg.prospective_shunt == SHUNT_TRAP ||
 			    msg.prospective_shunt == SHUNT_UNSET) {
-				diag("shunt connection must have shunt policy (eg --pass, --drop or --reject). Is this a non-shunt connection missing an authentication method such as --psk or --rsasig or --auth-null ?");
+				diagw("shunt connection must have shunt policy (eg --pass, --drop or --reject). Is this a non-shunt connection missing an authentication method such as --psk or --rsasig or --auth-null ?");
 			}
 		} else {
 			/* not just a shunt: a real ipsec connection */
-			if ((msg.policy & POLICY_ID_AUTH_MASK) == LEMPTY &&
-				msg.left.authby == AUTHBY_NEVER && msg.right.authby == AUTHBY_NEVER)
-				diag("must specify connection authentication, eg --rsasig, --psk or --auth-null for non-shunt connection");
+			if (!authby_is_set(msg.authby) &&
+			    msg.left.auth == AUTH_NEVER &&
+			    msg.right.auth == AUTH_NEVER)
+				diagw("must specify connection authentication, eg --rsasig, --psk or --auth-null for non-shunt connection");
 			/*
 			 * ??? this test can never fail:
 			 *	!NEVER_NEGOTIATE=>HAS_IPSEC_POLICY
@@ -2601,7 +2596,7 @@ int main(int argc, char **argv)
 			 */
 			if (!HAS_IPSEC_POLICY(msg.policy) &&
 			    (msg.left.client.is_set || msg.right.client.is_set))
-				diag("must not specify clients for ISAKMP-only connection");
+				diagw("must not specify clients for ISAKMP-only connection");
 		}
 
 		msg.whack_connection = true;
@@ -2616,20 +2611,20 @@ int main(int argc, char **argv)
 		       LELEM(OPT_REKEY_IKE) |
 		       LELEM(OPT_REKEY_IPSEC))) {
 		if (!LHAS(opts1_seen, OPT_NAME))
-			diag("missing --name <connection_name>");
+			diagw("missing --name <connection_name>");
 	} else if (msg.whack_options == LEMPTY) {
 		if (LHAS(opts1_seen, OPT_NAME) && !LELEM(OPT_TRAFFIC_STATUS))
-			diag("no reason for --name");
+			diagw("no reason for --name");
 	}
 
 	if (!LDISJOINT(opts1_seen, LELEM(OPT_REMOTE_HOST))) {
 		if (!LHAS(opts1_seen, OPT_INITIATE))
-			diag("--remote-host can only be used with --initiate");
+			diagw("--remote-host can only be used with --initiate");
 	}
 
 	if (!LDISJOINT(opts1_seen, LELEM(OPT_PUBKEYRSA) | LELEM(OPT_ADDKEY))) {
 		if (!LHAS(opts1_seen, OPT_KEYID))
-			diag("--addkey and --pubkeyrsa require --keyid");
+			diagw("--addkey and --pubkeyrsa require --keyid");
 	}
 
 	if (!(msg.whack_connection || msg.whack_key ||
@@ -2649,11 +2644,11 @@ int main(int argc, char **argv)
 	      msg.whack_shutdown || msg.whack_purgeocsp || msg.whack_seccomp_crashtest || msg.whack_show_states ||
 	      msg.whack_rekey_ike || msg.whack_rekey_ipsec ||
 	      msg.whack_listpubkeys || msg.whack_checkpubkeys))
-		diag("no action specified; try --help for hints");
+		diagw("no action specified; try --help for hints");
 
 	if (msg.policy & POLICY_AGGRESSIVE) {
 		if (msg.ike == NULL)
-			diag("cannot specify aggressive mode without ike= to set algorithm");
+			diagw("cannot specify aggressive mode without ike= to set algorithm");
 	}
 
 	/*
@@ -2665,7 +2660,7 @@ int main(int argc, char **argv)
 	 */
 	if (msg.sa_rekey_fuzz > INT_MAX - 100 ||
 	    deltasecs(msg.sa_rekey_margin) > (time_t)(INT_MAX / (100 + msg.sa_rekey_fuzz)))
-		diag("rekeymargin or rekeyfuzz values are so large that they cause overflow");
+		diagw("rekeymargin or rekeyfuzz values are so large that they cause overflow");
 
 	check_life_time(msg.sa_ike_life_seconds, IKE_SA_LIFETIME_MAXIMUM,
 			"ikelifetime", &msg);
@@ -2673,13 +2668,23 @@ int main(int argc, char **argv)
 	check_life_time(msg.sa_ipsec_life_seconds, IPSEC_SA_LIFETIME_MAXIMUM,
 			"ipseclifetime", &msg);
 
-	if (deltasecs(msg.dpd_delay) != 0 &&
-	    deltasecs(msg.dpd_timeout) == 0)
-		diag("dpddelay specified, but dpdtimeout is zero, both should be specified");
-
-	if (deltasecs(msg.dpd_delay) == 0 &&
-	    deltasecs(msg.dpd_timeout) != 0)
-		diag("dpdtimeout specified, but dpddelay is zero, both should be specified");
+	switch (msg.ike_version) {
+	case IKEv1:
+		if (deltasecs(msg.dpd_delay) != 0 &&
+		    deltasecs(msg.dpd_timeout) == 0) {
+			diagw("dpddelay specified, but dpdtimeout is zero, both should be specified");
+		}
+		if (deltasecs(msg.dpd_delay) == 0 &&
+		    deltasecs(msg.dpd_timeout) != 0) {
+			diagw("dpdtimeout specified, but dpddelay is zero, both should be specified");
+		}
+		break;
+	case IKEv2:
+		if (deltasecs(msg.dpd_timeout) != 0) {
+			fprintf(stderr, "whack: IKEv2 liveness uses --retransmit-timeout, option --dpdtimeout ignored\n");
+		}
+		break;
+	}
 
 	switch (msg.dpd_action) {
 	case DPD_ACTION_DISABLED:
@@ -2688,12 +2693,12 @@ int main(int argc, char **argv)
 	case DPD_ACTION_RESTART:
 		break;
 	default:
-		diag("dpdaction can only be \"clear\", \"hold\" or \"restart\"");
+		diagw("dpdaction can only be \"clear\", \"hold\" or \"restart\"");
 	}
 
 	if (msg.remotepeertype != CISCO &&
 	    msg.remotepeertype != NON_CISCO) {
-		diag("remote-peer-type can only be \"CISCO\" or \"NON_CISCO\" - defaulting to non-cisco mode");
+		diagw("remote-peer-type can only be \"CISCO\" or \"NON_CISCO\" - defaulting to non-cisco mode");
 		msg.remotepeertype = NON_CISCO;	/*NON_CISCO=0*/
 	}
 
@@ -2709,7 +2714,7 @@ int main(int argc, char **argv)
 	}
 	ugh = pack_whack_msg(&wp);
 	if (ugh != NULL)
-		diag(ugh);
+		diagw(ugh);
 
 	msg.magic = ((opts1_seen & ~(LELEM(OPT_SHUTDOWN) | LELEM(OPT_STATUS))) |
 		     opts2_seen | lst_seen | cd_seen) != LEMPTY ||

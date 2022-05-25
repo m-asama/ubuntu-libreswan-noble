@@ -365,7 +365,14 @@ static void add_decoded_cert(CERTCertDBHandle *handle,
 							PR_FALSE /*isperm*/,
 							PR_TRUE /* copyDER */);
 	if (cert == NULL) {
-		dbg_nss_error(logger, "NSS: decoding certs using CERT_ImportCerts() failed");
+		/*
+		 * XXX: need to log something here.  When the certs
+		 * are rejected, pluto stumbles on, eventually
+		 * rejecting the connection for some seamingly
+		 * unrelated reason.
+		 */
+		llog_nss_error(RC_LOG_SERIOUS, logger,
+			       "NSS: decoding certificate using CERT_NewTempCertificate() failed");
 		return;
 	}
 	dbg("decoded cert: %s", cert->subjectName);
@@ -552,7 +559,7 @@ struct verified_certs find_and_verify_certs(struct logger *logger,
 	}
 	if (CERT_IsCACert(end_cert, NULL)) {
 		/* utter screwup */
-		pexpect_fail(logger, HERE, "end cert is a root certificate!");
+		llog_pexpect(logger, HERE, "end cert is a root certificate!");
 		release_certs(&result.cert_chain);
 		result.harmless = false;
 		return result;

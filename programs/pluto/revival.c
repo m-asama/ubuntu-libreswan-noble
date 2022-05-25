@@ -169,11 +169,15 @@ void add_revival_if_needed(struct state *st)
 	}
 
 	if (*find_revival(c) != NULL) {
-		log_state(RC_LOG, st, "deleting IKE SA but connection is supposed to remain up; EVENT_REVIVE_CONNS already scheduled");
+		log_state(RC_LOG, st,
+			  "deleting %s but connection is supposed to remain up; EVENT_REVIVE_CONNS already scheduled",
+			  c->config->ike_info->sa_type_name[IKE_SA]);
 		return;
 	}
 
-	log_state(RC_LOG, st, "deleting IKE SA but connection is supposed to remain up; schedule EVENT_REVIVE_CONNS");
+	log_state(RC_LOG, st,
+		  "deleting %s but connection is supposed to remain up; schedule EVENT_REVIVE_CONNS",
+		  c->config->ike_info->sa_type_name[IKE_SA]);
 
 	struct revival *r = alloc_thing(struct revival,
 					"revival struct");
@@ -197,11 +201,14 @@ void add_revival_if_needed(struct state *st)
 		 */
 		dbg("updating connection for remote port %d", st->st_remote_endpoint.hport);
 		dbg("%s() %s.host_port: %u->%u (that)", __func__, c->spd.that.config->leftright,
-		    c->spd.that.host_port, st->st_remote_endpoint.hport);
-		c->spd.that.host_port = st->st_remote_endpoint.hport;
-		/* need to force the encap port */
-		c->spd.that.host_encap = (st->hidden_variables.st_nat_traversal & NAT_T_DETECTED ||
-					  st->st_interface->io->protocol == &ip_protocol_tcp);
+		    c->spd.that.host->port, st->st_remote_endpoint.hport);
+		c->spd.that.host->port = st->st_remote_endpoint.hport;
+		/*
+		 * Need to force the host to use the encap port.
+		 */
+		c->spd.that.host->encap =
+			(st->hidden_variables.st_nat_traversal & NAT_T_DETECTED ||
+			 st->st_interface->io->protocol == &ip_protocol_tcp);
 	}
 
 	if (c->kind == CK_INSTANCE && c->sa_keying_tries == 0) {

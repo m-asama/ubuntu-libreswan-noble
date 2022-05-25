@@ -35,6 +35,7 @@
 #include "ip_protoport.h"
 #include "ip_cidr.h"
 #include "lswcdefs.h"
+#include "authby.h"
 
 struct logger;
 
@@ -57,6 +58,7 @@ typedef enum keyword_set int_set[KEY_NUMERIC_ROOF];
  */
 
 struct starter_end {
+	const char *leftright;
 	const struct ip_info *host_family;
 	enum keyword_host addrtype;
 	enum keyword_host nexttype;
@@ -69,7 +71,6 @@ struct starter_end {
 	ip_cidr ifaceip;
 	char *iface;
 	char *id;
-	enum keyword_authby authby;
 
 	ip_protoport protoport;
 
@@ -107,6 +108,7 @@ struct starter_conn {
 
 	enum ike_version ike_version;
 	lset_t policy;
+	struct authby authby;
 	lset_t sighash_policy;
 	enum shunt_policy prospective_shunt;
 	enum shunt_policy negotiation_shunt;

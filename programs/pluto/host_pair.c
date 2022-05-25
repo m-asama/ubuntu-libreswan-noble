@@ -165,7 +165,7 @@ static struct host_pair *alloc_host_pair(ip_address local, ip_address remote, wh
 	 * Force unset/NULL to 'any' a.k.a. zero; so hash is
 	 * consistent and comparisons work.
 	 */
-	hp->remote = (address_is_unset(&remote) ? address_type(&local)->address.any : remote);
+	hp->remote = (address_is_unset(&remote) ? address_type(&local)->address.unspec : remote);
 	init_hash_table_entry(&host_pair_addresses_hash_table, hp);
 	add_hash_table_entry(&host_pair_addresses_hash_table, hp);
 	return hp;
@@ -222,9 +222,9 @@ struct connection *next_host_pair_connection(const ip_address local,
 void connect_to_host_pair(struct connection *c)
 {
 	if (oriented(c)) {
-		ip_address local = c->spd.this.host_addr;
+		ip_address local = c->local->host.addr;
 		/* remote could be unset OR any */
-		ip_address remote = c->spd.that.host_addr;
+		ip_address remote = c->remote->host.addr;
 		address_buf lb, rb;
 		dbg("looking for host pair matching %s->%s",
 		    str_address(&remote, &rb), str_address(&local, &lb));
@@ -238,9 +238,9 @@ void connect_to_host_pair(struct connection *c)
 		}
 		if (hp == NULL) {
 			/* no suitable host_pair -- build one */
-			ip_address local = c->spd.this.host_addr;
+			ip_address local = c->local->host.addr;
 			/* remote could be unset OR any */
-			ip_address remote = c->spd.that.host_addr;
+			ip_address remote = c->remote->host.addr;
 			hp = alloc_host_pair(local, remote, HERE);
 		}
 		c->host_pair = hp;
@@ -388,7 +388,7 @@ void host_pair_remove_connection(struct connection *c, bool connection_valid)
 void update_host_pairs(struct connection *c)
 {
 	struct host_pair *hp = c->host_pair;
-	const char *dnshostname = c->dnshostname;
+	const char *dnshostname = c->config->dnshostname;
 
 	/* ??? perhaps we should return early if dnshostname == NULL */
 
@@ -398,16 +398,16 @@ void update_host_pairs(struct connection *c)
 	struct connection *d = hp->connections;
 
 	/* ??? looks as if addr_family is not allowed to change.  Bug? */
-	/* ??? why are we using d->dnshostname instead of (c->)dnshostname? */
+	/* ??? why are we using d->config->dnshostname instead of (c->)dnshostname? */
 	/* ??? code used to test for d == NULL, but that seems impossible. */
 
-	pexpect(dnshostname == d->dnshostname || streq(dnshostname, d->dnshostname));
+	pexpect(dnshostname == d->config->dnshostname || streq(dnshostname, d->config->dnshostname));
 
 	ip_address new_addr;
 
-	if (d->dnshostname == NULL ||
-	    ttoaddress_dns(shunk1(d->dnshostname),
-			      address_type(&d->spd.that.host_addr), &new_addr) != NULL ||
+	if (d->config->dnshostname == NULL ||
+	    ttoaddress_dns(shunk1(d->config->dnshostname),
+			      address_type(&d->remote->host.addr), &new_addr) != NULL ||
 	    sameaddr(&new_addr, &hp->remote))
 		return;
 
@@ -418,10 +418,10 @@ void update_host_pairs(struct connection *c)
 
 		/*
 		 * ??? this test used to assume that dnshostname != NULL
-		 * if d->dnshostname != NULL.  Is that true?
+		 * if d->config->dnshostname != NULL.  Is that true?
 		 */
-		if (d->dnshostname != NULL && dnshostname != NULL &&
-		    streq(d->dnshostname, dnshostname)) {
+		if (d->config->dnshostname != NULL && dnshostname != NULL &&
+		    streq(d->config->dnshostname, dnshostname)) {
 			/*
 			 * If there is a dnshostname and it is the same as
 			 * the one that has changed, then change
@@ -444,7 +444,7 @@ void update_host_pairs(struct connection *c)
 				rehash_db_spd_route_remote_client(&d->spd);
 			}
 
-			d->spd.that.host_addr = new_addr;
+			d->remote->host.addr = new_addr;
 			LIST_RM(hp_next, d, d->host_pair->connections, true);
 
 			d->hp_next = conn_list;

@@ -49,7 +49,6 @@
 #include "timer.h"
 #include "whack.h"      /* requires connections.h */
 #include "server.h"
-#include "vendor.h"
 #include "host_pair.h"
 #include "addresspool.h"
 #include "rnd.h"
@@ -66,8 +65,13 @@
 #include "ike_alg_dh.h"
 #include "pluto_stats.h"
 #include "pending.h"
-#include "kernel.h"			/* for raw_policy() hack */
+#include "kernel.h"			/* for get_my_cpi() hack */
 #include "ikev2_proposals.h"
+
+static bool emit_v2_child_response_payloads(struct ike_sa *ike,
+					    const struct child_sa *child,
+					    const struct msg_digest *request_md,
+					    struct pbs_out *outpbs);
 
 static bool has_v2_IKE_AUTH_child_sa_payloads(const struct msg_digest *md)
 {
@@ -234,7 +238,7 @@ bool emit_v2_child_request_payloads(const struct child_sa *larval_child,
 		return false;
 	}
 
-	if (cc->send_no_esp_tfc &&
+	if (cc->config->send_no_esp_tfc &&
 	    !emit_v2N(v2N_ESP_TFC_PADDING_NOT_SUPPORTED, pbs)) {
 		return false;
 	}
@@ -242,9 +246,36 @@ bool emit_v2_child_request_payloads(const struct child_sa *larval_child,
 	return true;
 }
 
+/*
+ * Process the CHILD payloads (assumes the SA proposal payloads were
+ * handled earlier).
+ *
+ * Three possible outcomes:
+ *
+ * - everything works: v2N_NOTHING_WRONG is returned and SK_PBS
+ * contains response.
+ *
+ * - the child is invalid: a non-fatal notification is returned; the
+ *   caller deletes the larval child and records the notification as
+ *   the response (or part of a bigger response)
+ *
+ * - something bad: a fatal notification is returned; the caller
+ *   deletes the larval child, tears down the IKE SA, and records the
+ *   notification as the response
+ *
+ * XXX: should this code instead handle things like deleting the child
+ * and recording non-fatal notifications?  For moment no:
+ *
+ * - would have one function creating Child with nested function
+ *   deleting it
+ *
+ * - would have caller having to decide if/when to ignore result
+ */
+
 v2_notification_t process_v2_child_request_payloads(struct ike_sa *ike,
 						    struct child_sa *larval_child,
-						    struct msg_digest *request_md)
+						    struct msg_digest *request_md,
+						    struct pbs_out *sk_pbs)
 {
 	struct connection *cc = larval_child->sa.st_connection;
 
@@ -256,6 +287,7 @@ v2_notification_t process_v2_child_request_payloads(struct ike_sa *ike,
 	 */
 
 	bool expecting_transport_mode = ((cc->policy & POLICY_TUNNEL) == LEMPTY);
+	enum encapsulation_mode encapsulation_mode = ENCAPSULATION_MODE_TUNNEL;
 	if (request_md->pd[PD_v2N_USE_TRANSPORT_MODE] != NULL) {
 		if (!expecting_transport_mode) {
 			/*
@@ -267,11 +299,12 @@ v2_notification_t process_v2_child_request_payloads(struct ike_sa *ike,
 		} else {
 			dbg("local policy is transport mode and received USE_TRANSPORT_MODE");
 			larval_child->sa.st_seen_and_use_transport_mode = true;
+			encapsulation_mode = ENCAPSULATION_MODE_TRANSPORT;
 			if (larval_child->sa.st_esp.present) {
-				larval_child->sa.st_esp.attrs.mode = ENCAPSULATION_MODE_TRANSPORT;
+				larval_child->sa.st_esp.attrs.mode = encapsulation_mode;
 			}
 			if (larval_child->sa.st_ah.present) {
-				larval_child->sa.st_ah.attrs.mode = ENCAPSULATION_MODE_TRANSPORT;
+				larval_child->sa.st_ah.attrs.mode = encapsulation_mode;
 			}
 		}
 	} else if (expecting_transport_mode) {
@@ -318,8 +351,8 @@ v2_notification_t process_v2_child_request_payloads(struct ike_sa *ike,
 			dbg("received v2N_IPCOMP_SUPPORTED with compression CPI=%d", htonl(n_ipcomp.ikev2_cpi));
 			//child->sa.st_ipcomp.attrs.spi = uniquify_peer_cpi((ipsec_spi_t)htonl(n_ipcomp.ikev2_cpi), cst, 0);
 			larval_child->sa.st_ipcomp.attrs.spi = htonl((ipsec_spi_t)n_ipcomp.ikev2_cpi);
-			larval_child->sa.st_ipcomp.attrs.transattrs.ta_comp = n_ipcomp.ikev2_notify_ipcomp_trans;
-			larval_child->sa.st_ipcomp.attrs.mode = ENCAPSULATION_MODE_TUNNEL; /* always? */
+			larval_child->sa.st_ipcomp.attrs.transattrs.ta_ipcomp = ikev2_get_ipcomp_desc(n_ipcomp.ikev2_notify_ipcomp_trans);
+			larval_child->sa.st_ipcomp.attrs.mode = encapsulation_mode;
 			larval_child->sa.st_ipcomp.present = true;
 			/* logic above decided to enable IPCOMP */
 			if (!compute_v2_child_ipcomp_cpi(larval_child)) {
@@ -336,7 +369,54 @@ v2_notification_t process_v2_child_request_payloads(struct ike_sa *ike,
 	}
 
 	ikev2_derive_child_keys(ike, larval_child);
-	ikev2_log_parentSA(&larval_child->sa);
+
+	/*
+	 * Check to see if we need to release an old instance
+	 * Note that this will call delete on the old
+	 * connection we should do this after installing
+	 * ipsec_sa, but that will give us a "eroute in use"
+	 * error.
+	 */
+#ifdef USE_XFRM_INTERFACE
+	if (cc->xfrmi != NULL && cc->xfrmi->if_id != 0) {
+		if (add_xfrmi(cc, larval_child->sa.st_logger)) {
+			return v2N_INVALID_SYNTAX; /* fatal */
+		}
+	}
+#endif
+
+	/* install inbound and outbound SPI info */
+	if (!install_ipsec_sa(&larval_child->sa, true)) {
+		/* already logged */
+		return v2N_TS_UNACCEPTABLE;
+	}
+
+	/*
+	 * Mark that the connection has an established Child SA
+	 * associated with it.
+	 *
+	 * (The IKE SA's connection may not be the same as the Child
+	 * SAs connection).
+	 */
+	pexpect(ike->sa.st_connection->newest_ike_sa == ike->sa.st_serialno);
+	set_newest_v2_child_sa(__func__, larval_child); /* process_v2_CREATE_CHILD_SA_request_continue_2() */
+
+	/*
+	 * Should this save SK_PBS so that, when the emit fails,
+	 * partial output can be discarded?
+	 */
+	if (!emit_v2_child_response_payloads(ike, larval_child, request_md, sk_pbs)) {
+		return v2N_INVALID_SYNTAX; /* something fatal to IKE (but bogus) */
+	}
+
+	/*
+	 * XXX: fudge a state transition.
+	 *
+	 * Code extracted and simplified from
+	 * success_v2_state_transition(); suspect very similar code
+	 * will appear in the initiator.
+	 */
+	v2_child_sa_established(ike, larval_child);
 
 	return v2N_NOTHING_WRONG;
 }
@@ -406,11 +486,6 @@ bool emit_v2_child_response_payloads(struct ike_sa *ike,
 		}
 	}
 
-	if (cc->send_no_esp_tfc &&
-	    !emit_v2N(v2N_ESP_TFC_PADDING_NOT_SUPPORTED, outpbs)) {
-		return false;
-	}
-
 	/*
 	 * XXX: see above notes on 'role' - this must be the
 	 * SA_RESPONDER.
@@ -425,7 +500,7 @@ bool emit_v2_child_response_payloads(struct ike_sa *ike,
 		return false;
 	}
 
-	if (cc->send_no_esp_tfc &&
+	if (cc->config->send_no_esp_tfc &&
 	    !emit_v2N(v2N_ESP_TFC_PADDING_NOT_SUPPORTED, outpbs)) {
 			return false;
 	}
@@ -476,11 +551,11 @@ static bool ikev2_set_dns(struct pbs_in *cp_a_pbs, struct child_sa *child,
 	}
 
 	/* i.e. all zeros */
-	if (address_is_any(ip)) {
+	if (!address_is_specified(ip)) {
 		address_buf ip_str;
 		log_state(RC_LOG, &child->sa,
 			  "ERROR INTERNAL_IP%d_DNS %s is invalid",
-			  af->ip_version, ipstr(&ip, &ip_str));
+			  af->ip_version, str_address(&ip, &ip_str));
 		return false;
 	}
 
@@ -521,11 +596,11 @@ static bool ikev2_set_internal_address(struct pbs_in *cp_a_pbs, struct child_sa 
 	 * There should be one more byte in the pbs, 17th byte is prefix length.
 	 */
 
-	if (address_is_any(ip)) {
-		ipstr_buf ip_str;
+	if (!address_is_specified(ip)) {
+		address_buf ip_str;
 		log_state(RC_LOG, &child->sa,
 			  "ERROR INTERNAL_IP%d_ADDRESS %s is invalid",
-			  af->ip_version, ipstr(&ip, &ip_str));
+			  af->ip_version, str_address(&ip, &ip_str));
 		return false;
 	}
 
@@ -568,8 +643,7 @@ static bool ikev2_set_internal_address(struct pbs_in *cp_a_pbs, struct child_sa 
 	} else {
 		c->spd.this.client = selector_from_address(ip);
 		/* only set sourceip= value if unset in configuration */
-		if (address_is_unset(&c->spd.this.host_srcip) ||
-		    address_is_any(c->spd.this.host_srcip)) {
+		if (!address_is_specified(c->spd.this.host_srcip)) {
 			dbg("setting host source IP address to %s",
 			    ipstr(&ip, &ip_str));
 			c->spd.this.host_srcip = ip;
@@ -769,12 +843,21 @@ v2_notification_t process_v2_childs_sa_payload(const char *what,
 	return v2N_NOTHING_WRONG;
 }
 
-void llog_v2_child_sa_established(struct ike_sa *ike, struct child_sa *child)
+void llog_v2_child_sa_established(struct ike_sa *ike UNUSED, struct child_sa *child)
 {
 	struct connection *c = child->sa.st_connection;
 	LLOG_JAMBUF(RC_SUCCESS, child->sa.st_logger, buf) {
-		jam(buf, "established Child SA using "PRI_SO"; ",
-		    ike->sa.st_serialno);
+		switch (child->sa.st_sa_role) {
+		case SA_INITIATOR: jam_string(buf, "initiator"); break;
+		case SA_RESPONDER: jam_string(buf, "responder"); break;
+		}
+		if (child->sa.st_v2_rekey_pred == SOS_NOBODY) {
+			jam(buf, " established Child SA");
+		} else {
+			jam(buf, " rekeyed Child SA "PRI_SO"",
+			    pri_so(child->sa.st_v2_rekey_pred));
+		}
+		jam(buf, " using "PRI_SO"; ", pri_so(child->sa.st_clonedfrom));
 		/* log Child SA Traffic Selector details for admin's pleasure */
 		const struct traffic_selector a = traffic_selector_from_end(&c->spd.this, "this");
 		const struct traffic_selector b = traffic_selector_from_end(&c->spd.that, "that");
@@ -794,9 +877,28 @@ void llog_v2_child_sa_established(struct ike_sa *ike, struct child_sa *child)
 	}
 }
 
+/*
+ * This is called by:
+ *
+ * - IKE_AUTH responder
+ * - IKE_AUTH initiator
+ * - CREATE_CHILD_SA responder
+ *
+ * but NOT by the CREATE_CHILD_SA initiator.
+ *
+ * Why?
+ *
+ * Because the CREATE_CHILD_SA initiator still switches from the IKE
+ * to Child SA and then lets sucess_v2_state_transition() performs the
+ * below.
+ *
+ * Ulgh.
+ */
+
 void v2_child_sa_established(struct ike_sa *ike, struct child_sa *child)
 {
-	change_state(&child->sa, STATE_V2_ESTABLISHED_CHILD_SA);
+	pexpect(child->sa.st_v2_transition->next_state == STATE_V2_ESTABLISHED_CHILD_SA);
+	change_v2_state(&child->sa);
 
 	pstat_sa_established(&child->sa);
 
@@ -808,9 +910,9 @@ void v2_child_sa_established(struct ike_sa *ike, struct child_sa *child)
 	 * start liveness checks if set, making sure we only schedule
 	 * once when moving from I2->I3 or R1->R2
 	 */
-	if (dpd_active_locally(&child->sa)) {
+	if (dpd_active_locally(child->sa.st_connection)) {
 		dbg("dpd enabled, scheduling ikev2 liveness checks");
-		deltatime_t delay = deltatime_max(child->sa.st_connection->dpd_delay,
+		deltatime_t delay = deltatime_max(child->sa.st_connection->config->dpd.delay,
 						  deltatime(MIN_LIVENESS));
 		event_schedule(EVENT_v2_LIVENESS, delay, &child->sa);
 	}
@@ -888,6 +990,7 @@ v2_notification_t process_v2_child_response_payloads(struct ike_sa *ike, struct 
 	}
 
 	/* check for Child SA related NOTIFY payloads */
+	enum encapsulation_mode encapsulation_mode = ENCAPSULATION_MODE_TUNNEL;
 	if (md->pd[PD_v2N_USE_TRANSPORT_MODE] != NULL) {
 		if (c->policy & POLICY_TUNNEL) {
 			/*
@@ -898,11 +1001,12 @@ v2_notification_t process_v2_child_response_payloads(struct ike_sa *ike, struct 
 			dbg("Initiator policy is tunnel, responder sends v2N_USE_TRANSPORT_MODE notification in inR2, ignoring it");
 		} else {
 			dbg("Initiator policy is transport, responder sends v2N_USE_TRANSPORT_MODE, setting CHILD SA to transport mode");
+			encapsulation_mode = ENCAPSULATION_MODE_TRANSPORT;
 			if (child->sa.st_esp.present) {
-				child->sa.st_esp.attrs.mode = ENCAPSULATION_MODE_TRANSPORT;
+				child->sa.st_esp.attrs.mode = encapsulation_mode;
 			}
 			if (child->sa.st_ah.present) {
-				child->sa.st_ah.attrs.mode = ENCAPSULATION_MODE_TRANSPORT;
+				child->sa.st_ah.attrs.mode = encapsulation_mode;
 			}
 		}
 	}
@@ -942,8 +1046,9 @@ v2_notification_t process_v2_child_response_payloads(struct ike_sa *ike, struct 
 
 		//child->sa.st_ipcomp.attrs.spi = uniquify_peer_cpi((ipsec_spi_t)htonl(n_ipcomp.ikev2_cpi), st, 0);
 		child->sa.st_ipcomp.attrs.spi = htonl((ipsec_spi_t)n_ipcomp.ikev2_cpi);
-		child->sa.st_ipcomp.attrs.transattrs.ta_comp = n_ipcomp.ikev2_notify_ipcomp_trans;
-		child->sa.st_ipcomp.attrs.mode = ENCAPSULATION_MODE_TUNNEL; /* always? */
+		child->sa.st_ipcomp.attrs.transattrs.ta_ipcomp =
+			ikev2_get_ipcomp_desc(n_ipcomp.ikev2_notify_ipcomp_trans);
+		child->sa.st_ipcomp.attrs.mode = encapsulation_mode;
 		child->sa.st_ipcomp.present = true;
 	}
 
@@ -962,10 +1067,10 @@ v2_notification_t process_v2_child_response_payloads(struct ike_sa *ike, struct 
 		/* This affects/kills the IKE SA? Oops :-( */
 		return v2N_INVALID_SYNTAX; /* fatal */
 
-	set_newest_ipsec_sa("inR2", &child->sa);
+	set_newest_v2_child_sa(__func__, child); /* process_v2_child_response_payloads() */
 
 	if (child->sa.st_state->kind == STATE_V2_REKEY_CHILD_I1)
-		ikev2_rekey_expire_predecessor(child, child->sa.st_ipsec_pred);
+		ikev2_rekey_expire_predecessor(child, child->sa.st_v2_rekey_pred);
 
 	return v2N_NOTHING_WRONG;
 }
@@ -1031,56 +1136,12 @@ v2_notification_t process_v2_IKE_AUTH_request_child_sa_payloads(struct ike_sa *i
 		return n;
 	}
 
-	n = process_v2_child_request_payloads(ike, child, md);
+	n = process_v2_child_request_payloads(ike, child, md, sk_pbs);
 	if (n != v2N_NOTHING_WRONG) {
 		/* already logged */
 		delete_state(&child->sa);
 		return n;
 	}
-
-	/*
-	 * Check to see if we need to release an old instance
-	 * Note that this will call delete on the old
-	 * connection we should do this after installing
-	 * ipsec_sa, but that will give us a "eroute in use"
-	 * error.
-	 */
-#ifdef USE_XFRM_INTERFACE
-	struct connection *cc = child->sa.st_connection;
-	if (cc->xfrmi != NULL && cc->xfrmi->if_id != 0) {
-		if (add_xfrmi(cc, child->sa.st_logger)) {
-			/* already logged? */
-			delete_state(&child->sa);
-			return v2N_INVALID_SYNTAX; /* fatal */
-		}
-	}
-#endif
-
-	/* install inbound and outbound SPI info */
-	if (!install_ipsec_sa(&child->sa, true)) {
-		/* already logged? */
-		delete_state(&child->sa);
-		return v2N_TS_UNACCEPTABLE; /* oops */
-	}
-
-	/* mark the connection as now having an IPsec SA associated with it. */
-	set_newest_ipsec_sa(enum_name(&ikev2_exchange_names, md->hdr.isa_xchg),
-			    &child->sa);
-
-	if (!emit_v2_child_response_payloads(ike, child, md, sk_pbs)) {
-		/* already logged */
-		delete_state(&child->sa);
-		return v2N_INVALID_SYNTAX; /* something fatal */
-	}
-
-	/*
-	 * XXX: fudge a state transition.
-	 *
-	 * Code extracted and simplified from
-	 * success_v2_state_transition(); suspect very similar code
-	 * will appear in the initiator.
-	 */
-	v2_child_sa_established(ike, child);
 
 	return v2N_NOTHING_WRONG;
 }
@@ -1113,7 +1174,7 @@ v2_notification_t process_v2_IKE_AUTH_response_child_sa_payloads(struct ike_sa *
 		return v2N_NOTHING_WRONG;
 	}
 
-	struct child_sa *child = ike->sa.st_v2_larval_initiator_sa;
+	struct child_sa *child = ike->sa.st_v2_msgid_windows.initiator.wip_sa;
 	if (child == NULL) {
 		/*
 		 * Did the responder send Child SA payloads this end
@@ -1157,7 +1218,7 @@ v2_notification_t process_v2_IKE_AUTH_response_child_sa_payloads(struct ike_sa *
 			    pri_connection(child->sa.st_connection, &cb));
 			unpend(ike, child->sa.st_connection);
 			delete_state(&child->sa);
-			ike->sa.st_v2_larval_initiator_sa = child = NULL;
+			ike->sa.st_v2_msgid_windows.initiator.wip_sa = child = NULL;
 			/* handled */
 			return v2N_NOTHING_WRONG;
 		}
@@ -1251,8 +1312,7 @@ v2_notification_t process_v2_IKE_AUTH_response_child_sa_payloads(struct ike_sa *
 	 */
 	v2_child_sa_established(ike, child);
 	/* hack; cover all bases; handled by close any whacks? */
-	fd_delref(&child->sa.st_logger->object_whackfd);
-	fd_delref(&child->sa.st_logger->global_whackfd);
+	release_whack(child->sa.st_logger, HERE);
 
 	return v2N_NOTHING_WRONG;
 }

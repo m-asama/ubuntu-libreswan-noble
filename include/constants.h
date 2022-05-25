@@ -125,8 +125,13 @@ enum {
 	     thingp_ < things_ + elemsof(things_) ? (THING = *thingp_, true) : false; \
 	     thingp_++)
 
-#define FOR_EACH_ELEMENT(ARRAY, THING)			\
+#define FOR_EACH_ELEMENT(THING, ARRAY)			\
 	for (typeof(&(ARRAY)[0]) THING = (ARRAY);	\
+	     THING < (ARRAY) + elemsof(ARRAY);		\
+	     THING++)
+
+#define FOR_EACH_ELEMENT_FROM_1(THING, ARRAY)		\
+	for (typeof(&(ARRAY)[1]) THING = &(ARRAY)[1];	\
 	     THING < (ARRAY) + elemsof(ARRAY);		\
 	     THING++)
 
@@ -309,43 +314,8 @@ size_t jam_enum_enum(struct jambuf *log, enum_enum_names *een,
 size_t jam_enum_enum_short(struct jambuf *log, enum_enum_names *een,
 			   unsigned long table, unsigned long val);
 
-/*
- * The sparser_name should be transformed into keyword_enum_value
- *
- * keyword_enum_value is used by starter()
- *
- */
-
+/* XXX: assumes enums are 8-bits!?! */
 #define LOOSE_ENUM_OTHER 255
-
-struct keyword_enum_value {
-	const char *name;
-	unsigned int value;
-};
-
-struct keyword_enum_values {
-	const struct keyword_enum_value *values;
-	size_t valuesize;
-};
-
-/* sparse_names is much like enum_names, except values are
- * not known to be contiguous or ordered.
- * The array of names is ended with one with the name sparse_end
- * (this avoids having to reserve a value to signify the end).
- * Often appropriate for enums defined by others.
- */
-struct sparse_name {
-	unsigned long val;
-	const char *const name;
-};
-
-typedef const struct sparse_name sparse_names[];
-
-extern const char *sparse_name(sparse_names sd, unsigned long val);
-extern const char *sparse_val_show(sparse_names sd, unsigned long val); /* uses static buffer -- NOT RE-ENTRANT */
-extern const char sparse_end[];
-
-#define FULL_INET_ADDRESS_SIZE    6
 
 extern void init_constants(void);
 

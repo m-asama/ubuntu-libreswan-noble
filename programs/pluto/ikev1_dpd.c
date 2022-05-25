@@ -62,7 +62,7 @@
 
 #include "pluto_stats.h"
 
-static void dpd_clear_connection(struct connection *c, const char *v)
+static void dpd_clear_connection(struct connection *c)
 {
 	/*
 	 * For CK_INSTANCE, delete_states_by_connection() will clear
@@ -70,15 +70,30 @@ static void dpd_clear_connection(struct connection *c, const char *v)
 	 * to remember what it was to know if we still need to unroute after delete
 	 */
 	flush_pending_by_connection(c); /* remove any partial negotiations that are failing */
-	delete_v1_states_by_connection_family(&c);
+	delete_v1_states_by_connection_family(&c);	/* may change c to NULL */
+	/*
+	 * ??? Coverity Scan (as of 2022 Feb 1) thinks c has been dereferenced
+	 * so testing it for NULL now is suspicious.  It is simply wrong.
+	 */
 	if (c != NULL) {
-		dbg("%s: unrouting connection %s action - clearing",
-		    enum_name(&connection_kind_names, c->kind), v);
+		dbg("%s: unrouting connection DPD action - clearing",
+		    enum_name(&connection_kind_names, c->kind));
 		unroute_connection(c); /* --unroute */
 	}
 }
 
-static void dpd_action(struct state *tbd_st)
+/**
+ * DPD Timeout Function
+ *
+ * This function is called when a timeout DPD_EVENT occurs.  We set clear/trap
+ * both the SA and the eroutes, depending on what the connection definition
+ * tells us (either 'hold' or 'clear')
+ *
+ * @param st A state structure that is fully negotiated
+ * @return void
+ */
+
+void event_v1_dpd_timeout(struct state *tbd_st)
 {
 	/*
 	 * XXX: Danger! These connection calls, notably
@@ -90,37 +105,33 @@ static void dpd_action(struct state *tbd_st)
 	 */
 	struct logger *logger = clone_logger(tbd_st->st_logger, HERE);
 	struct connection *c = tbd_st->st_connection;
-	const char *liveness_name = enum_name(&ike_version_liveness_names, tbd_st->st_ike_version);
-	passert(liveness_name != NULL);
 	tbd_st = NULL; /* kill TBD_ST; can no longer be trusted */
 
-	switch (c->dpd_action) {
+	switch (c->config->dpd.action) {
 	case DPD_ACTION_CLEAR:
 		llog(RC_LOG, logger,
-		     "%s action - clearing connection kind %s",
-		     liveness_name, enum_name(&connection_kind_names, c->kind));
-		dpd_clear_connection(c, liveness_name);
+		     "DPD action - clearing connection kind %s",
+		     enum_name(&connection_kind_names, c->kind));
+		dpd_clear_connection(c);
 		break;
 
 	case DPD_ACTION_RESTART:
 		llog(RC_LOG, logger,
-		     "%s action - restarting all connections that share this peer",
-		     liveness_name);
+		     "DPD action - restarting all connections that share this peer");
 		restart_connections_by_peer(c, logger);
 		break;
 
 	case DPD_ACTION_HOLD:
 		llog(RC_LOG, logger,
-		     "%s action - putting connection into hold",
-		     liveness_name);
+		     "DPD action - putting connection into hold");
 		if (c->kind == CK_INSTANCE) {
-			dbg("%s warning dpdaction=hold on instance futile - will be deleted", liveness_name);
+			dbg("DPD warning dpdaction=hold on instance futile - will be deleted");
 		}
 		delete_v1_states_by_connection_family(&c);
 		break;
 
 	default:
-		bad_case(c->dpd_action);
+		bad_case(c->config->dpd.action);
 	}
 	free_logger(&logger, HERE);
 }
@@ -181,7 +192,7 @@ static void dpd_action(struct state *tbd_st)
 stf_status dpd_init(struct state *st)
 {
 	bool peer_supports_dpd = st->hidden_variables.st_peer_supports_dpd;
-	bool want_dpd = dpd_active_locally(st);
+	bool want_dpd = dpd_active_locally(st->st_connection);
 
 	if (IS_IKE_SA(st)) { /* so we log this only once */
 		dbg("DPD: dpd_init() called on ISAKMP SA");
@@ -212,15 +223,15 @@ stf_status dpd_init(struct state *st)
 		if (p1st == NULL) {
 			log_state(RC_LOG_SERIOUS, st,
 				  "could not find phase 1 state for DPD");
-			return STF_FAIL;
+			return STF_FAIL_v1N;
 		}
 
 		if (st->st_v1_dpd_event == NULL ||
 		    deltatime_cmp(monotimediff(st->st_v1_dpd_event->ev_time, mononow()),
 				  <,
-				  st->st_connection->dpd_delay)) {
+				  st->st_connection->config->dpd.delay)) {
 			event_delete(EVENT_v1_DPD, st);
-			event_schedule(EVENT_v1_DPD, st->st_connection->dpd_delay, st);
+			event_schedule(EVENT_v1_DPD, st->st_connection->config->dpd.delay, st);
 		}
 	}
 	return STF_OK;
@@ -363,7 +374,7 @@ static void dpd_outI(struct state *p1st, struct state *st, bool eroute_care,
 	    str_endpoint(&p1st->st_remote_endpoint, &b),
 	    p1st->st_serialno);
 
-	if (send_isakmp_notification(p1st, R_U_THERE,
+	if (send_isakmp_notification(p1st, v1N_R_U_THERE,
 				     &seqno, sizeof(seqno)) != STF_IGNORE) {
 		log_state(RC_LOG_SERIOUS, st,
 			  "DPD: could not send R_U_THERE");
@@ -378,8 +389,8 @@ static void dpd_outI(struct state *p1st, struct state *st, bool eroute_care,
 
 static void p1_dpd_outI1(struct state *p1st)
 {
-	deltatime_t delay = p1st->st_connection->dpd_delay;
-	deltatime_t timeout = p1st->st_connection->dpd_timeout;
+	deltatime_t delay = p1st->st_connection->config->dpd.delay;
+	deltatime_t timeout = p1st->st_connection->config->dpd.timeout;
 
 	dpd_outI(p1st, p1st, true, delay, timeout);
 }
@@ -387,8 +398,8 @@ static void p1_dpd_outI1(struct state *p1st)
 static void p2_dpd_outI1(struct state *p2st)
 {
 	struct state *st;
-	deltatime_t delay = p2st->st_connection->dpd_delay;
-	deltatime_t timeout = p2st->st_connection->dpd_timeout;
+	deltatime_t delay = p2st->st_connection->config->dpd.delay;
+	deltatime_t timeout = p2st->st_connection->config->dpd.timeout;
 
 	st = find_phase1_state(p2st->st_connection,
 		V1_ISAKMP_SA_ESTABLISHED_STATES);
@@ -396,7 +407,7 @@ static void p2_dpd_outI1(struct state *p2st)
 	if (st == NULL) {
 		log_state(RC_LOG_SERIOUS, p2st,
 			  "DPD: could not find newest phase 1 state - initiating a new one");
-		dpd_action(p2st);
+		event_v1_dpd_timeout(p2st);
 		return;
 	}
 
@@ -408,7 +419,7 @@ static void p2_dpd_outI1(struct state *p2st)
 	dpd_outI(st, p2st, true, delay, timeout);
 }
 
-void dpd_event(struct state *st)
+void event_v1_dpd(struct state *st)
 {
 	passert(st != NULL);
 
@@ -444,7 +455,7 @@ stf_status dpd_inI_outR(struct state *p1st,
 		log_state(RC_LOG_SERIOUS, p1st,
 			  "DPD: R_U_THERE has invalid SPI length (%d)",
 			  n->isan_spisize);
-		return STF_FAIL + PAYLOAD_MALFORMED;
+		return STF_FAIL_v1N + v1N_PAYLOAD_MALFORMED;
 	}
 
 	if (!memeq(pbs->cur, p1st->st_ike_spis.initiator.bytes, COOKIE_SIZE)) {
@@ -463,7 +474,7 @@ stf_status dpd_inI_outR(struct state *p1st,
 		log_state(RC_LOG_SERIOUS, p1st,
 			  "DPD: R_U_THERE has invalid data length (%d)",
 			  (int) pbs_left(pbs));
-		return STF_FAIL + PAYLOAD_MALFORMED;
+		return STF_FAIL_v1N + v1N_PAYLOAD_MALFORMED;
 	}
 
 	seqno = ntohl(*(uint32_t *)pbs->cur);
@@ -479,7 +490,7 @@ stf_status dpd_inI_outR(struct state *p1st,
 			/*
 			 * Needed to work around openbsd bug (isakmpd/dpd.c
 			 * around line 350) where they forget to increase
-			 * isakmp_sa->dpd_seq on unanswered DPD probe violating
+			 * isakmp_sa->config->dpd.seq on unanswered DPD probe violating
 			 * RFC 3706 Section 7 "Security Considerations"
 			 */
 			log_state(RC_LOG_SERIOUS, p1st,
@@ -500,7 +511,7 @@ stf_status dpd_inI_outR(struct state *p1st,
 
 	p1st->st_dpd_peerseqno = seqno;
 
-	if (send_isakmp_notification(p1st, R_U_THERE_ACK,
+	if (send_isakmp_notification(p1st, v1N_R_U_THERE_ACK,
 				     pbs->cur, pbs_left(pbs)) != STF_IGNORE) {
 		log_state(RC_LOG_SERIOUS, p1st,
 			  "DPD: could not send R_U_THERE_ACK");
@@ -540,7 +551,7 @@ stf_status dpd_inR(struct state *p1st,
 	if (!IS_V1_ISAKMP_SA_ESTABLISHED(p1st)) {
 		log_state(RC_LOG_SERIOUS, p1st,
 			  "DPD: received R_U_THERE_ACK for unestablished ISKAMP SA");
-		return STF_FAIL;
+		return STF_FAIL_v1N;
 	}
 
 	if (n->isan_spisize != COOKIE_SIZE * 2 ||
@@ -548,7 +559,7 @@ stf_status dpd_inR(struct state *p1st,
 		log_state(RC_LOG_SERIOUS, p1st,
 			  "DPD: R_U_THERE_ACK has invalid SPI length (%d)",
 			  n->isan_spisize);
-		return STF_FAIL + PAYLOAD_MALFORMED;
+		return STF_FAIL_v1N + v1N_PAYLOAD_MALFORMED;
 	}
 
 	if (!memeq(pbs->cur, p1st->st_ike_spis.initiator.bytes, COOKIE_SIZE)) {
@@ -569,7 +580,7 @@ stf_status dpd_inR(struct state *p1st,
 		log_state(RC_LOG_SERIOUS, p1st,
 			  "DPD: R_U_THERE_ACK has invalid data length (%d)",
 			  (int) pbs_left(pbs));
-		return STF_FAIL + PAYLOAD_MALFORMED;
+		return STF_FAIL_v1N + v1N_PAYLOAD_MALFORMED;
 	}
 
 	seqno = ntohl(*(uint32_t *)pbs->cur);
@@ -598,20 +609,4 @@ stf_status dpd_inR(struct state *p1st,
 		event_delete(EVENT_v1_DPD_TIMEOUT, p1st);
 
 	return STF_IGNORE;
-}
-
-/**
- * DPD Timeout Function
- *
- * This function is called when a timeout DPD_EVENT occurs.  We set clear/trap
- * both the SA and the eroutes, depending on what the connection definition
- * tells us (either 'hold' or 'clear')
- *
- * @param st A state structure that is fully negotiated
- * @return void
- */
-
-void dpd_timeout(struct state *st)
-{
-	dpd_action(st);
 }

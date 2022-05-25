@@ -12,7 +12,7 @@
  * Copyright (C) 2013-2019 D. Hugh Redelmeier <hugh@mimosa.com>
  * Copyright (C) 2013 David McCullough <ucdevel@gmail.com>
  * Copyright (C) 2013 Matt Rogers <mrogers@redhat.com>
- * Copyright (C) 2015-2019 Andrew Cagney <cagney@gnu.org>
+ * Copyright (C) 2015-2022 Andrew Cagney
  * Copyright (C) 2017-2018 Sahana Prasad <sahana.prasad07@gmail.com>
  * Copyright (C) 2017-2018 Vukasin Karadzic <vukasin.karadzic@gmail.com>
  * Copyright (C) 2017 Mayank Totale <mtotale@gmail.com>
@@ -56,10 +56,11 @@
 #include "ikev2_redirect.h"
 #include "ikev2_ipseckey.h"
 #include "ikev2_ppk.h"
+#include "ikev2_cert.h"
 #include "keys.h"
 #include "ike_alg_hash.h"
 #include "ikev2_cp.h"
-#include "kernel.h"			/* for raw_policy() */
+#include "kernel.h"			/* for install_sec_label_connection_policies() */
 #include "ikev2_delete.h"		/* for submit_v2_delete_exchange() */
 
 static stf_status process_v2_IKE_AUTH_request_tail(struct state *st,
@@ -69,6 +70,30 @@ static stf_status process_v2_IKE_AUTH_request_tail(struct state *st,
 static stf_status initiate_v2_IKE_AUTH_request_signature_continue(struct ike_sa *ike,
 								  struct msg_digest *md,
 								  const struct hash_signature *sig);
+
+static stf_status process_v2_IKE_AUTH_request_post_cert_decode(struct state *st,
+							       struct msg_digest *md);
+
+static stf_status process_v2_IKE_AUTH_request_ipseckey_continue(struct ike_sa *ike,
+								struct msg_digest *md,
+								bool err);
+
+static stf_status process_v2_IKE_AUTH_request_id_tail(struct ike_sa *ike, struct msg_digest *md);
+
+static stf_status submit_v2_IKE_AUTH_request_signature(struct ike_sa *ike,
+						       const struct v2_id_payload *id_payload,
+						       const struct hash_desc *hash_algo,
+						       const struct pubkey_signer *signer,
+						       v2_auth_signature_cb *cb)
+{
+	struct crypt_mac hash_to_sign = v2_calculate_sighash(ike, &id_payload->mac, hash_algo,
+							     LOCAL_PERSPECTIVE);
+	if (!submit_v2_auth_signature(ike, &hash_to_sign, hash_algo, signer, cb)) {
+		dbg("submit_v2_auth_signature() died, fatal");
+		return STF_FATAL;
+	}
+	return STF_SUSPEND;
+}
 
 stf_status initiate_v2_IKE_AUTH_request(struct ike_sa *ike, struct msg_digest *md)
 {
@@ -150,53 +175,76 @@ stf_status initiate_v2_IKE_AUTH_request(struct ike_sa *ike, struct msg_digest *m
 					   ike->sa.st_sk_pi_no_ppk);
 	}
 
-	{
-		enum keyword_authby authby = v2_auth_by(ike);
-		enum ikev2_auth_method auth_method = v2_auth_method(ike, authby);
-		switch (auth_method) {
-		case IKEv2_AUTH_RSA:
-		{
-			const struct hash_desc *hash_algo = &ike_alg_hash_sha1;
-			struct crypt_mac hash_to_sign =
-				v2_calculate_sighash(ike, &ike->sa.st_v2_id_payload.mac,
-						     hash_algo, LOCAL_PERSPECTIVE);
-			if (!submit_v2_auth_signature(ike, &hash_to_sign, hash_algo,
-						      authby, auth_method,
-						      initiate_v2_IKE_AUTH_request_signature_continue)) {
-				dbg("submit_v2_auth_signature() died, fatal");
-				return STF_FATAL;
-			}
-			return STF_SUSPEND;
-		}
-		case IKEv2_AUTH_DIGSIG:
-		{
-			const struct hash_desc *hash_algo = v2_auth_negotiated_signature_hash(ike);
-			if (hash_algo == NULL) {
-				return STF_FATAL;
-			}
-			struct crypt_mac hash_to_sign =
-				v2_calculate_sighash(ike, &ike->sa.st_v2_id_payload.mac,
-						     hash_algo, LOCAL_PERSPECTIVE);
-			if (!submit_v2_auth_signature(ike, &hash_to_sign, hash_algo,
-						      authby, auth_method,
-						      initiate_v2_IKE_AUTH_request_signature_continue)) {
-				dbg("submit_v2_auth_signature() died, fatal");
-				return STF_FATAL;
-			}
-			return STF_SUSPEND;
-		}
-		case IKEv2_AUTH_PSK:
-		case IKEv2_AUTH_NULL:
-		{
-			struct hash_signature sig = { .len = 0, };
-			return initiate_v2_IKE_AUTH_request_signature_continue(ike, md, &sig);
-		}
-		default:
-			log_state(RC_LOG, &ike->sa,
-				  "authentication method %s not supported",
-				  enum_name(&ikev2_auth_names, auth_method));
+	enum keyword_auth authby = local_v2_auth(ike);
+	enum ikev2_auth_method auth_method = local_v2AUTH_method(ike, authby);
+	switch (auth_method) {
+	case IKEv2_AUTH_RSA:
+		return submit_v2_IKE_AUTH_request_signature(ike,
+							    &ike->sa.st_v2_id_payload,
+							    &ike_alg_hash_sha1,
+							    &pubkey_signer_pkcs1_1_5_rsa,
+							    initiate_v2_IKE_AUTH_request_signature_continue);
+
+	case IKEv2_AUTH_ECDSA_SHA2_256_P256:
+		return submit_v2_IKE_AUTH_request_signature(ike,
+							    &ike->sa.st_v2_id_payload,
+							    &ike_alg_hash_sha2_256,
+							    &pubkey_signer_ecdsa/*_p256*/,
+							    initiate_v2_IKE_AUTH_request_signature_continue);
+	case IKEv2_AUTH_ECDSA_SHA2_384_P384:
+		return submit_v2_IKE_AUTH_request_signature(ike,
+							    &ike->sa.st_v2_id_payload,
+							    &ike_alg_hash_sha2_384,
+							    &pubkey_signer_ecdsa/*_p384*/,
+							    initiate_v2_IKE_AUTH_request_signature_continue);
+	case IKEv2_AUTH_ECDSA_SHA2_512_P521:
+		return submit_v2_IKE_AUTH_request_signature(ike,
+							    &ike->sa.st_v2_id_payload,
+							    &ike_alg_hash_sha2_512,
+							    &pubkey_signer_ecdsa/*_p521*/,
+							    initiate_v2_IKE_AUTH_request_signature_continue);
+
+	case IKEv2_AUTH_DIGSIG:
+		/*
+		 * Save the HASH and SIGNER for later - used when
+		 * emitting the siguature (should the signature
+		 * instead include the bonus blob?).
+		 */
+		ike->sa.st_v2_digsig.hash = v2_auth_negotiated_signature_hash(ike);
+		if (ike->sa.st_v2_digsig.hash == NULL) {
 			return STF_FATAL;
 		}
+
+		switch (authby) {
+		case AUTH_RSASIG:
+			/* XXX: way to force PKCS#1 1.5? */
+			ike->sa.st_v2_digsig.signer = &pubkey_signer_rsassa_pss;
+			break;
+		case AUTH_ECDSA:
+			ike->sa.st_v2_digsig.signer = &pubkey_signer_ecdsa;
+			break;
+		default:
+			bad_case(authby);
+		}
+
+		return submit_v2_IKE_AUTH_request_signature(ike,
+							    &ike->sa.st_v2_id_payload,
+							    ike->sa.st_v2_digsig.hash,
+							    ike->sa.st_v2_digsig.signer,
+							    initiate_v2_IKE_AUTH_request_signature_continue);
+
+	case IKEv2_AUTH_PSK:
+	case IKEv2_AUTH_NULL:
+		return initiate_v2_IKE_AUTH_request_signature_continue(ike, md, NULL/*auth_sig*/);
+
+	default:
+	{
+		enum_buf eb;
+		llog_sa(RC_LOG, ike,
+			"authentication method %s not supported",
+			str_enum(&ikev2_auth_method_names, auth_method, &eb));
+		return STF_FATAL;
+	}
 	}
 }
 
@@ -205,7 +253,6 @@ stf_status initiate_v2_IKE_AUTH_request_signature_continue(struct ike_sa *ike,
 							   const struct hash_signature *auth_sig)
 {
 	struct connection *const pc = ike->sa.st_connection;	/* parent connection */
-	ikev2_log_parentSA(&ike->sa);
 
 	/*
 	 * XXX:
@@ -229,26 +276,16 @@ stf_status initiate_v2_IKE_AUTH_request_signature_continue(struct ike_sa *ike,
 		replace_chunk(&ike->sa.st_firstpacket_peer,
 			      clone_pbs_out_as_chunk(&md->message_pbs, "saved first received non-intermediate packet"));
 	}
+
 	/* beginning of data going out */
 
-	/* make sure HDR is at start of a clean buffer */
-	struct pbs_out reply_stream = open_pbs_out("reply packet",
-						   reply_buffer, sizeof(reply_buffer),
-						   ike->sa.st_logger);
-
-	/* HDR out */
-
-	struct pbs_out rbody = open_v2_message(&reply_stream, ike,
-					       NULL /* request */,
-					       ISAKMP_v2_IKE_AUTH);
-	if (!pbs_ok(&rbody)) {
-		return STF_INTERNAL_ERROR;
-	}
-
-	/* insert an Encryption payload header (SK) */
-
-	struct v2SK_payload sk = open_v2SK_payload(ike->sa.st_logger, &rbody, ike);
-	if (!pbs_ok(&sk.pbs)) {
+	struct v2_message request;
+	if (!open_v2_message("IKE_AUTH request",
+			     ike, ike->sa.st_logger, NULL/*request*/,
+			     ISAKMP_v2_IKE_AUTH,
+			     reply_buffer, sizeof(reply_buffer),
+			     &request, ENCRYPTED_PAYLOAD)) {
+		/* already logged */
 		return STF_INTERNAL_ERROR;
 	}
 
@@ -257,9 +294,8 @@ stf_status initiate_v2_IKE_AUTH_request_signature_continue(struct ike_sa *ike,
 	/* decide whether to send CERT payload */
 
 	bool send_cert = ikev2_send_cert_decision(ike);
-	bool ic =  pc->initial_contact && (ike->sa.st_ike_pred == SOS_NOBODY);
-	bool send_idr = ((pc->spd.that.id.kind != ID_NULL && pc->spd.that.id.name.len != 0) ||
-				pc->spd.that.id.kind == ID_NULL); /* me tarzan, you jane */
+	bool send_idr = ((pc->remote->host.id.kind != ID_NULL && pc->remote->host.id.name.len != 0) ||
+				pc->remote->host.id.kind == ID_NULL); /* me tarzan, you jane */
 
 	if (impair.send_no_idr) {
 		log_state(RC_LOG, &ike->sa, "IMPAIR: omitting IDr payload");
@@ -274,7 +310,7 @@ stf_status initiate_v2_IKE_AUTH_request_signature_continue(struct ike_sa *ike,
 		pb_stream i_id_pbs;
 		if (!out_struct(&ike->sa.st_v2_id_payload.header,
 				&ikev2_id_i_desc,
-				&sk.pbs,
+				request.pbs,
 				&i_id_pbs) ||
 		    !out_hunk(ike->sa.st_v2_id_payload.data, &i_id_pbs, "my identity"))
 			return STF_INTERNAL_ERROR;
@@ -284,32 +320,33 @@ stf_status initiate_v2_IKE_AUTH_request_signature_continue(struct ike_sa *ike,
 	if (impair.add_unknown_v2_payload_to_sk == ISAKMP_v2_IKE_AUTH) {
 		if (!emit_v2UNKNOWN("SK request",
 				    impair.add_unknown_v2_payload_to_sk,
-				    &sk.pbs)) {
+				    request.pbs)) {
 			return STF_INTERNAL_ERROR;
 		}
 	}
 
 	/* send [CERT,] payload RFC 4306 3.6, 1.2) */
+
 	if (send_cert) {
-		stf_status certstat = ikev2_send_cert(ike->sa.st_connection, &sk.pbs);
+		stf_status certstat = emit_v2CERT(ike->sa.st_connection, request.pbs);
 		if (certstat != STF_OK)
 			return certstat;
+	}
 
-		/* send CERTREQ */
-		bool send_certreq = ikev2_send_certreq_INIT_decision(&ike->sa, SA_INITIATOR);
-		if (send_certreq) {
-			if (DBGP(DBG_BASE)) {
-				dn_buf buf;
-				DBG_log("Sending [CERTREQ] of %s",
-					str_dn(ike->sa.st_connection->remote->host.ca, &buf));
-			}
-			ikev2_send_certreq(&ike->sa, md, &sk.pbs);
+	/* send CERTREQ */
+
+	if (need_v2CERTREQ_in_IKE_AUTH_request(ike)) {
+		if (DBGP(DBG_BASE)) {
+			dn_buf buf;
+			DBG_log("Sending [CERTREQ] of %s",
+				str_dn(ASN1(ike->sa.st_connection->remote->config->host.ca), &buf));
 		}
+		emit_v2CERTREQ(ike, md, request.pbs);
 	}
 
 	/* you Tarzan, me Jane support */
 	if (send_idr) {
-		switch (pc->spd.that.id.kind) {
+		switch (pc->remote->host.id.kind) {
 		case ID_DER_ASN1_DN:
 		case ID_FQDN:
 		case ID_USER_FQDN:
@@ -321,7 +358,7 @@ stf_status initiate_v2_IKE_AUTH_request_signature_continue(struct ike_sa *ike,
 								   "their IDr",
 								   ike->sa.st_logger);
 			pb_stream r_id_pbs;
-			if (!out_struct(&r_id, &ikev2_id_r_desc, &sk.pbs,
+			if (!out_struct(&r_id, &ikev2_id_r_desc, request.pbs,
 				&r_id_pbs) ||
 			    !out_hunk(id_b, &r_id_pbs, "their IDr"))
 				return STF_INTERNAL_ERROR;
@@ -333,15 +370,16 @@ stf_status initiate_v2_IKE_AUTH_request_signature_continue(struct ike_sa *ike,
 		{
 			esb_buf b;
 			dbg("Not sending IDr payload for remote ID type %s",
-			    enum_show(&ike_id_type_names, pc->spd.that.id.kind, &b));
+			    enum_show(&ike_id_type_names, pc->remote->host.id.kind, &b));
 			break;
 		}
 		}
 	}
 
+	bool ic = (pc->config->send_initial_contact && (ike->sa.st_v2_ike_pred == SOS_NOBODY));
 	if (ic) {
 		log_state(RC_LOG, &ike->sa, "sending INITIAL_CONTACT");
-		if (!emit_v2N(v2N_INITIAL_CONTACT, &sk.pbs))
+		if (!emit_v2N(v2N_INITIAL_CONTACT, request.pbs))
 			return STF_INTERNAL_ERROR;
 	} else {
 		dbg("not sending INITIAL_CONTACT");
@@ -349,13 +387,13 @@ stf_status initiate_v2_IKE_AUTH_request_signature_continue(struct ike_sa *ike,
 
 	/* send out the AUTH payload */
 
-	if (!emit_v2_auth(ike, auth_sig, &ike->sa.st_v2_id_payload.mac, &sk.pbs)) {
+	if (!emit_local_v2AUTH(ike, auth_sig, &ike->sa.st_v2_id_payload.mac, request.pbs)) {
 		return STF_INTERNAL_ERROR;
 	}
 
 	if (LIN(POLICY_MOBIKE, ike->sa.st_connection->policy)) {
 		ike->sa.st_ike_sent_v2n_mobike_supported = true;
-		if (!emit_v2N(v2N_MOBIKE_SUPPORTED, &sk.pbs)) {
+		if (!emit_v2N(v2N_MOBIKE_SUPPORTED, request.pbs)) {
 			return STF_INTERNAL_ERROR;
 		}
 	}
@@ -388,7 +426,7 @@ stf_status initiate_v2_IKE_AUTH_request_signature_continue(struct ike_sa *ike,
 							    STATE_V2_IKE_AUTH_CHILD_I0,
 							    child_whackfd);
 		fd_delref(&child_whackfd);
-		ike->sa.st_v2_larval_initiator_sa = child;
+		ike->sa.st_v2_msgid_windows.initiator.wip_sa = child;
 
 		/*
 		 * XXX because the early child state ends up with the
@@ -413,7 +451,7 @@ stf_status initiate_v2_IKE_AUTH_request_signature_continue(struct ike_sa *ike,
 		/* XXX: look further down you're seeing double */
 		if (need_v2_configuration_payload(child->sa.st_connection,
 						  ike->sa.hidden_variables.st_nat_traversal)) {
-			if (!emit_v2_child_configuration_payload(child, &sk.pbs)) {
+			if (!emit_v2_child_configuration_payload(child, request.pbs)) {
 				return STF_INTERNAL_ERROR;
 			}
 		}
@@ -424,13 +462,14 @@ stf_status initiate_v2_IKE_AUTH_request_signature_continue(struct ike_sa *ike,
 		 * used.
 		 */
 		const struct ikev2_proposals *child_proposals = cc->config->v2_ike_auth_child_proposals;
-		if (!emit_v2_child_request_payloads(child, child_proposals, &sk.pbs)) {
+		if (!emit_v2_child_request_payloads(child, child_proposals, request.pbs)) {
 			return STF_INTERNAL_ERROR;
 		}
 
 		/* send CP payloads */
-		if (cc->modecfg_domains != NULL || cc->modecfg_dns != NULL) {
-			if (!emit_v2_child_configuration_payload(child, &sk.pbs)) {
+		if (cc->config->modecfg.domains != NULL ||
+		    cc->config->modecfg.dns != NULL) {
+			if (!emit_v2_child_configuration_payload(child, request.pbs)) {
 				return STF_INTERNAL_ERROR;
 			}
 		}
@@ -451,7 +490,7 @@ stf_status initiate_v2_IKE_AUTH_request_signature_continue(struct ike_sa *ike,
 		}
 
 		pb_stream ppks;
-		if (!emit_v2Npl(v2N_PPK_IDENTITY, &sk.pbs, &ppks) ||
+		if (!emit_v2Npl(v2N_PPK_IDENTITY, request.pbs, &ppks) ||
 		    !emit_unified_ppk_id(&ppk_id_p, &ppks)) {
 			return STF_INTERNAL_ERROR;
 		}
@@ -465,7 +504,7 @@ stf_status initiate_v2_IKE_AUTH_request_signature_continue(struct ike_sa *ike,
 			}
 
 			if (!emit_v2N_hunk(v2N_NO_PPK_AUTH,
-					   ike->sa.st_no_ppk_auth, &sk.pbs)) {
+					   ike->sa.st_no_ppk_auth, request.pbs)) {
 				return STF_INTERNAL_ERROR;
 			}
 		}
@@ -474,42 +513,35 @@ stf_status initiate_v2_IKE_AUTH_request_signature_continue(struct ike_sa *ike,
 	/*
 	 * The initiator:
 	 *
-	 * We sent normal IKEv2_AUTH_RSA but if the policy also allows
-	 * AUTH_NULL, we will send a Notify with NULL_AUTH in separate
-	 * chunk. This is only done on the initiator in IKE_AUTH, and
-	 * not repeated in rekeys.
+	 * We sent normal Digital Signature authentication, but if the
+	 * policy also allows AUTH_NULL, we will send a Notify with
+	 * NULL_AUTH in separate chunk. This is only done on the
+	 * initiator in IKE_AUTH, and not repeated in rekeys.
 	 */
-	if (v2_auth_by(ike) == AUTHBY_RSASIG && pc->policy & POLICY_AUTH_NULL) {
+	if (authby_has_digsig(pc->local->config->host.authby) &&
+	    pc->local->config->host.authby.null) {
 		/* store in null_auth */
 		chunk_t null_auth = NULL_HUNK;
-		if (!ikev2_create_psk_auth(AUTHBY_NULL, ike,
+		if (!ikev2_create_psk_auth(AUTH_NULL, ike,
 					   &ike->sa.st_v2_id_payload.mac,
 					   &null_auth)) {
 			log_state(RC_LOG_SERIOUS, &ike->sa,
 				  "Failed to calculate additional NULL_AUTH");
 			return STF_FATAL;
 		}
-		ike->sa.st_v2_ike_intermediate_used = false;
-		if (!emit_v2N_hunk(v2N_NULL_AUTH, null_auth, &sk.pbs)) {
+		ike->sa.st_v2_ike_intermediate.used = false;
+		if (!emit_v2N_hunk(v2N_NULL_AUTH, null_auth, request.pbs)) {
 			free_chunk_content(&null_auth);
 			return STF_INTERNAL_ERROR;
 		}
 		free_chunk_content(&null_auth);
 	}
 
-	if (!close_v2SK_payload(&sk)) {
+	if (!close_and_record_v2_message(&request)) {
 		return STF_INTERNAL_ERROR;
 	}
-	close_output_pbs(&rbody);
-	close_output_pbs(&reply_stream);
 
-	/*
-	 * For AUTH exchange, store the message in the IKE SA.  The
-	 * attempt to create the CHILD SA could have failed.
-	 */
-	return record_v2SK_message(&reply_stream, &sk,
-				   "sending IKE_AUTH request",
-				   MESSAGE_REQUEST);
+	return STF_OK;
 }
 
 /* STATE_V2_PARENT_R1: I2 --> R2
@@ -551,9 +583,6 @@ static stf_status ikev2_pam_continue(struct state *ike_st,
 
 #endif /* USE_PAM_AUTH */
 
-static stf_status process_v2_IKE_AUTH_request_continue_tail(struct state *st,
-								   struct msg_digest *md);
-
 stf_status process_v2_IKE_AUTH_request(struct ike_sa *ike,
 				       struct child_sa *unused_child UNUSED,
 				       struct msg_digest *md)
@@ -577,63 +606,22 @@ stf_status process_v2_IKE_AUTH_request(struct ike_sa *ike,
 		jam_msg_digest(buf, md);
 	}
 
-	stf_status e = process_v2_IKE_AUTH_request_continue_tail(&ike->sa, md);
-	dbg("process_v2_IKE_AUTH_request_continue_tail returned %s",
-	    enum_name(&stf_status_names, e));
-
-	/*
-	 * if failed OE, delete state completely, no create_child_sa
-	 * allowed so childless parent makes no sense. That is also
-	 * the reason why we send v2N_AUTHENTICATION_FAILED, even
-	 * though authenticated succeeded. It shows the remote end
-	 * we have deleted the SA from our end.
-	 */
-	if (e >= STF_FAIL &&
-	    (ike->sa.st_connection->policy & POLICY_OPPORTUNISTIC)) {
-		dbg("deleting opportunistic IKE SA with no Child SA");
-		record_v2N_response(ike->sa.st_logger, ike, md,
-				    v2N_AUTHENTICATION_FAILED, NULL/*no data*/,
-				    ENCRYPTED_PAYLOAD);
-		return STF_FATAL; /* STF_ZOMBIFY */
-	}
-
-	return e;
-}
-
-static stf_status process_v2_IKE_AUTH_request_post_cert_decode(struct state *st,
-							       struct msg_digest *md);
-
-static stf_status process_v2_IKE_AUTH_request_continue_tail(struct state *st,
-								   struct msg_digest *md)
-{
-	struct ike_sa *ike = ike_sa(st, HERE);
-
 	struct payload_digest *cert_payloads = md->chain[ISAKMP_NEXT_v2CERT];
 	if (cert_payloads != NULL) {
-		submit_cert_decode(ike, st, md, cert_payloads,
-				   process_v2_IKE_AUTH_request_post_cert_decode,
-				   "responder decoding certificates");
+		submit_v2_cert_decode(ike, md, cert_payloads,
+				      process_v2_IKE_AUTH_request_post_cert_decode,
+				      "responder decoding certificates");
 		return STF_SUSPEND;
-	} else {
-		dbg("no certs to decode");
-		ike->sa.st_remote_certs.processed = true;
-		ike->sa.st_remote_certs.harmless = true;
 	}
-	return process_v2_IKE_AUTH_request_post_cert_decode(st, md);
+
+	dbg("no certs to decode");
+	ike->sa.st_remote_certs.processed = true;
+	ike->sa.st_remote_certs.harmless = true;
+	return process_v2_IKE_AUTH_request_post_cert_decode(&ike->sa, md);
 }
 
-static stf_status process_v2_IKE_AUTH_request_ipseckey_continue(struct ike_sa *ike,
-								struct msg_digest *md,
-								bool err);
-
-static stf_status process_v2_IKE_AUTH_request_id_tail(struct ike_sa *ike, struct msg_digest *md);
-
-static stf_status process_v2_IKE_AUTH_request_post_cert_decode(struct state *ike_sa,
-							       struct msg_digest *md)
+stf_status process_v2_IKE_AUTH_request_standard_payloads(struct ike_sa *ike, struct msg_digest *md)
 {
-	struct ike_sa *ike = pexpect_ike_sa(ike_sa);
-	ikev2_log_parentSA(&ike->sa);
-
 	/* going to switch to child st. before that update parent */
 	if (!LHAS(ike->sa.hidden_variables.st_nat_traversal, NATED_HOST))
 		update_ike_endpoints(ike, md);
@@ -650,42 +638,8 @@ static stf_status process_v2_IKE_AUTH_request_post_cert_decode(struct state *ike
 		return STF_FATAL;
 	}
 
-	enum ikev2_auth_method atype = md->chain[ISAKMP_NEXT_v2AUTH]->payload.v2auth.isaa_auth_method;
-	if (IS_LIBUNBOUND && id_ipseckey_allowed(ike, atype)) {
-		dns_status ret = responder_fetch_idi_ipseckey(ike, process_v2_IKE_AUTH_request_ipseckey_continue);
-		switch (ret) {
-		case DNS_SUSPEND:
-			return STF_SUSPEND;
-		case DNS_FATAL:
-			llog_sa(RC_LOG_SERIOUS, ike, "DNS: IPSECKEY not found or usable");
-			return STF_FATAL;
-		case DNS_OK:
-			break;
-		}
-	}
-
-	return process_v2_IKE_AUTH_request_id_tail(ike, md);
-}
-
-stf_status process_v2_IKE_AUTH_request_ipseckey_continue(struct ike_sa *ike,
-							 struct msg_digest *md,
-							 bool err)
-{
-	if (err) {
-		/* already logged?! */
-		record_v2N_response(ike->sa.st_logger, ike, md,
-				    v2N_AUTHENTICATION_FAILED, NULL/*no-data*/,
-				    ENCRYPTED_PAYLOAD);
-		return STF_FATAL;
-	}
-	return process_v2_IKE_AUTH_request_id_tail(ike, md);
-}
-
-stf_status process_v2_IKE_AUTH_request_id_tail(struct ike_sa *ike, struct msg_digest *md)
-{
 	lset_t policy = ike->sa.st_connection->policy;
 	bool found_ppk = false;
-	chunk_t null_auth = EMPTY_CHUNK;
 
 	/*
 	 * The NOTIFY payloads we receive in the IKE_AUTH request are
@@ -745,6 +699,70 @@ stf_status process_v2_IKE_AUTH_request_id_tail(struct ike_sa *ike, struct msg_di
 		    ike->sa.st_ike_sent_v2n_mobike_supported ?
 		    "and sent" : "while it did not sent");
 	}
+	ike->sa.st_ike_seen_v2n_initial_contact = md->pd[PD_v2N_INITIAL_CONTACT] != NULL;
+
+	/*
+	 * If we found proper PPK ID and policy allows PPK, use that.
+	 * Otherwise use NO_PPK_AUTH
+	 */
+	if (found_ppk && LIN(POLICY_PPK_ALLOW, policy))
+		free_chunk_content(&ike->sa.st_no_ppk_auth);
+
+	if (!found_ppk && LIN(POLICY_PPK_INSIST, policy)) {
+		log_state(RC_LOG_SERIOUS, &ike->sa, "Requested PPK_ID not found and connection requires a valid PPK");
+		record_v2N_response(ike->sa.st_logger, ike, md,
+				    v2N_AUTHENTICATION_FAILED, NULL/*no data*/,
+				    ENCRYPTED_PAYLOAD);
+		return STF_FATAL;
+	}
+
+	return STF_OK;
+}
+
+static stf_status process_v2_IKE_AUTH_request_post_cert_decode(struct state *ike_sa,
+							       struct msg_digest *md)
+{
+	struct ike_sa *ike = pexpect_ike_sa(ike_sa);
+
+	stf_status s = process_v2_IKE_AUTH_request_standard_payloads(ike, md);
+	if (s != STF_OK)
+		return s;
+
+	enum ikev2_auth_method atype = md->chain[ISAKMP_NEXT_v2AUTH]->payload.v2auth.isaa_auth_method;
+	if (IS_LIBUNBOUND && id_ipseckey_allowed(ike, atype)) {
+		dns_status ret = responder_fetch_idi_ipseckey(ike, process_v2_IKE_AUTH_request_ipseckey_continue);
+		switch (ret) {
+		case DNS_SUSPEND:
+			return STF_SUSPEND;
+		case DNS_FATAL:
+			llog_sa(RC_LOG_SERIOUS, ike, "DNS: IPSECKEY not found or usable");
+			return STF_FATAL;
+		case DNS_OK:
+			break;
+		}
+	}
+
+	return process_v2_IKE_AUTH_request_id_tail(ike, md);
+}
+
+stf_status process_v2_IKE_AUTH_request_ipseckey_continue(struct ike_sa *ike,
+							 struct msg_digest *md,
+							 bool err)
+{
+	if (err) {
+		/* already logged?! */
+		record_v2N_response(ike->sa.st_logger, ike, md,
+				    v2N_AUTHENTICATION_FAILED, NULL/*no-data*/,
+				    ENCRYPTED_PAYLOAD);
+		return STF_FATAL;
+	}
+	return process_v2_IKE_AUTH_request_id_tail(ike, md);
+}
+
+stf_status process_v2_IKE_AUTH_request_id_tail(struct ike_sa *ike, struct msg_digest *md)
+{
+	chunk_t null_auth = EMPTY_CHUNK;
+
 	if (md->pd[PD_v2N_NULL_AUTH] != NULL) {
 		pb_stream pbs = md->pd[PD_v2N_NULL_AUTH]->pbs;
 		size_t len = pbs_left(&pbs);
@@ -759,34 +777,19 @@ stf_status process_v2_IKE_AUTH_request_id_tail(struct ike_sa *ike, struct msg_di
 			return STF_FATAL;
 		}
 	}
-	ike->sa.st_ike_seen_v2n_initial_contact = md->pd[PD_v2N_INITIAL_CONTACT] != NULL;
-
-	/*
-	 * If we found proper PPK ID and policy allows PPK, use that.
-	 * Otherwise use NO_PPK_AUTH
-	 */
-	if (found_ppk && LIN(POLICY_PPK_ALLOW, policy))
-		free_chunk_content(&ike->sa.st_no_ppk_auth);
-
-	if (!found_ppk && LIN(POLICY_PPK_INSIST, policy)) {
-		log_state(RC_LOG_SERIOUS, &ike->sa, "Requested PPK_ID not found and connection requires a valid PPK");
-		free_chunk_content(&null_auth);
-		record_v2N_response(ike->sa.st_logger, ike, md,
-				    v2N_AUTHENTICATION_FAILED, NULL/*no data*/,
-				    ENCRYPTED_PAYLOAD);
-		return STF_FATAL;
-	}
 
 	/* calculate hash of IDi for AUTH below */
 	struct crypt_mac idhash_in = v2_id_hash(ike, "IDi verify hash", "IDi",
-						same_pbs_in_as_shunk(&md->chain[ISAKMP_NEXT_v2IDi]->pbs),
+						pbs_in_all_as_shunk(&md->chain[ISAKMP_NEXT_v2IDi]->pbs),
 						"skey_pi", ike->sa.st_skey_pi_nss);
 
 	/* process AUTH payload */
 
-	enum keyword_authby that_authby = ike->sa.st_connection->spd.that.host->config->authby;
-
-	passert(that_authby != AUTHBY_NEVER && that_authby != AUTHBY_UNSET);
+	enum keyword_auth remote_auth = ike->sa.st_connection->remote->config->host.auth;
+	struct authby remote_authby = ike->sa.st_connection->remote->config->host.authby;
+	passert(remote_auth != AUTH_NEVER && remote_auth != AUTH_UNSET);
+	bool remote_can_authby_null = remote_authby.null;
+	bool remote_can_authby_digsig = authby_has_digsig(remote_authby);
 
 	if (!ike->sa.st_ppk_used && ike->sa.st_no_ppk_auth.ptr != NULL) {
 		/*
@@ -798,11 +801,11 @@ stf_status process_v2_IKE_AUTH_request_id_tail(struct ike_sa *ike, struct msg_di
 		pb_stream pbs_no_ppk_auth;
 		pb_stream pbs = md->chain[ISAKMP_NEXT_v2AUTH]->pbs;
 		size_t len = pbs_left(&pbs);
+		pexpect(len == ike->sa.st_no_ppk_auth.len);
 		init_pbs(&pbs_no_ppk_auth, ike->sa.st_no_ppk_auth.ptr, len, "pb_stream for verifying NO_PPK_AUTH");
 
-		diag_t d = v2_authsig_and_log(md->chain[ISAKMP_NEXT_v2AUTH]->payload.v2auth.isaa_auth_method,
-					      ike, &idhash_in, &pbs_no_ppk_auth,
-					      ike->sa.st_connection->spd.that.host->config->authby);
+		diag_t d = verify_v2AUTH_and_log(md->chain[ISAKMP_NEXT_v2AUTH]->payload.v2auth.isaa_auth_method,
+						 ike, &idhash_in, &pbs_no_ppk_auth, remote_auth);
 		if (d != NULL) {
 			llog_diag(RC_LOG_SERIOUS, ike->sa.st_logger, &d, "%s", "");
 			dbg("no PPK auth failed");
@@ -814,49 +817,46 @@ stf_status process_v2_IKE_AUTH_request_id_tail(struct ike_sa *ike, struct msg_di
 			return STF_FATAL;
 		}
 		dbg("NO_PPK_AUTH verified");
-	} else {
-		bool policy_null = LIN(POLICY_AUTH_NULL, ike->sa.st_connection->policy);
-		bool policy_rsasig = LIN(POLICY_RSASIG, ike->sa.st_connection->policy);
-
+	} else if (null_auth.ptr != NULL && remote_can_authby_null && !remote_can_authby_digsig) {
 		/*
-		 * if received NULL_AUTH in Notify payload and we only allow NULL Authentication,
-		 * proceed with verifying that payload, else verify AUTH normally
+		 * If received NULL_AUTH in Notify payload and we only
+		 * allow NULL Authentication, proceed with verifying
+		 * that payload, else verify AUTH normally.
 		 */
-		if (null_auth.ptr != NULL && policy_null && !policy_rsasig) {
-			/* making a dummy pb_stream so we could pass it to v2_check_auth */
-			pb_stream pbs_null_auth;
-			size_t len = null_auth.len;
 
-			dbg("going to try to verify NULL_AUTH from Notify payload");
-			init_pbs(&pbs_null_auth, null_auth.ptr, len, "pb_stream for verifying NULL_AUTH");
-			diag_t d = v2_authsig_and_log(IKEv2_AUTH_NULL, ike, &idhash_in,
-						      &pbs_null_auth, AUTHBY_NULL);
-			if (d != NULL) {
-				llog_diag(RC_LOG_SERIOUS, ike->sa.st_logger, &d, "%s", "");
-				dbg("NULL_auth from Notify Payload failed");
-				record_v2N_response(ike->sa.st_logger, ike, md,
-						    v2N_AUTHENTICATION_FAILED, NULL/*no data*/,
-						    ENCRYPTED_PAYLOAD);
-				free_chunk_content(&null_auth);
-				pstat_sa_failed(&ike->sa, REASON_AUTH_FAILED);
-				return STF_FATAL;
-			}
-			dbg("NULL_AUTH verified");
-		} else {
-			dbg("responder verifying AUTH payload");
-			diag_t d = v2_authsig_and_log(md->chain[ISAKMP_NEXT_v2AUTH]->payload.v2auth.isaa_auth_method,
-						      ike, &idhash_in, &md->chain[ISAKMP_NEXT_v2AUTH]->pbs,
-						      ike->sa.st_connection->spd.that.host->config->authby);
-			if (d != NULL) {
-				llog_diag(RC_LOG_SERIOUS, ike->sa.st_logger, &d, "%s", "");
-				dbg("I2 Auth Payload failed");
-				record_v2N_response(ike->sa.st_logger, ike, md,
-						    v2N_AUTHENTICATION_FAILED, NULL/*no data*/,
-						    ENCRYPTED_PAYLOAD);
-				free_chunk_content(&null_auth);
-				pstat_sa_failed(&ike->sa, REASON_AUTH_FAILED);
-				return STF_FATAL;
-			}
+		/* making a dummy pb_stream so we could pass it to v2_check_auth */
+		pb_stream pbs_null_auth;
+		size_t len = null_auth.len;
+
+		dbg("going to try to verify NULL_AUTH from Notify payload");
+		init_pbs(&pbs_null_auth, null_auth.ptr, len, "pb_stream for verifying NULL_AUTH");
+		diag_t d = verify_v2AUTH_and_log(IKEv2_AUTH_NULL, ike, &idhash_in,
+						 &pbs_null_auth, AUTH_NULL);
+		if (d != NULL) {
+			llog_diag(RC_LOG_SERIOUS, ike->sa.st_logger, &d, "%s", "");
+			dbg("NULL_auth from Notify Payload failed");
+			record_v2N_response(ike->sa.st_logger, ike, md,
+					    v2N_AUTHENTICATION_FAILED, NULL/*no data*/,
+					    ENCRYPTED_PAYLOAD);
+			free_chunk_content(&null_auth);
+			pstat_sa_failed(&ike->sa, REASON_AUTH_FAILED);
+			return STF_FATAL;
+		}
+		dbg("NULL_AUTH verified");
+	} else {
+		dbg("responder verifying AUTH payload");
+		diag_t d = verify_v2AUTH_and_log(md->chain[ISAKMP_NEXT_v2AUTH]->payload.v2auth.isaa_auth_method,
+						 ike, &idhash_in, &md->chain[ISAKMP_NEXT_v2AUTH]->pbs,
+						 remote_auth);
+		if (d != NULL) {
+			llog_diag(RC_LOG_SERIOUS, ike->sa.st_logger, &d, "%s", "");
+			dbg("I2 Auth Payload failed");
+			record_v2N_response(ike->sa.st_logger, ike, md,
+					    v2N_AUTHENTICATION_FAILED, NULL/*no data*/,
+					    ENCRYPTED_PAYLOAD);
+			free_chunk_content(&null_auth);
+			pstat_sa_failed(&ike->sa, REASON_AUTH_FAILED);
+			return STF_FATAL;
 		}
 	}
 
@@ -873,7 +873,7 @@ stf_status process_v2_IKE_AUTH_request_id_tail(struct ike_sa *ike, struct msg_di
 	 */
 	if (ike->sa.st_connection->policy & POLICY_IKEV2_PAM_AUTHORIZE) {
 		id_buf thatidb;
-		const char *thatid = str_id(&ike->sa.st_connection->spd.that.id, &thatidb);
+		const char *thatid = str_id(&ike->sa.st_connection->remote->host.id, &thatidb);
 		llog_sa(RC_LOG, ike,
 			"IKEv2: [XAUTH]PAM method requested to authorize '%s'",
 			thatid);
@@ -890,23 +890,27 @@ stf_status process_v2_IKE_AUTH_request_id_tail(struct ike_sa *ike, struct msg_di
 
 static v2_auth_signature_cb process_v2_IKE_AUTH_request_auth_signature_continue; /* type check */
 
-static stf_status process_v2_IKE_AUTH_request_tail(struct state *ike_st,
-							  struct msg_digest *md,
-							  bool pam_status)
+static stf_status submit_v2_IKE_AUTH_response_signature(struct ike_sa *ike, struct msg_digest *md,
+							const struct v2_id_payload *id_payload,
+							const struct hash_desc *hash_algo,
+							const struct pubkey_signer *signer,
+							v2_auth_signature_cb *cb)
 {
-	struct ike_sa *ike = pexpect_ike_sa(ike_st);
-	struct connection *const c = ike->sa.st_connection;
-
-	if (!pam_status) {
-		/*
-		 * TBD: send this notification encrypted because the
-		 * AUTH payload succeed
-		 */
+	struct crypt_mac hash_to_sign = v2_calculate_sighash(ike, &id_payload->mac, hash_algo,
+							     LOCAL_PERSPECTIVE);
+	if (!submit_v2_auth_signature(ike, &hash_to_sign, hash_algo, signer, cb)) {
+		dbg("submit_v2_auth_signature() died, fatal");
 		record_v2N_response(ike->sa.st_logger, ike, md,
 				    v2N_AUTHENTICATION_FAILED, NULL/*no data*/,
 				    ENCRYPTED_PAYLOAD);
 		return STF_FATAL;
 	}
+	return STF_SUSPEND;
+}
+
+stf_status generate_v2_responder_auth(struct ike_sa *ike, struct msg_digest *md, v2_auth_signature_cb auth_cb)
+{
+	struct connection *const c = ike->sa.st_connection;
 
 	/*
 	 * Construct the IDr payload and store it in state so that it
@@ -933,70 +937,132 @@ static stf_status process_v2_IKE_AUTH_request_tail(struct state *ike_st,
 	ike->sa.st_v2_id_payload.mac = v2_hash_id_payload("IDr", ike, "st_skey_pr_nss",
 							  ike->sa.st_skey_pr_nss);
 
+	enum keyword_auth authby = local_v2_auth(ike);
+	enum ikev2_auth_method auth_method = local_v2AUTH_method(ike, authby);
+	switch (auth_method) {
+
+	case IKEv2_AUTH_RSA:
+		return submit_v2_IKE_AUTH_response_signature(ike, md,
+							     &ike->sa.st_v2_id_payload,
+							     &ike_alg_hash_sha1,
+							     &pubkey_signer_pkcs1_1_5_rsa,
+							     auth_cb);
+
+	case IKEv2_AUTH_ECDSA_SHA2_256_P256:
+		return submit_v2_IKE_AUTH_response_signature(ike, md,
+							    &ike->sa.st_v2_id_payload,
+							    &ike_alg_hash_sha2_256,
+							    &pubkey_signer_ecdsa/*_p256*/,
+							    auth_cb);
+	case IKEv2_AUTH_ECDSA_SHA2_384_P384:
+		return submit_v2_IKE_AUTH_response_signature(ike, md,
+							    &ike->sa.st_v2_id_payload,
+							    &ike_alg_hash_sha2_384,
+							    &pubkey_signer_ecdsa/*_p384*/,
+							    auth_cb);
+	case IKEv2_AUTH_ECDSA_SHA2_512_P521:
+		return submit_v2_IKE_AUTH_response_signature(ike, md,
+							    &ike->sa.st_v2_id_payload,
+							    &ike_alg_hash_sha2_512,
+							    &pubkey_signer_ecdsa/*_p521*/,
+							    auth_cb);
+
+	case IKEv2_AUTH_DIGSIG:
 	{
-		enum keyword_authby authby = v2_auth_by(ike);
-		enum ikev2_auth_method auth_method = v2_auth_method(ike, authby);
-		switch (auth_method) {
-		case IKEv2_AUTH_RSA:
-		{
-			const struct hash_desc *hash_algo = &ike_alg_hash_sha1;
-			struct crypt_mac hash_to_sign =
-				v2_calculate_sighash(ike, &ike->sa.st_v2_id_payload.mac,
-						     hash_algo, LOCAL_PERSPECTIVE);
-			ike->sa.st_v2_ike_intermediate_used = false;
-			if (!submit_v2_auth_signature(ike, &hash_to_sign, hash_algo,
-						      authby, auth_method,
-						      process_v2_IKE_AUTH_request_auth_signature_continue)) {
-				dbg("submit_v2_auth_signature() died, fatal");
-				record_v2N_response(ike->sa.st_logger, ike, md,
-						    v2N_AUTHENTICATION_FAILED, NULL/*no data*/,
-						    ENCRYPTED_PAYLOAD);
-				return STF_FATAL;
-			}
-			return STF_SUSPEND;
+		/*
+		 * Prefer the HASH and SIGNER algorithms saved when
+		 * authenticating the initiator (assuming the
+		 * initiator was authenticated using DIGSIG).
+		 *
+		 * For HASH, both ends negotiated acceptable hash
+		 * algorithms during IKE_SA_INIT.  For SIGNER, the
+		 * algorithm also needs to be consistent with local
+		 * AUTHBY.
+		 *
+		 * Save the decision so it is available when emitting
+		 * the computed hash.
+		 */
+		dbg("digsig: selecting hash and signer");
+		const char *hash_story;
+		if (ike->sa.st_v2_digsig.hash == NULL) {
+			ike->sa.st_v2_digsig.hash = v2_auth_negotiated_signature_hash(ike);
+			hash_story = "from policy";
+		} else {
+			hash_story = "saved earlier";
 		}
-		case IKEv2_AUTH_DIGSIG:
-		{
-			const struct hash_desc *hash_algo = v2_auth_negotiated_signature_hash(ike);
-			if (hash_algo == NULL) {
-				record_v2N_response(ike->sa.st_logger, ike, md,
-						    v2N_AUTHENTICATION_FAILED, NULL/*no data*/,
-						    ENCRYPTED_PAYLOAD);
-				return STF_FATAL;
-			}
-			struct crypt_mac hash_to_sign =
-				v2_calculate_sighash(ike, &ike->sa.st_v2_id_payload.mac,
-						     hash_algo, LOCAL_PERSPECTIVE);
-			ike->sa.st_v2_ike_intermediate_used = false;
-			if (!submit_v2_auth_signature(ike, &hash_to_sign, hash_algo,
-						      authby, auth_method,
-						      process_v2_IKE_AUTH_request_auth_signature_continue)) {
-				dbg("submit_v2_auth_signature() died, fatal");
-				record_v2N_response(ike->sa.st_logger, ike, md,
-						    v2N_AUTHENTICATION_FAILED, NULL/*no data*/,
-						    ENCRYPTED_PAYLOAD);
-				return STF_FATAL;
-			}
-			return STF_SUSPEND;
-		}
-		case IKEv2_AUTH_PSK:
-		case IKEv2_AUTH_NULL:
-		{
-			struct hash_signature sig = { .len = 0, };
-			return process_v2_IKE_AUTH_request_auth_signature_continue(ike, md, &sig);
-		}
-		default:
-			log_state(RC_LOG, &ike->sa,
-				  "authentication method %s not supported",
-				  enum_name(&ikev2_auth_names, auth_method));
+		if (ike->sa.st_v2_digsig.hash == NULL) {
+			record_v2N_response(ike->sa.st_logger, ike, md,
+					    v2N_AUTHENTICATION_FAILED, NULL/*no data*/,
+					    ENCRYPTED_PAYLOAD);
 			return STF_FATAL;
 		}
+		dbg("digsig:   using hash %s %s",
+		    ike->sa.st_v2_digsig.hash->common.fqn,
+		    hash_story);
+		const char *signer_story;
+		switch (authby) {
+		case AUTH_RSASIG:
+			if (ike->sa.st_v2_digsig.signer == NULL ||
+			    ike->sa.st_v2_digsig.signer->type != &pubkey_type_rsa) {
+				ike->sa.st_v2_digsig.signer = &pubkey_signer_rsassa_pss;
+				signer_story = "from policy";
+			} else {
+				signer_story = "saved earlier";
+			}
+			break;
+		case AUTH_ECDSA:
+			/* no choice */
+			signer_story = "hardwired";
+			ike->sa.st_v2_digsig.signer = &pubkey_signer_ecdsa;
+			break;
+		default:
+			bad_case(authby);
+		}
+		dbg("digsig:   using %s signer %s",
+		    ike->sa.st_v2_digsig.signer->name, signer_story);
+
+		return submit_v2_IKE_AUTH_response_signature(ike, md,
+							     &ike->sa.st_v2_id_payload,
+							     ike->sa.st_v2_digsig.hash,
+							     ike->sa.st_v2_digsig.signer, auth_cb);
+	}
+
+	case IKEv2_AUTH_PSK:
+	case IKEv2_AUTH_NULL:
+		return auth_cb(ike, md, NULL/*auth_sig*/);
+
+	default:
+	{
+		enum_buf eb;
+		llog_sa(RC_LOG, ike,
+			"authentication method %s not supported",
+			str_enum(&ikev2_auth_method_names, auth_method, &eb));
+		return STF_FATAL;
+	}
 	}
 }
 
-stf_status process_v2_IKE_AUTH_request_auth_signature_continue(struct ike_sa *ike,
-							       struct msg_digest *md,
-							       const struct hash_signature *auth_sig)
+static stf_status process_v2_IKE_AUTH_request_tail(struct state *ike_st,
+							  struct msg_digest *md,
+							  bool pam_status)
+{
+	struct ike_sa *ike = pexpect_ike_sa(ike_st);
+
+	if (!pam_status) {
+		/*
+		 * TBD: send this notification encrypted because the
+		 * AUTH payload succeed
+		 */
+		record_v2N_response(ike->sa.st_logger, ike, md,
+				    v2N_AUTHENTICATION_FAILED, NULL/*no data*/,
+				    ENCRYPTED_PAYLOAD);
+		return STF_FATAL;
+	}
+
+	return generate_v2_responder_auth(ike, md, process_v2_IKE_AUTH_request_auth_signature_continue);
+}
+
+bool v2_ike_sa_auth_responder_establish(struct ike_sa *ike)
 {
 	struct connection *c = ike->sa.st_connection;
 
@@ -1021,10 +1087,12 @@ stf_status process_v2_IKE_AUTH_request_auth_signature_continue(struct ike_sa *ik
 		 *
 		 * CREATE_CHILD_SA children should also be cleaned up.
 		 */
-		if (c->local->host.xauth.server && LIN(POLICY_PSK, c->policy)) {
+		if (c->local->config->host.xauth.server &&
+		    c->remote->config->host.authby.psk) {
 			/*
-			 * If we are a server and use PSK, all clients
-			 * use the same group ID.
+			 * If we are a server and expect remote
+			 * clients to authenticate using PSK, then all
+			 * clients use the same group ID.
 			 *
 			 * Note that "xauth_server" also refers to
 			 * IKEv2 CP
@@ -1036,7 +1104,7 @@ stf_status process_v2_IKE_AUTH_request_auth_signature_continue(struct ike_sa *ik
 			struct state *old_p2 = state_by_serialno(c->newest_ipsec_sa);
 			struct connection *d = old_p2 == NULL ? NULL : old_p2->st_connection;
 
-			if (c == d && same_id(&c->spd.that.id, &d->spd.that.id)) {
+			if (c == d && same_id(&c->remote->host.id, &d->remote->host.id)) {
 				dbg("Initial Contact received, deleting old state #%lu from connection '%s' due to new IKE SA #%lu",
 				    c->newest_ipsec_sa, c->name, ike->sa.st_serialno);
 				old_p2->st_send_delete = DONT_SEND_DELETE;
@@ -1055,7 +1123,7 @@ stf_status process_v2_IKE_AUTH_request_auth_signature_continue(struct ike_sa *ik
 
 	/* send response */
 	if (LIN(POLICY_MOBIKE, c->policy) && ike->sa.st_ike_seen_v2n_mobike_supported) {
-		if (c->spd.that.host->config->type == KH_ANY) {
+		if (c->spd.that.config->host.type == KH_ANY) {
 			/* only allow %any connection to mobike */
 			ike->sa.st_ike_sent_v2n_mobike_supported = true;
 		} else {
@@ -1070,7 +1138,7 @@ stf_status process_v2_IKE_AUTH_request_auth_signature_continue(struct ike_sa *ik
 	    (LIN(POLICY_SEND_REDIRECT_ALWAYS, c->policy) ||
 	     (!LIN(POLICY_SEND_REDIRECT_NEVER, c->policy) &&
 	      require_ddos_cookies()))) {
-		if (c->redirect_to == NULL) {
+		if (c->config->redirect.to == NULL) {
 			log_state(RC_LOG_SERIOUS, &ike->sa,
 				  "redirect-to is not specified, can't redirect requests");
 		} else {
@@ -1078,43 +1146,54 @@ stf_status process_v2_IKE_AUTH_request_auth_signature_continue(struct ike_sa *ik
 		}
 	}
 
-	/* make sure HDR is at start of a clean buffer */
-	struct pbs_out reply_stream = open_pbs_out("reply packet",
-						   reply_buffer, sizeof(reply_buffer),
-						   ike->sa.st_logger);
+	if (c->config->sec_label.len > 0) {
+		pexpect(c->kind == CK_TEMPLATE);
+		pexpect(c->spd.this.sec_label.len == 0);
+		if (!install_sec_label_connection_policies(c, ike->sa.st_logger)) {
+			return STF_FATAL;
+		}
+	}
+
+	return send_redirect;
+}
+
+static stf_status process_v2_IKE_AUTH_request_auth_signature_continue(struct ike_sa *ike,
+								      struct msg_digest *md,
+								      const struct hash_signature *auth_sig)
+{
+	struct connection *c = ike->sa.st_connection;
+	bool send_redirect = v2_ike_sa_auth_responder_establish(ike);
 
 	/* HDR out */
 
-	struct pbs_out rbody = open_v2_message(&reply_stream, ike,
-					       md /* response */,
-					       ISAKMP_v2_IKE_AUTH);
+	struct v2_message response;
+	if (!open_v2_message("IKE_AUTH response",
+			     ike, ike->sa.st_logger, md/*response*/,
+			     ISAKMP_v2_IKE_AUTH,
+			     reply_buffer, sizeof(reply_buffer),
+			     &response, ENCRYPTED_PAYLOAD)) {
+		return STF_INTERNAL_ERROR;
+	}
 
 	/* decide to send CERT payload before we generate IDr */
 	bool send_cert = ikev2_send_cert_decision(ike);
 
-	/* insert an Encryption payload header */
-
-	struct v2SK_payload sk = open_v2SK_payload(ike->sa.st_logger, &rbody, ike);
-	if (!pbs_ok(&sk.pbs)) {
-		return STF_INTERNAL_ERROR;
-	}
-
 	if (impair.add_unknown_v2_payload_to_sk == ISAKMP_v2_IKE_AUTH) {
 		if (!emit_v2UNKNOWN("SK reply",
 				    impair.add_unknown_v2_payload_to_sk,
-				    &sk.pbs)) {
+				    response.pbs)) {
 			return STF_INTERNAL_ERROR;
 		}
 	}
 
 	/* send any NOTIFY payloads */
 	if (ike->sa.st_ike_sent_v2n_mobike_supported) {
-		if (!emit_v2N(v2N_MOBIKE_SUPPORTED, &sk.pbs))
+		if (!emit_v2N(v2N_MOBIKE_SUPPORTED, response.pbs))
 			return STF_INTERNAL_ERROR;
 	}
 
 	if (ike->sa.st_ppk_used) {
-		if (!emit_v2N(v2N_PPK_IDENTITY, &sk.pbs))
+		if (!emit_v2N(v2N_PPK_IDENTITY, response.pbs))
 			return STF_INTERNAL_ERROR;
 	}
 
@@ -1131,7 +1210,7 @@ stf_status process_v2_IKE_AUTH_request_auth_signature_continue(struct ike_sa *ik
 	 * message with a DELETE payload.
 	 */
 	if (send_redirect) {
-		if (!emit_redirect_notification(shunk1(c->redirect_to), &sk.pbs))
+		if (!emit_redirect_notification(shunk1(c->config->redirect.to), response.pbs))
 			return STF_INTERNAL_ERROR;
 		ike->sa.st_sent_redirect = true;	/* mark that we have sent REDIRECT in IKE_AUTH */
 	}
@@ -1140,7 +1219,7 @@ stf_status process_v2_IKE_AUTH_request_auth_signature_continue(struct ike_sa *ik
 	{
 		pb_stream r_id_pbs;
 		if (!out_struct(&ike->sa.st_v2_id_payload.header,
-				&ikev2_id_r_desc, &sk.pbs, &r_id_pbs) ||
+				&ikev2_id_r_desc, response.pbs, &r_id_pbs) ||
 		    !out_hunk(ike->sa.st_v2_id_payload.data,
 				  &r_id_pbs, "my identity"))
 			return STF_INTERNAL_ERROR;
@@ -1154,25 +1233,17 @@ stf_status process_v2_IKE_AUTH_request_auth_signature_continue(struct ike_sa *ik
 	 * but ultimately should go into the CERT decision
 	 */
 	if (send_cert) {
-		stf_status certstat = ikev2_send_cert(ike->sa.st_connection, &sk.pbs);
+		stf_status certstat = emit_v2CERT(ike->sa.st_connection, response.pbs);
 		if (certstat != STF_OK)
 			return certstat;
 	}
 
 	/* now send AUTH payload */
 
-	if (!emit_v2_auth(ike, auth_sig, &ike->sa.st_v2_id_payload.mac, &sk.pbs)) {
+	if (!emit_local_v2AUTH(ike, auth_sig, &ike->sa.st_v2_id_payload.mac, response.pbs)) {
 		return STF_INTERNAL_ERROR;
 	}
-	ike->sa.st_v2_ike_intermediate_used = false;
-
-	if (c->config->sec_label.len > 0) {
-		pexpect(c->kind == CK_TEMPLATE);
-		pexpect(c->spd.this.sec_label.len == 0);
-		if (!install_sec_label_connection_policies(c, ike->sa.st_logger)) {
-			return STF_FATAL;
-		}
-	}
+	ike->sa.st_v2_ike_intermediate.used = false;
 
 	/*
 	 * Try to build a child.
@@ -1183,33 +1254,22 @@ stf_status process_v2_IKE_AUTH_request_auth_signature_continue(struct ike_sa *ik
 	if (send_redirect) {
 		dbg("skipping child; redirect response");
 	} else {
-		v2_notification_t cn = process_v2_IKE_AUTH_request_child_sa_payloads(ike, md, &sk.pbs);
+		v2_notification_t cn = process_v2_IKE_AUTH_request_child_sa_payloads(ike, md, response.pbs);
 		if (v2_notification_fatal(cn)) {
 			record_v2N_response(ike->sa.st_logger, ike, md,
 					    cn, NULL/*no-data*/,
 					    ENCRYPTED_PAYLOAD);
 			return STF_FATAL;
 		} else if (cn != v2N_NOTHING_WRONG) {
-			emit_v2N(cn, &sk.pbs);
+			emit_v2N(cn, response.pbs);
 		}
 	}
 
-	if (!close_v2SK_payload(&sk)) {
+	if (!close_and_record_v2_message(&response)) {
 		return STF_INTERNAL_ERROR;
 	}
-	close_output_pbs(&rbody);
-	close_output_pbs(&reply_stream);
 
-	/*
-	 * For AUTH exchange, store the message in the IKE SA.
-	 * The attempt to create the CHILD SA could have
-	 * failed.
-	 */
-	stf_status status = record_v2SK_message(&reply_stream, &sk,
-						"replying to IKE_AUTH request",
-						MESSAGE_RESPONSE);
-
-	return status;
+	return STF_OK;
 }
 
 /* STATE_V2_PARENT_I2: R2 --> I3
@@ -1234,9 +1294,9 @@ stf_status process_v2_IKE_AUTH_response(struct ike_sa *ike, struct child_sa *unu
 	 */
 	struct payload_digest *cert_payloads = md->chain[ISAKMP_NEXT_v2CERT];
 	if (cert_payloads != NULL) {
-		submit_cert_decode(ike, &ike->sa, md, cert_payloads,
-				   process_v2_IKE_AUTH_response_post_cert_decode,
-				   "initiator decoding certificates");
+		submit_v2_cert_decode(ike, md, cert_payloads,
+				      process_v2_IKE_AUTH_response_post_cert_decode,
+				      "initiator decoding certificates");
 		return STF_SUSPEND;
 	} else {
 		dbg("no certs to decode");
@@ -1261,13 +1321,13 @@ static stf_status process_v2_IKE_AUTH_response_post_cert_decode(struct state *ik
 		 * IKE_AUTH was okay, and then send an INFORMATIONAL
 		 * DELETE IKE SA but we have not implemented that yet.
 		 */
-		return STF_V2_DELETE_IKE_AUTH_INITIATOR;
+		return STF_V2_INITIATOR_DELETE_IKE_FAMILY;
 	}
 
 	struct connection *c = ike->sa.st_connection;
-	enum keyword_authby that_authby = c->spd.that.host->config->authby;
+	enum keyword_auth that_authby = c->remote->config->host.auth;
 
-	passert(that_authby != AUTHBY_NEVER && that_authby != AUTHBY_UNSET);
+	passert(that_authby != AUTH_NEVER && that_authby != AUTH_UNSET);
 
 	if (md->pd[PD_v2N_PPK_IDENTITY] != NULL) {
 		if (!LIN(POLICY_PPK_ALLOW, c->policy)) {
@@ -1308,14 +1368,14 @@ static stf_status process_v2_IKE_AUTH_response_post_cert_decode(struct state *ik
 	}
 
 	struct crypt_mac idhash_in = v2_id_hash(ike, "idhash auth R2", "IDr",
-						same_pbs_in_as_shunk(&md->chain[ISAKMP_NEXT_v2IDr]->pbs),
+						pbs_in_all_as_shunk(&md->chain[ISAKMP_NEXT_v2IDr]->pbs),
 						"skey_pr", ike->sa.st_skey_pr_nss);
 
 	/* process AUTH payload */
 
 	dbg("initiator verifying AUTH payload");
-	d = v2_authsig_and_log(md->chain[ISAKMP_NEXT_v2AUTH]->payload.v2auth.isaa_auth_method,
-			       ike, &idhash_in, &md->chain[ISAKMP_NEXT_v2AUTH]->pbs, that_authby);
+	d = verify_v2AUTH_and_log(md->chain[ISAKMP_NEXT_v2AUTH]->payload.v2auth.isaa_auth_method,
+				  ike, &idhash_in, &md->chain[ISAKMP_NEXT_v2AUTH]->pbs, that_authby);
 	if (d != NULL) {
 		llog_diag(RC_LOG_SERIOUS, ike->sa.st_logger, &d, "%s", "");
 		pstat_sa_failed(&ike->sa, REASON_AUTH_FAILED);
@@ -1325,7 +1385,7 @@ static stf_status process_v2_IKE_AUTH_response_post_cert_decode(struct state *ik
 		 * IKE_AUTH was okay, and then send an INFORMATIONAL
 		 * DELETE IKE SA but we have not implemented that yet.
 		 */
-		return STF_V2_DELETE_IKE_AUTH_INITIATOR;
+		return STF_V2_INITIATOR_DELETE_IKE_FAMILY;
 	}
 
 	/*
@@ -1336,7 +1396,7 @@ static stf_status process_v2_IKE_AUTH_response_post_cert_decode(struct state *ik
 	 */
 	passert(ike->sa.st_v2_transition->timeout_event == EVENT_SA_REPLACE);
 	passert(ike->sa.st_v2_transition->next_state == STATE_V2_ESTABLISHED_IKE_SA);
-	change_state(&ike->sa, ike->sa.st_v2_transition->next_state);
+	change_v2_state(&ike->sa);
 	v2_ike_sa_established(ike);
 
 	/*
@@ -1410,8 +1470,8 @@ static stf_status process_v2_IKE_AUTH_response_post_cert_decode(struct state *ik
 		 * v2N_NOTHING_WRONG.  After all, problem solved.
 		 */
 		llog_sa(RC_LOG_SERIOUS, ike, "IKE SA established but initiator rejected Child SA response");
-		struct child_sa *larval_child = ike->sa.st_v2_larval_initiator_sa;
-		ike->sa.st_v2_larval_initiator_sa = NULL;
+		struct child_sa *larval_child = ike->sa.st_v2_msgid_windows.initiator.wip_sa;
+		ike->sa.st_v2_msgid_windows.initiator.wip_sa = NULL;
 		passert(larval_child != NULL);
 		/*
 		 * Needed to un-plug the pending queue.  Without this
@@ -1458,7 +1518,7 @@ stf_status process_v2_IKE_AUTH_failure_response(struct ike_sa *ike,
 						struct child_sa *unused_child UNUSED,
 						struct msg_digest *md)
 {
-	struct child_sa *child = ike->sa.st_v2_larval_initiator_sa;
+	struct child_sa *child = ike->sa.st_v2_msgid_windows.initiator.wip_sa;
 
 	/*
 	 * Mark IKE SA as failing.

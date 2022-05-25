@@ -500,6 +500,30 @@
 #define ICMP_NEIGHBOR_DISCOVERY 34816
 #define ICMP_NEIGHBOR_SOLICITATION 34560
 
+/* RFC3748, section 4: EAP Code */
+enum eap_code {
+	EAP_CODE_REQUEST = 1,
+	EAP_CODE_RESPONSE,
+	EAP_CODE_SUCCESS,
+	EAP_CODE_FAILURE,
+};
+
+/* EAP Type */
+enum eap_type {
+	EAP_TYPE_TLS = 13, /* RFC5216 EAP-TLS */
+};
+
+/* RFC5216, section 3.1: EAP-TLS flags */
+enum {
+	EAPTLS_FLAGS_START_IX = 5,
+	EAPTLS_FLAGS_MORE_IX = 6,
+	EAPTLS_FLAGS_LENGTH_IX = 7,
+};
+#define EAPTLS_FLAGS_START	(1<<EAPTLS_FLAGS_START_IX)
+#define EAPTLS_FLAGS_MORE	(1<<EAPTLS_FLAGS_MORE_IX)
+#define EAPTLS_FLAGS_LENGTH	(1<<EAPTLS_FLAGS_LENGTH_IX)
+extern const struct enum_names eaptls_flag_names;
+
 /* Version numbers - IKEv1 */
 #define ISAKMP_MAJOR_VERSION 0x1
 #define ISAKMP_MINOR_VERSION 0x0
@@ -832,15 +856,6 @@ enum isakmp_header_flags {
 #define ISAKMP_FLAGS_RESERVED_BIT7 (1<<ISAKMP_FLAGS_RESERVED_BIT7_IX)
 extern const struct enum_names isakmp_flag_names;
 
-/* IKEv2 header field sizes and offsets from the start of the header */
-#define ADJ_LENGTH_SIZE 4
-#define ADJ_LENGTH_OFFSET 24
-#define EXCH_TYPE_OFFSET 18
-
-/* SK payload header field sizes */
-#define SK_HEADER_SIZE 4
-#define ADJ_PAYLOAD_LENGTH_SIZE 2
-
 /*
  * Situation definition for IPsec DOI.
  */
@@ -996,27 +1011,27 @@ enum ikev2_trans_type_prf {
 };
 
 enum ikev2_trans_type_integ {
-	IKEv2_AUTH_NONE = 0, /* RFC4306 */
-	IKEv2_AUTH_HMAC_MD5_96 = 1, /* RFC2403 */
-	IKEv2_AUTH_HMAC_SHA1_96 = 2, /* RFC2404 */
-	IKEv2_AUTH_DES_MAC = 3, /* RFC4306 */
-	IKEv2_AUTH_KPDK_MD5 = 4, /* RFC1826 */
-	IKEv2_AUTH_AES_XCBC_96 = 5, /* RFC3566 */
-	IKEv2_AUTH_HMAC_MD5_128 = 6, /* RFC4595 */
-	IKEv2_AUTH_HMAC_SHA1_160 = 7, /* RFC4595 */
-	IKEv2_AUTH_AES_CMAC_96 = 8, /* RFC4494 */
-	IKEv2_AUTH_AES_128_GMAC = 9, /* RFC4543 */
-	IKEv2_AUTH_AES_192_GMAC = 10, /* RFC4543 */
-	IKEv2_AUTH_AES_256_GMAC = 11, /* RFC4543 */
-	IKEv2_AUTH_HMAC_SHA2_256_128 = 12, /* RFC4595 */
-	IKEv2_AUTH_HMAC_SHA2_384_192 = 13, /* RFC4306 */
-	IKEv2_AUTH_HMAC_SHA2_512_256 = 14, /* RFC4306 */
+	IKEv2_INTEG_NONE = 0, /* RFC4306 */
+	IKEv2_INTEG_HMAC_MD5_96 = 1, /* RFC2403 */
+	IKEv2_INTEG_HMAC_SHA1_96 = 2, /* RFC2404 */
+	IKEv2_INTEG_DES_MAC = 3, /* RFC4306 */
+	IKEv2_INTEG_KPDK_MD5 = 4, /* RFC1826 */
+	IKEv2_INTEG_AES_XCBC_96 = 5, /* RFC3566 */
+	IKEv2_INTEG_HMAC_MD5_128 = 6, /* RFC4595 */
+	IKEv2_INTEG_HMAC_SHA1_160 = 7, /* RFC4595 */
+	IKEv2_INTEG_AES_CMAC_96 = 8, /* RFC4494 */
+	IKEv2_INTEG_AES_128_GMAC = 9, /* RFC4543 */
+	IKEv2_INTEG_AES_192_GMAC = 10, /* RFC4543 */
+	IKEv2_INTEG_AES_256_GMAC = 11, /* RFC4543 */
+	IKEv2_INTEG_HMAC_SHA2_256_128 = 12, /* RFC4595 */
+	IKEv2_INTEG_HMAC_SHA2_384_192 = 13, /* RFC4306 */
+	IKEv2_INTEG_HMAC_SHA2_512_256 = 14, /* RFC4306 */
 
-	IKEv2_AUTH_PSTATS_ROOF,
+	IKEv2_INTEG_PSTATS_ROOF,
 
 	/* 15 - 1023 Reserved to IANA RFC4306 */
 	/* 1024 - 65535 Private Use RFC4306 */
-	IKEv2_AUTH_INVALID = 65536
+	IKEv2_INTEG_INVALID = 65536
 };
 
 enum ikev2_trans_type_esn {
@@ -1351,23 +1366,22 @@ enum ikev2_cp_type {
 };
 
 /*
- * extern enum_names ikev2_auth_names;
  * https://www.iana.nl/assignments/ikev2-parameters/ikev2-parameters.xhtml
  * IKEv2 Authentication Method
  */
 
 enum ikev2_auth_method {
 	IKEv2_AUTH_RESERVED = 0,
-	IKEv2_AUTH_RSA = 1,
-	IKEv2_AUTH_PSK = 2,
-	IKEv2_AUTH_DSA = 3,
+	IKEv2_AUTH_RSA = 1, /* RSA_DIGITAL_SIGNATURE */
+	IKEv2_AUTH_PSK = 2, /* SHARED_KEY_MAC */
+	IKEv2_AUTH_DSS_DIGITAL_SIGNATURE = 3,
 	/* 4 - 8 unassigned */
-	IKEv2_AUTH_P256 = 9, /* RFC 4754 */
-	IKEv2_AUTH_P384 = 10, /* RFC 4754 */
-	IKEv2_AUTH_P521 = 11, /* RFC 4754 */
-	IKEv2_AUTH_GSPM = 12, /* RFC 6467 */
-	IKEv2_AUTH_NULL = 13, /* draft-ietf-ipsecme-ikev2-null-auth */
-	IKEv2_AUTH_DIGSIG = 14, /* RFC 7427 */
+	IKEv2_AUTH_ECDSA_SHA2_256_P256 = 9, /* RFC 4754 */
+	IKEv2_AUTH_ECDSA_SHA2_384_P384 = 10, /* RFC 4754 */
+	IKEv2_AUTH_ECDSA_SHA2_512_P521 = 11, /* RFC 4754 */
+	IKEv2_AUTH_GENERIC_SECURE_PASSWORD_AUTHENTICATION_METHOD = 12, /* RFC 6467 */
+	IKEv2_AUTH_NULL = 13, /* NULL_AUTHENTICATION draft-ietf-ipsecme-ikev2-null-auth */
+	IKEv2_AUTH_DIGSIG = 14, /* DIGITAL_SIGNATURE RFC 7427 */
 	/* 15 - 200 unassigned */
 	/* 201 - 255 private use */
 };
@@ -1441,37 +1455,37 @@ enum ike_trans_type_dh {
  * extern enum_names ipsec_notification_names;
  */
 typedef enum {
-	NOTHING_WRONG = 0, /* Unofficial! Must be zero to match default C initial value. */
-	INVALID_PAYLOAD_TYPE = 1,
-	DOI_NOT_SUPPORTED = 2,
-	SITUATION_NOT_SUPPORTED = 3,
-	INVALID_COOKIE = 4,
-	INVALID_MAJOR_VERSION = 5,
-	INVALID_MINOR_VERSION = 6,
-	INVALID_EXCHANGE_TYPE = 7,
-	INVALID_FLAGS = 8,
-	INVALID_MESSAGE_ID = 9,
-	INVALID_PROTOCOL_ID = 10,
-	INVALID_SPI = 11,
-	INVALID_TRANSFORM_ID = 12,
-	ATTRIBUTES_NOT_SUPPORTED = 13,
-	NO_PROPOSAL_CHOSEN = 14,
-	BAD_PROPOSAL_SYNTAX = 15,
-	PAYLOAD_MALFORMED = 16,
-	INVALID_KEY_INFORMATION = 17,
-	INVALID_ID_INFORMATION = 18,
-	INVALID_CERT_ENCODING = 19,
-	INVALID_CERTIFICATE = 20,
-	CERT_TYPE_UNSUPPORTED = 21,
-	INVALID_CERT_AUTHORITY = 22,
-	INVALID_HASH_INFORMATION = 23,
-	AUTHENTICATION_FAILED = 24,
-	INVALID_SIGNATURE = 25,
-	ADDRESS_NOTIFICATION = 26,
-	NOTIFY_SA_LIFETIME = 27,
-	CERTIFICATE_UNAVAILABLE = 28,
-	UNSUPPORTED_EXCHANGE_TYPE = 29,
-	UNEQUAL_PAYLOAD_LENGTHS = 30,
+	v1N_NOTHING_WRONG = 0, /* Unofficial! Must be zero to match default C initial value. */
+	v1N_INVALID_PAYLOAD_TYPE = 1,
+	v1N_DOI_NOT_SUPPORTED = 2,
+	v1N_SITUATION_NOT_SUPPORTED = 3,
+	v1N_INVALID_COOKIE = 4,
+	v1N_INVALID_MAJOR_VERSION = 5,
+	v1N_INVALID_MINOR_VERSION = 6,
+	v1N_INVALID_EXCHANGE_TYPE = 7,
+	v1N_INVALID_FLAGS = 8,
+	v1N_INVALID_MESSAGE_ID = 9,
+	v1N_INVALID_PROTOCOL_ID = 10,
+	v1N_INVALID_SPI = 11,
+	v1N_INVALID_TRANSFORM_ID = 12,
+	v1N_ATTRIBUTES_NOT_SUPPORTED = 13,
+	v1N_NO_PROPOSAL_CHOSEN = 14,
+	v1N_BAD_PROPOSAL_SYNTAX = 15,
+	v1N_PAYLOAD_MALFORMED = 16,
+	v1N_INVALID_KEY_INFORMATION = 17,
+	v1N_INVALID_ID_INFORMATION = 18,
+	v1N_INVALID_CERT_ENCODING = 19,
+	v1N_INVALID_CERTIFICATE = 20,
+	v1N_CERT_TYPE_UNSUPPORTED = 21,
+	v1N_INVALID_CERT_AUTHORITY = 22,
+	v1N_INVALID_HASH_INFORMATION = 23,
+	v1N_AUTHENTICATION_FAILED = 24,
+	v1N_INVALID_SIGNATURE = 25,
+	v1N_ADDRESS_NOTIFICATION = 26,
+	v1N_NOTIFY_SA_LIFETIME = 27,
+	v1N_CERTIFICATE_UNAVAILABLE = 28,
+	v1N_UNSUPPORTED_EXCHANGE_TYPE = 29,
+	v1N_UNEQUAL_PAYLOAD_LENGTHS = 30,
 
 	v1N_ERROR_PSTATS_ROOF, /* used to cap statistics array */
 
@@ -1480,38 +1494,39 @@ typedef enum {
 	/*
 	 * Sub-Registry: Notify Messages - Status Types (16384-24575)
 	 */
-	CONNECTED = 16384, /* INITIAL_CONTACT */
+	v1N_CONNECTED = 16384, /* INITIAL_CONTACT */
 
 	/*
 	 * IPSEC DOI additions; status types (RFC2407 IPSEC DOI 4.6.3)
 	 * These must be sent under the protection of an ISAKMP SA.
 	 */
-	IPSEC_RESPONDER_LIFETIME = 24576,
-	IPSEC_REPLAY_STATUS = 24577,
-	IPSEC_INITIAL_CONTACT = 24578,
+	v1N_IPSEC_RESPONDER_LIFETIME = 24576,
+	v1N_IPSEC_REPLAY_STATUS = 24577,
+	v1N_IPSEC_INITIAL_CONTACT = 24578,
 
 	/* Cisco specific messages */
-	ISAKMP_N_CISCO_HELLO = 30000,
-	ISAKMP_N_CISCO_WWTEBR = 30001,
-	ISAKMP_N_CISCO_SHUT_UP = 30002,
+	v1N_ISAKMP_N_CISCO_HELLO = 30000,
+	v1N_ISAKMP_N_CISCO_WWTEBR = 30001,
+	v1N_ISAKMP_N_CISCO_SHUT_UP = 30002,
 
-	ISAKMP_N_IOS_KEEP_ALIVE_REQ = 32768,
-	ISAKMP_N_IOS_KEEP_ALIVE_ACK = 32769,
+	v1N_ISAKMP_N_IOS_KEEP_ALIVE_REQ = 32768,
+	v1N_ISAKMP_N_IOS_KEEP_ALIVE_ACK = 32769,
 
-	ISAKMP_N_CISCO_LOAD_BALANCE = 40501,
-	ISAKMP_N_CISCO_UNKNOWN_40502 = 40502,
-	ISAKMP_N_CISCO_PRESHARED_KEY_HASH = 40503,
+	v1N_ISAKMP_N_CISCO_LOAD_BALANCE = 40501,
+	v1N_ISAKMP_N_CISCO_UNKNOWN_40502 = 40502,
+	v1N_ISAKMP_N_CISCO_PRESHARED_KEY_HASH = 40503,
 
 	/* RFC 3706 DPD */
-	R_U_THERE = 36136,
-	R_U_THERE_ACK = 36137,
+	v1N_R_U_THERE = 36136,
+	v1N_R_U_THERE_ACK = 36137,
 
 	/*
 	 * Netscreen / Juniper private use - notification contains
 	 * internal ip
 	 */
-	NETSCREEN_NHTB_INFORM = 40001,
-} notification_t;
+	v1N_NETSCREEN_NHTB_INFORM = 40001,
+
+} v1_notification_t;
 
 /*
  * https://www.iana.org/assignments/ikev2-parameters/ikev2-parameters.xml#ikev2-parameters-13
@@ -1874,11 +1889,14 @@ enum ikev2_hash_algorithm {
 	IKEv2_HASH_ALGORITHM_IDENTITY = 5, /* RFC 4307-bis */
 	/* 6-1023 Unassigned */
 	/* 1024-65535 Reserved for private use */
-	IKEv2_HASH_ALGORITHM_ROOF
+#define IKEv2_HASH_ALGORITHM_ROOF (IKEv2_HASH_ALGORITHM_IDENTITY + 1)
 };
 
 /*
- * RFC 7427: 4.  Hash Algorithm Notification
+ * RFC 7427: Signature Authentication in the Internet Key Exchange
+ * Version 2 (IKEv2)
+ *
+ * 4.  Hash Algorithm Notification
  *
  * The Notification Data field contains the list of 16-bit hash
  * algorithm identifiers from the Hash Algorithm Identifiers of IANA's
@@ -1888,74 +1906,160 @@ enum ikev2_hash_algorithm {
 #define RFC_7427_HASH_ALGORITHM_IDENTIFIER_SIZE 2
 
 /*
- * RFC 7427 , section 3 describes the Authentication data format for
- * Digital Signatures.
- * ASN.1 Length (1 octet): length of ASN.1-encoded AlgorithmIdentifier object
- * Algorithm Identifier (variable length): The AlgorithmIdentifier ASN.1 object.
+ * RFC 7427: Signature Authentication in the Internet Key Exchange
+ * Version 2 (IKEv2)
+ *
+ * 3. Authentication Payload
+ *
+ * Following the 64-byte Authentication payload header is the
+ * Authentication Data which, for Digital Signature, consists of:
+ *
+ *                       1                   2                   3
+ *   0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
+ *  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ *  | ASN.1 Length  | AlgorithmIdentifier ASN.1 object              |
+ *  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ *  |                                                               |
+ *  ~        AlgorithmIdentifier ASN.1 object continuing            ~
+ *  |                                                               |
+ *  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ *  |                                                               |
+ *  ~                         Signature Value                       ~
+ *  |                                                               |
+ *  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
  */
 
 /*
- * Size of algorithm RSASSA-PSS with SHA2 is 67 bytes for all its variants
+ * Appendix A.  Commonly Used ASN.1 Objects (blobs)
  */
-#define ASN1_SHA2_RSA_PSS_SIZE 67
+
+enum digital_signature_blob {
+	DIGITAL_SIGNATURE_PKCS1_1_5_RSA_BLOB,	/* A.1. */
+	/* DIGITAL_SIGNATURE_DSA_BLOB,		.. A.2. */
+	DIGITAL_SIGNATURE_RSASSA_PSS_BLOB,	/* A.3. */
+	DIGITAL_SIGNATURE_ECDSA_BLOB,		/* A.4. */
+#define DIGITAL_SIGNATURE_BLOB_ROOF (DIGITAL_SIGNATURE_ECDSA_BLOB+1)
+};
+
+/*
+ * RFC 7427: A.1. PKCS#1 1.5 RSA Encryption.
+ */
+
+#define ASN1_PKCS1_1_5_RSA_SIZE 15
+
+/* A.1.1. sha1WithRSAEncryption */
+#define ASN1_PKCS1_1_5_RSA_SHA1_BLOB				\
+		0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86,	\
+		0xf7, 0x0d, 0x01, 0x01, 0x05, 0x05, 0x00
+
+/* A.1.2. sha256WithRSAEncryption */
+#define ASN1_PKCS1_1_5_RSA_SHA2_256_BLOB			\
+		0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86,	\
+		0xf7, 0x0d, 0x01, 0x01, 0x0b, 0x05, 0x00
+
+/* A.1.3. sha384WithRSAEncryption */
+#define ASN1_PKCS1_1_5_RSA_SHA2_384_BLOB			\
+		0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, \
+		0xf7, 0x0d, 0x01, 0x01, 0x0c, 0x05, 0x00
+
+/* A.1.4. sha512WithRSAEncryption */
+#define ASN1_PKCS1_1_5_RSA_SHA2_512_BLOB			\
+		0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86,	\
+		0xf7, 0x0d, 0x01, 0x01, 0x0d, 0x05, 0x00
+
+/*
+ * A.2. DSA
+ */
+
+#define ASN1_DSA_SHA1_SIZE 11
+#define ASN1_DSA_SHA2_SIZE 13
+
+/* A.2.1. dsa-with-sha1 */
+#define ASN1_DSA_SHA1_BLOB					\
+		0x30, 0x09, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce,	\
+		0x38, 0x04, 0x03
+
+/* A.2.2. dsa-with-sha256 */
+#define ASN1_DSA1_SHA2						\
+		0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,	\
+		0x65, 0x03, 0x04, 0x03 0x02
+/*
+ * A.3. ECDSA
+ */
+
+#define ASN1_ECDSA_SHA1_SIZE 11
+#define ASN1_ECDSA_SHA2_SIZE 12
+
+/* A.3.1. ecdsa-with-sha1 */
+#define ASN1_ECDSA_SHA1_BLOB					\
+		0x30, 0x09, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce,	\
+		0x3d, 0x04, 0x01
+
+/* A.3.2. ecdsa-with-sha256 */
+#define ASN1_ECDSA_SHA2_256_BLOB					\
+		0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce,	\
+		0x3d, 0x04, 0x03, 0x02
+
+/* A.3.3. ecdsa-with-sha384 */
+#define ASN1_ECDSA_SHA2_384_BLOB					\
+		0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, \
+		0x3d, 0x04, 0x03, 0x03
+
+/* A.3.4. ecdsa-with-sha512 */
+#define ASN1_ECDSA_SHA2_512_BLOB					\
+		0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce,	\
+		0x3d, 0x04, 0x03, 0x04
+
+/*
+ * A.4. RSASSA-PSS
+ *
+ * Size of algorithm RSASSA-PSS with SHA2 is 67 bytes for all its
+ * variants.
+ */
+
+#define ASN1_RSASSA_PSS_SHA2_SIZE 67
 /* length of ASN.1 Algorithm Identifier(variable length) is 1 byte */
 #define ASN1_LEN_ALGO_IDENTIFIER 1
 
-#define RSA_PSS_SHA256_BLOB \
-	0x30, 0x41, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a, 0x30, 0x34, 0xa0,\
-	0x0f, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00,\
-	0xa1, 0x1c, 0x30, 0x1a, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08, 0x30,\
-	0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0xa2, 0x03,\
-	0x02, 0x01, 0x20
+/* A.4.1. RSASSA-PSS with Empty Parameters */
 
-#define RSA_PSS_SHA384_BLOB \
-	0x30, 0x41, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0A, 0x30, 0x34, 0xA0,\
-	0x0F, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00,\
-	0xA1, 0x1C, 0x30, 0x1A, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x08, 0x30,\
-	0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0xA2, 0x03,\
-	0x02, 0x01, 0x30
+/* A.4.2. RSASSA-PSS with Default Parameters */
 
-#define RSA_PSS_SHA512_BLOB \
-	0x30, 0x41, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0A, 0x30, 0x34, 0xA0,\
-	0x0F, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00,\
-	0xA1, 0x1C, 0x30, 0x1A, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x08, 0x30,\
-	0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0xA2, 0x03,\
-	0x02, 0x01, 0x40
+/* A.4.3. RSASSA-PSS with SHA2-256 */
+#define ASN1_RSASSA_PSS_SHA2_256_BLOB				\
+		0x30, 0x41, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86,	\
+		0xf7, 0x0d, 0x01, 0x01, 0x0a, 0x30, 0x34, 0xa0,	\
+		0x0f, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48,	\
+		0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00,	\
+		0xa1, 0x1c, 0x30, 0x1a, 0x06, 0x09, 0x2a, 0x86,	\
+		0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08, 0x30,	\
+		0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65,	\
+		0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0xa2, 0x03,	\
+		0x02, 0x01, 0x20
 
-#define LEN_RSA_PSS_SHA2_BLOB ASN1_SHA2_RSA_PSS_SIZE
+/* A.4.3. RSASSA-PSS with SHA2-384 */
+#define ASN1_RSASSA_PSS_SHA2_384_BLOB				\
+		0x30, 0x41, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86,	\
+		0xF7, 0x0D, 0x01, 0x01, 0x0A, 0x30, 0x34, 0xA0,	\
+		0x0F, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48,	\
+		0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00,	\
+		0xA1, 0x1C, 0x30, 0x1A, 0x06, 0x09, 0x2A, 0x86,	\
+		0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x08, 0x30,	\
+		0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65,	\
+		0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0xA2, 0x03,	\
+		0x02, 0x01, 0x30
 
-/* RFC 7427 Appendix A.1 */
-
-#define ASN1_SHA2_RSA_v15_SIZE 16 /* including one length byte prefix */
-/* sha256WithRSAEncryption */
-#define RSA_v15_SHA256_BLOB \
-	0x0f, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b, 0x05, 0x00
-/* sha384WithRSAEncryption */
-#define RSA_v15_SHA384_BLOB \
-	0x0f, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c, 0x05, 0x00
-/* sha512WithRSAEncryption */
-#define RSA_v15_SHA512_BLOB \
-	0x0f, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d, 0x05, 0x00
-
-/* ECDSA */
-#define ASN1_SHA1_ECDSA_SIZE 11
-#define ASN1_SHA2_ECDSA_SIZE 12
-
-#define ECDSA_SHA1_BLOB \
-	0x30, 0x09, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x01
-
-#define ECDSA_SHA256_BLOB \
-	0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02
-
-#define ECDSA_SHA384_BLOB \
-	0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03
-
-#define ECDSA_SHA512_BLOB \
-	0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04
-
-#define LEN_ECDSA_SHA1_BLOB ASN1_SHA1_ECDSA_SIZE
-
-#define LEN_ECDSA_SHA2_BLOB ASN1_SHA2_ECDSA_SIZE
+/* A.4.3. RSASSA-PSS with SHA2-512 */
+#define ASN1_RSASSA_PSS_SHA2_512_BLOB				\
+		0x30, 0x41, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86,	\
+		0xF7, 0x0D, 0x01, 0x01, 0x0A, 0x30, 0x34, 0xA0,	\
+		0x0F, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, \
+		0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00,	\
+		0xA1, 0x1C, 0x30, 0x1A, 0x06, 0x09, 0x2A, 0x86, \
+		0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x08, 0x30,	\
+		0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, \
+		0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0xA2, 0x03,	\
+		0x02, 0x01, 0x40
 
 /* Limits on size of RSA moduli.
  * The upper bound matches that of DNSSEC (see RFC 2537).

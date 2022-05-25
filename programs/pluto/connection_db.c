@@ -73,22 +73,22 @@ static void jam_connection_that_id(struct jambuf *buf, const struct connection *
 {
 	jam_connection_serialno(buf, c);
 	jam(buf, ": that_id=");
-	jam_id_bytes(buf, &c->spd.that.id, jam_sanitized_bytes);
+	jam_id_bytes(buf, &c->remote->host.id, jam_sanitized_bytes);
 }
 
-HASH_TABLE(connection, that_id, .spd.that.id, STATE_TABLE_SIZE);
+HASH_TABLE(connection, that_id, .remote->host.id, STATE_TABLE_SIZE);
 
 void rehash_db_connection_that_id(struct connection *c)
 {
 	id_buf idb;
 	dbg("%s() rehashing "PRI_CO" that_id=%s",
-	    __func__, pri_co(c->serialno), str_id(&c->spd.that.id, &idb));
+	    __func__, pri_co(c->serialno), str_id(&c->remote->host.id, &idb));
 	rehash_table_entry(&connection_that_id_hash_table, c);
 }
 
 void replace_connection_that_id(struct connection *c, const struct id *src)
 {
-	struct id *dst = &c->spd.that.id;
+	struct id *dst = &c->remote->host.id;
 	passert(dst->name.ptr == NULL || dst->name.ptr != src->name.ptr);
 	free_id_content(dst);
 	*dst = clone_id(src, "replaing connection id");
@@ -190,8 +190,8 @@ struct spd_route *clone_spd_route(struct connection *c, where_t where)
 	sr->spd_next = NULL;
 	pexpect(sr->connection == c);
 	/* unshare pointers */
-	sr->this.id.name = EMPTY_CHUNK;
-	sr->that.id.name = EMPTY_CHUNK;
+	c->local->host.id.name = null_shunk;
+	c->remote->host.id.name = null_shunk;
 	sr->this.virt = NULL;
 	sr->that.virt = NULL;
 
@@ -250,6 +250,49 @@ static void finish_connection(struct connection *c, const char *name,
 struct connection *alloc_connection(const char *name, where_t where)
 {
 	struct connection *c = alloc_thing(struct connection, where->func);
+
+	/*
+	 * Allocate the configuration - only allocated on root
+	 * connection; connection instances (clones) inherit these
+	 * pointers.
+	 *
+	 * At this point THIS and THAT are disoriented so
+	 * distinguishing one as local and the other as remote is
+	 * pretty much meaningless.
+	 *
+	 * Somewhat arbitrarially (as in this is the way it's always
+	 * been) start with:
+	 *
+	 *    LEFT == LOCAL / THIS
+	 *    RIGHT == REMOTE / THAT
+	 *
+	 * Needed by the hash table code that expects .that->host.id
+	 * to work.
+	 */
+
+	struct config *config = alloc_thing(struct config, "root config");
+	c->config = c->root_config = config;
+	c->local = &c->end[LEFT_END]; /* this; clone must update */
+	c->remote = &c->end[RIGHT_END]; /* that; clone must update */
+	c->local->client.spd = &c->spd.this;
+	c->remote->client.spd = &c->spd.that;
+
+	FOR_EACH_THING(lr, LEFT_END, RIGHT_END) {
+		/* "left" or "right" */
+		const char *leftright =
+			(lr == LEFT_END ? "left" :
+			 lr == RIGHT_END ? "right" :
+			 NULL);
+		passert(leftright != NULL);
+		struct connection_end *end = &c->end[lr];
+		struct config_end *config_end = &config->end[lr];
+		config_end->leftright = leftright;
+		config_end->index = lr;
+		end->config = config_end;
+		end->client.spd->host = &end->host; /*clone must update*/
+		end->client.spd->config = config_end;
+	}
+
 	finish_connection(c, name, 0/*no template*/, where);
 	return c;
 }
@@ -259,6 +302,13 @@ struct connection *clone_connection(const char *name, struct connection *t, wher
 	struct connection *c = clone_thing(*t, where->func);
 	zero_thing(c->hash_table_entries); /* keep init_list_entry() happy */
 	zero_thing(c->spd.hash_table_entries); /* keep init_list_entry() happy */
+
+	/* point local pointers at local structure */
+	c->local = &c->end[t->local->config->index];
+	c->remote = &c->end[t->remote->config->index];
+	c->local->client.spd = &c->spd.this;
+	c->remote->client.spd = &c->spd.that;
+
 	finish_connection(c, name, t->serialno, where);
 	return c;
 }
@@ -289,10 +339,10 @@ static bool matches_connection_filter(struct connection *c, struct connection_fi
 	if (filter->name != NULL && !streq(filter->name, c->name)) {
 		return false;
 	}
-	if (filter->this_id_eq != NULL && !id_eq(filter->this_id_eq, &c->spd.this.id)) {
+	if (filter->this_id_eq != NULL && !id_eq(filter->this_id_eq, &c->local->host.id)) {
 		return false;
 	}
-	if (filter->that_id_eq != NULL && !id_eq(filter->that_id_eq, &c->spd.that.id)) {
+	if (filter->that_id_eq != NULL && !id_eq(filter->that_id_eq, &c->remote->host.id)) {
 		return false;
 	}
 	return true; /* sure */

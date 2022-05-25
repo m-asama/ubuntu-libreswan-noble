@@ -53,7 +53,6 @@
 #include "ikev2.h"
 #include "log.h"
 #include "ipsec_doi.h"
-#include "vendor.h"
 #include "timer.h"
 #include "ike_spi.h"
 #include "rnd.h"
@@ -61,7 +60,6 @@
 #include "kernel.h"
 #include "nat_traversal.h"
 #include "keyhi.h" /* for SECKEY_DestroyPublicKey */
-#include "vendor.h"
 #include "crypt_hash.h"
 #include "ikev2_ipseckey.h"
 #include "ikev2_ppk.h"
@@ -149,40 +147,43 @@ bool negotiate_hash_algo_from_notification(const struct pbs_in *payload_pbs,
 			llog_diag(RC_LOG_SERIOUS, ike->sa.st_logger, &d, "%s", "");
 			return false;
 		}
-		uint16_t h_value = ntohs(nh_value);
+		enum ikev2_hash_algorithm h_value = ntohs(nh_value);
 
-		switch (h_value) {
-		/* We no longer support SHA1 (as per RFC 8247) */
-		case IKEv2_HASH_ALGORITHM_SHA2_256:
-			if (sighash_policy & POL_SIGHASH_SHA2_256) {
-				ike->sa.st_hash_negotiated |= NEGOTIATE_AUTH_HASH_SHA2_256;
-				dbg("received HASH_ALGORITHM_SHA2_256 which is allowed by local policy");
-			}
-			break;
-		case IKEv2_HASH_ALGORITHM_SHA2_384:
-			if (sighash_policy & POL_SIGHASH_SHA2_384) {
-				ike->sa.st_hash_negotiated |= NEGOTIATE_AUTH_HASH_SHA2_384;
-				dbg("received HASH_ALGORITHM_SHA2_384 which is allowed by local policy");
-			}
-			break;
-		case IKEv2_HASH_ALGORITHM_SHA2_512:
-			if (sighash_policy & POL_SIGHASH_SHA2_512) {
-				ike->sa.st_hash_negotiated |= NEGOTIATE_AUTH_HASH_SHA2_512;
-				dbg("received HASH_ALGORITHM_SHA2_512 which is allowed by local policy");
-			}
-			break;
-		case IKEv2_HASH_ALGORITHM_SHA1:
-			dbg("received and ignored IKEv2_HASH_ALGORITHM_SHA1 - it is no longer allowed as per RFC 8247");
-			break;
-		case IKEv2_HASH_ALGORITHM_IDENTITY:
-			/* ike->sa.st_hash_negotiated |= NEGOTIATE_HASH_ALGORITHM_IDENTITY; */
-			dbg("received unsupported HASH_ALGORITHM_IDENTITY - ignored");
-			break;
-		default:
-			log_state(RC_LOG, &ike->sa, "received and ignored unknown hash algorithm %d", h_value);
+		const struct hash_desc *hash = ikev2_get_hash_desc(h_value);
+		if (hash == NULL) {
+			llog_sa(RC_LOG, ike, "received and ignored unknown hash algorithm %d", h_value);
+			continue;
 		}
+
+		lset_t hash_bit = LELEM(h_value);
+		if (!(sighash_policy & hash_bit)) {
+			dbg("digsig: received and ignored unacceptable hash algorithm %s", hash->common.fqn);
+			continue;
+		}
+
+		dbg("digsig: received and accepted hash algorithm %s", hash->common.fqn);
+		ike->sa.st_v2_digsig.negotiated_hashes |= hash_bit;
 	}
 	return true;
+}
+
+void llog_v2_ike_sa_established(struct ike_sa *ike, struct child_sa *larval)
+{
+	LLOG_JAMBUF(RC_SUCCESS, larval->sa.st_logger, buf) {
+		switch (larval->sa.st_sa_role) {
+		case SA_INITIATOR: jam_string(buf, "initiator"); break;
+		case SA_RESPONDER: jam_string(buf, "responder"); break;
+		}
+		if (larval->sa.st_v2_rekey_pred != SOS_NOBODY) {
+			pexpect(ike->sa.st_serialno == larval->sa.st_v2_rekey_pred);
+			jam(buf, " rekeyed IKE SA "PRI_SO"",
+			    pri_so(larval->sa.st_v2_rekey_pred));
+		} else {
+			jam(buf, " established IKE SA");
+		}
+		jam(buf, " ");
+		jam_parent_sa_details(buf, &larval->sa);
+	}
 }
 
 void v2_ike_sa_established(struct ike_sa *ike)
@@ -191,6 +192,11 @@ void v2_ike_sa_established(struct ike_sa *ike)
 	c->newest_ike_sa = ike->sa.st_serialno;
 	ike->sa.st_viable_parent = true;
 	linux_audit_conn(&ike->sa, LAK_PARENT_START);
+	pstat_sa_established(&ike->sa);
+	/* dump new keys */
+	if (DBGP(DBG_PRIVATE)) {
+		DBG_tcpdump_ike_sa_keys(&ike->sa);
+	}
 }
 
 /*
@@ -229,12 +235,12 @@ bool v2_accept_ke_for_proposal(struct ike_sa *ike,
 bool id_ipseckey_allowed(struct ike_sa *ike, enum ikev2_auth_method atype)
 {
 	const struct connection *c = ike->sa.st_connection;
-	struct id id = c->spd.that.id;
+	struct id id = c->remote->host.id;
 
-	if (!c->spd.that.key_from_DNS_on_demand)
+	if (!c->remote->config->host.key_from_DNS_on_demand)
 		return false;
 
-	if (c->spd.that.host->config->authby == AUTHBY_RSASIG &&
+	if (c->remote->config->host.auth == AUTH_RSASIG &&
 	    (id.kind == ID_FQDN || id_is_ipaddr(&id)))
 {
 		switch (atype) {
@@ -256,7 +262,7 @@ bool id_ipseckey_allowed(struct ike_sa *ike, enum ikev2_auth_method atype)
 		if (atype != IKEv2_AUTH_RESERVED && !(atype == IKEv2_AUTH_RSA ||
 							atype == IKEv2_AUTH_DIGSIG)) {
 			err1 = " initiator IKEv2 Auth Method mismatched ";
-			err2 = enum_name(&ikev2_auth_names, atype);
+			err2 = str_enum(&ikev2_auth_method_names, atype, &eb2);
 		}
 
 		if (id.kind != ID_FQDN &&
@@ -368,12 +374,12 @@ struct crypt_mac v2_id_hash(struct ike_sa *ike, const char *why,
 	return crypt_prf_final_mac(&id_ctx, NULL/*no-truncation*/);
 }
 
-void ikev2_rekey_expire_predecessor(const struct child_sa *larval_sa, so_serial_t pred)
+void ikev2_rekey_expire_predecessor(const struct child_sa *larval, so_serial_t pred)
 {
 	struct state *rst = state_by_serialno(pred);
 	if (rst == NULL) {
-		llog_sa(RC_LOG, larval_sa,
-			"rekeyed #%lu; the state is already is gone", pred);
+		ldbg(larval->sa.st_logger,
+		     "rekeyed #%lu; the state is already is gone", pred);
 		return;
 	}
 
@@ -387,10 +393,9 @@ void ikev2_rekey_expire_predecessor(const struct child_sa *larval_sa, so_serial_
 	}
 
 	deltatime_buf lb;
-	llog_sa(RC_LOG, larval_sa,
-		"rekeyed #%lu %s and expire it remaining life %ss",
-		pred, larval_sa->sa.st_state->name,
-		(rst->st_v2_lifetime_event == NULL ? "<never>" : str_deltatime(lifetime, &lb)));
+	ldbg(larval->sa.st_logger,
+	     "rekeyed #%lu; expire it remaining life %ss",
+	     pred, (rst->st_v2_lifetime_event == NULL ? "<never>" : str_deltatime(lifetime, &lb)));
 
 	if (deltatime_cmp(lifetime, >, EXPIRE_OLD_SA_DELAY)) {
 		/* replace the REPLACE/EXPIRE event */
@@ -431,7 +436,7 @@ static bool expire_ike_because_child_not_used(struct state *st)
 	}
 
 	if (c->spd.that.has_lease) {
-		pexpect_fail(st->st_logger, HERE,
+		llog_pexpect(st->st_logger, HERE,
 			     "#%lu has lease; should not be trying to replace",
 			     st->st_serialno);
 		return true;
@@ -444,7 +449,7 @@ static bool expire_ike_because_child_not_used(struct state *st)
 		ike = pexpect_ike_sa(st);
 		cst = state_by_serialno(c->newest_ipsec_sa);
 		if (cst == NULL) {
-			pexpect_fail(st->st_logger, HERE,
+			llog_pexpect(st->st_logger, HERE,
 				     "can't check usage as IKE SA #%lu has no newest child",
 				     ike->sa.st_serialno);
 			return true;
@@ -480,9 +485,20 @@ void schedule_v2_replace_event(struct state *st)
 
 	struct connection *c = st->st_connection;
 
-	/* unwrapped deltatime_t in seconds */
-	intmax_t delay = deltasecs(IS_IKE_SA(st) ? c->sa_ike_life_seconds
-				   : c->sa_ipsec_life_seconds);
+	/*
+	 * Determine the SA's lifetime (in seconds).
+	 *
+	 * Use .st_establishing_sa, because, for an IKE SA, it may not
+	 * have been emancipated (so IS_IKE_SA() would still be
+	 * false).
+	 */
+	deltatime_t lifetime;
+	switch (st->st_establishing_sa) {
+	case IKE_SA: lifetime = c->sa_ike_life_seconds; break;
+	case IPSEC_SA: lifetime = c->sa_ipsec_life_seconds; break;
+	default: bad_case(st->st_establishing_sa);
+	}
+	intmax_t delay = deltasecs(lifetime);
 
 	enum event_type kind;
 	const char *story;
@@ -555,10 +571,8 @@ void schedule_v2_replace_event(struct state *st)
 	pexpect(st->st_v2_lifetime_event->ev_type == kind);
 }
 
-static bool state_is_expired(struct state *st, const char *what)
+static bool state_is_expired(struct state *st, const char *verb)
 {
-	const char *satype = IS_IKE_SA(st) ? "IKE" : "Child";
-
 	struct ike_sa *ike = ike_sa(st, HERE);
 	if (ike == NULL) {
 		/*
@@ -569,9 +583,9 @@ static bool state_is_expired(struct state *st, const char *what)
 		 * the IKE SA has gone they shouldn't be getting
 		 * rekeys!
 		 */
-		pexpect_fail(st->st_logger, HERE,
+		llog_pexpect(st->st_logger, HERE,
 			     "not %s Child SA #%lu; as IKE SA #%lu has diasppeared",
-			     what, st->st_serialno, st->st_clonedfrom);
+			     verb, st->st_serialno, st->st_clonedfrom);
 		event_force(EVENT_SA_EXPIRE, st);
 		return true;
 	}
@@ -587,12 +601,30 @@ static bool state_is_expired(struct state *st, const char *what)
 		/*
 		 * A newer SA implies that this SA has already been
 		 * successfully replaced (it's only set when the newer
-		 * SA establishes).  This SA should have been expired
-		 * at the same time; do it now.
+		 * SA establishes).
+		 *
+		 * Two ways this can happen:
+		 *
+		 * + the SA should have been expired at the same time
+		 * as the new SA was established; but wasn't
+		 *
+		 * + this and the peer established the same SA in
+		 * parallel, aka crossing the streams; the two SAs are
+		 * allowed to linger until one is clearly obsolete;
+		 * see github/699
+		 *
+		 * either way expire the SA now
 		 */
-		pexpect_fail(st->st_logger, HERE,
+		const char *satype = IS_IKE_SA(st) ? "IKE" : "Child";
+#if 0
+		llog_pexpect(st->st_logger, HERE,
 			     "not %s stale %s SA #%lu; as already got a newer #%lu",
-			     what, satype, st->st_serialno, newer_sa);
+			     verb, satype, st->st_serialno, newer_sa);
+#else
+		log_state(RC_LOG, st,
+			  "not %s stale %s SA #%lu; as already got a newer #%lu",
+			  verb, satype, st->st_serialno, newer_sa);
+#endif
 		event_force(EVENT_SA_EXPIRE, st);
 		return true;
 	}
@@ -667,13 +699,17 @@ void v2_event_sa_reauth(struct state *st)
 void wipe_old_v2_connections(const struct ike_sa *ike)
 {
 	struct connection *c = ike->sa.st_connection;
-	bool authnull = (LIN(POLICY_AUTH_NULL, c->policy) ||
-			 c->spd.that.host->config->authby == AUTHBY_NULL);
+	bool new_remote_is_authnull =
+		(c->remote->config->host.authby.null ||
+		 /*XXX: redundant? */
+		 c->remote->config->host.auth == AUTH_NULL);
 
-	if (c->spd.this.host->config->xauth.server && LIN(POLICY_PSK, c->policy)) {
+	if (c->local->config->host.xauth.server &&
+	    c->remote->config->host.authby.psk) {
 		/*
-		 * If we are a server and use PSK, all clients use the same group ID
-		 * Note that "xauth_server" also refers to IKEv2 CP
+		 * If we are a server and authenticate all clients
+		 * using PSK then all clients use the same group ID
+		 * Note that "xauth.server" also refers to IKEv2 CP
 		 */
 		dbg("%s() skipped, we are a server using PSK and clients are using a group ID", __func__);
 		return;
@@ -697,8 +733,8 @@ void wipe_old_v2_connections(const struct ike_sa *ike)
 	struct connection_filter cf = {
 		.name = c->name,
 		.kind = c->kind,
-		.this_id_eq = &c->spd.this.id,
-		.that_id_eq = &c->spd.that.id,
+		.this_id_eq = &c->local->host.id,
+		.that_id_eq = &c->remote->host.id,
 		.where = HERE,
 	};
 	while (next_connection_new2old(&cf)) {
@@ -712,15 +748,17 @@ void wipe_old_v2_connections(const struct ike_sa *ike)
 			continue;
 		}
 
-		bool old_is_nullauth = (LIN(POLICY_AUTH_NULL, d->policy) ||
-					d->spd.that.host->config->authby == AUTHBY_NULL);
-		if (!old_is_nullauth && authnull) {
+		bool old_remote_is_nullauth = (d->remote->config->host.authby.null ||
+					       /* XXX: redundant? */
+					       d->remote->config->host.auth == AUTH_NULL);
+		if (!old_remote_is_nullauth && new_remote_is_authnull) {
 			llog_sa(RC_LOG, ike, "cannot replace old authenticated connection with authnull connection");
 			continue;
 		}
 
-		bool same_remote_ip = sameaddr(&c->spd.that.host_addr, &d->spd.that.host_addr);
-		if (!same_remote_ip && old_is_nullauth && authnull) {
+		if (!address_eq_address(c->remote->host.addr, d->remote->host.addr) &&
+		    old_remote_is_nullauth &&
+		    new_remote_is_authnull) {
 			llog_sa(RC_LOG, ike, "NULL auth ID for different IP's cannot replace each other");
 			continue;
 		}

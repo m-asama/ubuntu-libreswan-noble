@@ -27,7 +27,7 @@
  * See https://bugzilla.mozilla.org/show_bug.cgi?id=172051
  */
 
-PRINTF_LIKE_VA(3)
+VPRINTF_LIKE(3)
 static void jam_va_nss_error_code(struct jambuf *buf, PRErrorCode code,
 				  const char *message, va_list ap)
 {
@@ -70,7 +70,7 @@ void passert_nss_error(struct logger *logger, where_t where,
 	jam_va_nss_error_code(buf, PR_GetError(), message, ap);
 	va_end(ap);
 	/* XXX: double copy */
-	passert_fail(logger, where, PRI_SHUNK, pri_shunk(jambuf_as_shunk(buf)));
+	llog_passert(logger, where, PRI_SHUNK, pri_shunk(jambuf_as_shunk(buf)));
 }
 
 void pexpect_nss_error(struct logger *logger, where_t where,
@@ -83,5 +83,5 @@ void pexpect_nss_error(struct logger *logger, where_t where,
 	jam_va_nss_error_code(buf, PR_GetError(), message, ap);
 	va_end(ap);
 	/* XXX: double copy */
-	pexpect_fail(logger, where, PRI_SHUNK, pri_shunk(jambuf_as_shunk(buf)));
+	llog_pexpect(logger, where, PRI_SHUNK, pri_shunk(jambuf_as_shunk(buf)));
 }

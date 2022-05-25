@@ -12,7 +12,7 @@
  * Copyright (C) 2013 Tuomo Soini <tis@foobar.fi>
  * Copyright (C) 2013-2020 Paul Wouters <pwouters@redhat.com>
  * Copyright (C) 2013 Matt Rogers <mrogers@redhat.com>
- * Copyright (C) 2019 Andrew Cagney <cagney@gnu.org>
+ * Copyright (C) 2019-2022 Andrew Cagney <cagney@gnu.org>
  * Copyright (C) 2017 Mayank Totale <mtotale@gmail.com>
  *
  * This program is free software; you can redistribute it and/or modify it
@@ -44,6 +44,8 @@
 #include "hash_table.h"
 #include "diag.h"
 #include "ckaid.h"
+#include "authby.h"
+
 /*
  * Note that we include this even if not X509, because we do not want
  * the structures to change lots.
@@ -68,6 +70,13 @@ struct connection *connection_by_serialno(co_serial_t serialno);
 enum left_right { LEFT_END, RIGHT_END, };
 #define LEFT_RIGHT_ROOF 2
 
+/*
+ * IKE SA configuration.
+ *
+ * This contains stuff used by IKE_SA_INIT + IKE_AUTH to establish and
+ * then authenticate the IKE SA.
+ */
+
 struct config_host_end {
 	char *addr_name;	/* string version from whack */
 
@@ -76,34 +85,63 @@ struct config_host_end {
 	/*
 	 * Proof of identity.
 	 */
-	enum keyword_authby authby;
+	enum keyword_auth auth;
+	struct authby authby;
+
 	cert_t cert;			/* end certificate */
 	enum certpolicy sendcert;	/* whether or not to send the certificate */
 	chunk_t ca;			/* CA distinguished name of the end certificate's issuer */
 	ckaid_t *ckaid;
+
 	struct {
 		bool server;
 		bool client;
 		char *username;
 	} xauth;
+
+	enum eap_options eap;		/* whether to require/do EAP auth (eg EAPTLS) */
+	bool key_from_DNS_on_demand;
 };
 
+/*
+ * Child SA configuration.
+ *
+ * This contains stuff used by CREATE_CHILD_SA to establish an IPsec
+ * connection.
+ */
+
 struct config_client_end {
-	const char *leftright;
-	enum left_right index;
 	ip_subnet subnet;
 	ip_protoport protoport;
 	char *updown;
+
+	/*
+	 * Weired host related client stuff.
+	 *
+	 * It's only used when there's a Child SA.
+	 */
+	ip_cidr host_vtiip;
+	ip_cidr ifaceip;
 };
 
 struct config_end {
+	enum left_right index;
+	const char *leftright;
 	struct config_host_end host;
 	struct config_client_end client;
 };
 
+struct ike_info {
+	enum ike_version version;
+	const char *version_name;
+	const char *sa_type_name[SA_TYPE_ROOF];
+};
+
 struct config {
 	enum ike_version ike_version;
+	const struct ike_info *ike_info;
 
+	char *connalias;
 	chunk_t sec_label;
 
 	deltatime_t retransmit_interval; /* initial retransmit time, doubles each time */
@@ -113,6 +151,14 @@ struct config {
 	enum shunt_policy prospective_shunt;	/* before */
 	enum shunt_policy negotiation_shunt;	/* during */
 	enum shunt_policy failure_shunt;	/* after */
+
+	enum keyword_xauthby xauthby;
+	enum keyword_xauthfail xauthfail;
+
+	struct {
+		char *to;        /* RFC 5685 */
+		char *accept;
+	} redirect;
 
 	/*
 	 * The proposal specified in the config file, and for IKEv2,
@@ -133,6 +179,27 @@ struct config {
 	struct ikev2_proposals *v2_ike_auth_child_proposals;
 
 	enum yna_options nic_offload;
+	char *dnshostname;
+
+	struct {
+		ip_address *dns;	/* !.is_set terminated list */
+		shunk_t *domains;	/* NULL terminated list */
+		char *banner;
+	} modecfg;
+
+	/*
+	 * IKEv1's RFC 3706 DPD; .delay also used by IKEv2 :-/ */
+	struct {
+		deltatime_t delay;		/* time between checks */
+		deltatime_t timeout;	/* time after which we are dead */
+		enum dpd_action action;	/* what to do when we die */
+	} dpd;
+
+	bool send_no_esp_tfc;
+	bool send_initial_contact;		/* Send INITIAL_CONTACT (RFC-2407) payload? */
+	bool send_vendorid;			/* Send our vendorid? Security vs Debugging help */
+	bool send_vid_fake_strongswan;		/* Send the unversioned strongswan VID */
+	bool send_vid_cisco_unity;		/* Send Unity VID for cisco compatibility */
 
 	struct config_end end[LEFT_RIGHT_ROOF];
 };
@@ -245,20 +312,27 @@ const char *str_policy_prio(policy_prio_t pp, policy_prio_buf *buf);
 struct host_pair;	/* opaque type */
 
 struct host_end {
-	const struct config_host_end *config;
+	const struct config_end *config;
+	bool encap;			/* are packets encapsulated */
+	uint16_t port;			/* where the IKE port is */
+	ip_address nexthop;		/* identifes interface to send packets */
+	struct id id;
+	ip_address addr;
 };
 
-struct /*client_*/end {
-	struct id id;
+struct client_end {
+	struct end *spd;
+};
 
-	ip_address host_addr;
-	uint16_t host_port;		/* where the IKE port is */
-	bool host_encap;
+struct connection_end {
+	const struct config_end *config;
+	struct host_end host;
+	struct client_end client;
+};
+
+struct /*spd_*/end {
 	ip_address
-		host_nexthop,
 		host_srcip;
-	ip_cidr host_vtiip;
-	ip_cidr ifaceip;
 
 	ip_selector client;
 
@@ -269,15 +343,11 @@ struct /*client_*/end {
 	 * Danger: for a connection instance, this point into the
 	 * parent connection.
 	 */
-	const struct config_client_end *config;
+	const struct config_end *config;
 	struct host_end *host;
 
 	chunk_t sec_label;
-	bool key_from_DNS_on_demand;
 	bool has_client;
-	bool has_id_wildcards;
-
-	enum eap_options eap;		/* whether to require/do EAP auth (eg EAPTLS) */
 
 	struct virtual_ip *virt;
 
@@ -309,8 +379,32 @@ struct spd_route {
 	struct end this;
 	struct end that;
 	struct connection *connection;
+
 	so_serial_t eroute_owner;
+#define set_spd_owner(SPD, SO)						\
+	{								\
+		connection_buf cb;					\
+		dbg("kernel: spd owner: "PRI_CONNECTION" "PRI_SO"->"PRI_SO" "PRI_WHERE, \
+		    pri_connection((SPD)->connection, &cb),		\
+		    pri_so((SPD)->eroute_owner),			\
+		    /* SO could be an enum :-( */			\
+		    pri_so((so_serial_t)SO),				\
+		    pri_where(HERE));					\
+		(SPD)->eroute_owner = SO;				\
+	}
+
 	enum routing_t routing; /* level of routing in place */
+#define set_spd_routing(SPD, RT)					\
+	{								\
+		connection_buf cb;					\
+		enum_buf ob, nb;					\
+		dbg("kernel: spd routing: "PRI_CONNECTION" %s->%s "PRI_WHERE, \
+		    pri_connection((SPD)->connection, &cb),		\
+		    str_enum(&routing_story, (SPD)->routing, &ob),	\
+		    str_enum(&routing_story, RT, &nb),			\
+		    pri_where(HERE));					\
+		(SPD)->routing = RT;					\
+	}
 	reqid_t reqid;
 	struct {
 		struct list_entry list;
@@ -349,7 +443,6 @@ struct connection {
 	char *name;
 	struct logger *logger;
 	char *foodgroup;
-	char *connalias;
 	lset_t policy;
 	deltatime_t sa_ike_life_seconds;
 	deltatime_t sa_ipsec_life_seconds;
@@ -358,7 +451,6 @@ struct connection {
 	unsigned long sa_keying_tries;
 	uint32_t sa_priority;
 	uint32_t sa_tfcpad;
-	bool send_no_esp_tfc;
 	uint32_t sa_replay_window; /* Usually 32, KLIPS and XFRM/NETKEY support 64 */
 				   /* See also kernel_ops->replay_window */
 	struct sa_marks sa_marks; /* contains a MARK values and MASK value for IPsec SA */
@@ -376,17 +468,8 @@ struct connection {
 	 */
 	int ipsec_mode;			/* tunnel or transport or IKEv1 ... */
 
-	/* RFC 3706 DPD */
-	deltatime_t dpd_delay;		/* time between checks */
-	deltatime_t dpd_timeout;	/* time after which we are dead */
-	enum dpd_action dpd_action;	/* what to do when we die */
-
 	bool nat_keepalive;		/* Send NAT-T Keep-Alives if we are behind NAT */
-	bool initial_contact;		/* Send INITIAL_CONTACT (RFC-2407) payload? */
-	bool cisco_unity;		/* Send Unity VID for cisco compatibility */
-	bool fake_strongswan;		/* Send the unversioned strongswan VID */
 	bool mobike;			/* Allow MOBIKE */
-	bool send_vendorid;		/* Send our vendorid? Security vs Debugging help */
 	enum ikev1_natt_policy ikev1_natt; /* whether or not to send IKEv1 draft/rfc NATT VIDs */
 	enum yna_options encaps; /* encapsulation mode of auto/yes/no - formerly forceencaps=yes/no */
 
@@ -400,9 +483,6 @@ struct connection {
 
 	/* Cisco interop: remote peer type */
 	enum keyword_remotepeertype remotepeertype;
-
-	enum keyword_xauthby xauthby;
-	enum keyword_xauthfail xauthfail;
 
 	char *log_file_name;			/* name of log file */
 	FILE *log_file;				/* possibly open FILE */
@@ -434,21 +514,13 @@ struct connection {
 	struct connection *hp_next;
 
 	enum send_ca_policy send_ca;
-	char *dnshostname;
 
 	struct ip_pool *pool; /* IPv4 addresspool as a range, start end */
-
-	char *modecfg_dns;
-	char *modecfg_domains;
-	char *modecfg_banner;
 
 	uint32_t metric;	/* metric for tunnel routes */
 	uint16_t connmtu;	/* mtu for tunnel routes */
 	uint16_t nflog_group;	/* NFLOG group - 0 means disabled */
 	msgid_t ike_window;     /* IKE v2 window size 7296#section-2.3 */
-
-	char *redirect_to;        /* RFC 5685 */
-	char *accept_redirect_to;
 
 	struct {
 		struct list_entry list;
@@ -472,10 +544,10 @@ struct connection {
 	 * template.
 	 */
 	const struct config *config;
-	const struct config_end *local;
-	const struct config_end *remote;
 
-	struct host_end host[LEFT_RIGHT_ROOF];
+	struct connection_end *local;
+	struct connection_end *remote;
+	struct connection_end end[LEFT_RIGHT_ROOF];
 };
 
 extern bool same_peer_ids(const struct connection *c,
@@ -520,8 +592,8 @@ extern void rekey_now(const char *name, enum sa_type sa_type,
 
 #define remote_id_was_instantiated(c) \
 	( (c)->kind == CK_INSTANCE && \
-	  ( !id_is_ipaddr(&(c)->spd.that.id) || \
-	    sameaddr(&(c)->spd.that.id.ip_addr, &(c)->spd.that.host_addr) ) )
+	  ( !id_is_ipaddr(&(c)->remote->host.id) || \
+	    sameaddr(&(c)->remote->host.id.ip_addr, &(c)->remote->host.addr) ) )
 
 struct state;   /* forward declaration of tag (defined in state.h) */
 
@@ -584,14 +656,14 @@ const char *str_connection_instance(const struct connection *c,
 
 extern void connection_delete_unused_instance(struct connection **cp, struct state *old_state, struct fd *whackfd);
 
-/* A template connection's eroute can be eclipsed by
- * either a %hold or an eroute for an instance iff
- * the template is a /32 -> /32.  This requires some special casing.
+/*
+ * A template connection's eroute can be eclipsed by either a %hold or
+ * an eroute for an instance IFF the template is a /32 -> /32.  This
+ * requires some special casing.
  */
 #define eclipsable(sr) (selector_contains_one_address((sr)->this.client) && \
 			selector_contains_one_address((sr)->that.client))
-extern long eclipse_count;
-extern struct connection *eclipsed(const struct connection *c, struct spd_route ** /*OUT*/);
+struct spd_route *eclipsing(const struct spd_route *sr);
 
 /* print connection status */
 
@@ -691,5 +763,7 @@ void replace_connection_that_id(struct connection *c, const struct id *new_id);
 void rehash_db_connection_that_id(struct connection *c);
 
 void rehash_db_spd_route_remote_client(struct spd_route *sr);
+
+bool dpd_active_locally(const struct connection *c);
 
 #endif

@@ -20,22 +20,36 @@
 
 /*kernel_ops_policy() kernel_ops_spd()? */
 extern bool raw_policy(enum kernel_policy_op op,
-		       enum what_about_inbound what_about_inbound,
+		       enum expect_kernel_policy expect_kernel_policy,
 		       const ip_selector *this_client,
 		       const ip_selector *that_client,
 		       enum shunt_policy shunt_policy,
-		       const struct kernel_encap *encap,
+		       const struct kernel_policy *policy,
 		       deltatime_t use_lifetime,
 		       uint32_t sa_priority,
 		       const struct sa_marks *sa_marks,
-		       const uint32_t xfrm_if_id,
+		       const struct pluto_xfrmi *xfrmi,
 		       const shunk_t sec_label,
 		       struct logger *logger,
 		       const char *fmt, ...) PRINTF_LIKE(13);
 
 /*kernel_ops_state()? kernel_ops_sad()?*/
-extern bool kernel_ops_add_sa(const struct kernel_sa *sa,
-			      bool replace,
+bool kernel_ops_add_sa(const struct kernel_sa *sa,
+		       bool replace,
+		       struct logger *logger);
+
+ipsec_spi_t kernel_ops_get_ipsec_spi(ipsec_spi_t avoid,
+				     const ip_address *src,
+				     const ip_address *dst,
+				     const struct ip_protocol *proto,
+				     bool tunnel_mode,
+				     reqid_t reqid,
+				     uintmax_t min, uintmax_t max,
+				     const char *story,	/* often SAID string */
+				     struct logger *logger);
+
+bool kernel_ops_del_ipsec_spi(ipsec_spi_t spi, const struct ip_protocol *proto,
+			      const ip_address *src, const ip_address *dst,
 			      struct logger *logger);
 
 #endif

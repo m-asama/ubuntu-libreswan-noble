@@ -21,7 +21,8 @@
  *
  */
 
-#ifndef _KERNEL_H_
+#ifndef KERNEL_H
+#define KERNEL_H
 
 #include <net/if.h>
 
@@ -34,9 +35,8 @@
 struct sa_marks;
 struct spd_route;
 struct iface_dev;
+struct raw_iface;
 struct show;
-
-extern bool can_do_IPcomp;  /* can system actually perform IPCOMP? */
 
 /*
  * Declare policy things early enough for uses.
@@ -99,10 +99,12 @@ enum encap_proto {
  *
  * Contrary to the RFCs and ENCAPSULATION_MODE_*, the kernel only has
  * to handle two modes.  Hence an ENUM that only defines those values.
+ *
+ * Except contrary to that, PF KEY v2 accepts the mode "any".
  */
 
 enum encap_mode {
-	ENCAP_MODE_TRANSPORT,
+	ENCAP_MODE_TRANSPORT = 1,
 	ENCAP_MODE_TUNNEL,
 };
 
@@ -111,6 +113,7 @@ enum encap_mode {
 		enum encap_mode e_ = E;					\
 		(e_ == ENCAP_MODE_TUNNEL ? "tunnel" :			\
 		 e_ == ENCAP_MODE_TRANSPORT ? "transport" :		\
+		 e_ == 0 ? "any!?!" :					\
 		 "unknown");						\
 	})
 
@@ -132,11 +135,12 @@ enum encap_direction {
 	})
 
 /*
- * Encapsulation.
+ * Kernel encapsulation policy.
  *
  * This determine how a packet matching a policy should be
- * encapsulated (processed).  The rules are ordered inner-most to
- * outer-most (there's an implied -1 rule matching the actual packet).
+ * encapsulated (processed).  For an outgoing packet, the rules are
+ * applied in the specified order (and for incoming, in the reverse
+ * order).
  *
  * setkey(8) uses the term "rule" when referring to the tuple
  * protocol/mode/src-dst/level while ip-xfrm(8) uses TMPL to describe
@@ -146,48 +150,70 @@ enum encap_direction {
  * addresses; spi; ...?
  */
 
-struct encap_rule {
+struct kernel_policy_rule {
 	enum encap_proto proto;
 	reqid_t reqid;
 };
 
-struct kernel_encap {
-	/*
-	 * The src/dst addresses of the encapsulated packets.
-	 *
-	 * XXX: should this include port/proto, or is that eimplied by
-	 * other fields?
-	 */
+struct kernel_policy {
 	struct {
-		ip_address src;
-		ip_address dst;
-	} host;
-	const struct ip_protocol *inner_proto;	/*IPIP or ESP|AH */
-	enum encap_mode mode;
-	int outer; /* -1 when no rules; XXX: good idea? */
-	struct encap_rule rule[4]; /* AH+ESP+COMP+0 */
-};
-
-extern const struct kernel_encap proto_encap_transport_esp;
-
-/*
- * How a packet flows through the kernel.
- *
- * In transport mode the kernel code expects both the CLIENT and
- * HOST_ADDR to be for public interfaces, however for L2TP they are
- * not (the client found in the spd might be for an address behind the
- * nat).
- *
- * XXX: host_addr should be an endpoint?  By this point everything has
- * been resolved?
- */
-
-struct kernel_route {
-	struct route_end {
+		/*
+		 * The SRC/DST selectors of the policy.  This is what
+		 * captures the packets so they can be put through the
+		 * wringer, er, rules listed below.
+		 */
 		ip_selector client;
-		ip_address host_addr;
+		/*
+		 * The route addresses of the encapsulated packets.
+		 *
+		 * With pfkey and transport mode with nat-traversal we
+		 * need to change the remote IPsec SA to point to
+		 * external ip of the peer.  Here we substitute real
+		 * client ip with NATD ip.
+		 *
+		 * Bug #1004 fix.
+		 *
+		 * There really isn't "client" with XFRM and transport
+		 * mode so eroute must be done to natted, visible
+		 * ip. If we don't hide internal IP, communication
+		 * doesn't work.
+		 *
+		 * XXX: old comment?
+		 */
+		ip_selector route;
+		/*
+		 * The src/dst addresses of the encapsulated packet
+		 * that are to go across the public network.
+		 *
+		 * All rules should use these values?
+		 *
+		 * With setkey and transport mode, they can be unset;
+		 * but libreswan doesn't do that.  Actually they can
+		 * be IPv[46] UNSPEC and libreswan does that because
+		 * XFRM insists on it.
+		 */
+		ip_address host;
 	} src, dst;
+	/*
+	 * Index from 1; RULE[0] is always empty; so .nr_rules==0
+	 * implies no rules.
+	 *
+	 * The rules are applied to an outgoing packet in order they
+	 * appear in the rule[] table.  Hence, the output from
+	 * .rule[.nr_rules] goes across the wire, and rule[1]
+	 * specifies the first transform.
+	 *
+	 * The first transform is also set according to MODE (tunnel
+	 * or transport); any other rules are always in transport
+	 * mode.
+	 */
+	enum encap_mode mode;
+	unsigned nr_rules;
+	struct kernel_policy_rule rule[5]; /* [0]+AH+ESP+COMP+0 */
 };
+
+struct kernel_policy bare_kernel_policy(const ip_selector *src,
+					const ip_selector *dst);
 
 /*
  * Replaces SADB_X_SATYPE_* for non-KLIPS code. Assumes normal
@@ -267,8 +293,7 @@ struct kernel_sa {
 	unsigned authkeylen;
 	unsigned char *authkey;
 
-	enum ipsec_ipcomp_algo ipcomp_algo;
-
+	const struct ipcomp_desc *ipcomp;
 	const struct encrypt_desc *encrypt;
 	unsigned enckeylen;
 	unsigned char *enckey;
@@ -285,12 +310,6 @@ struct kernel_sa {
 	deltatime_t sa_lifetime; /* number of seconds until SA expires */
 };
 
-struct raw_iface {
-	ip_address addr;
-	char name[IFNAMSIZ + 20]; /* what would be a safe size? */
-	struct raw_iface *next;
-};
-
 /*
  * What to do when there's a policy op returns the ENOENT response?
  *
@@ -300,38 +319,56 @@ struct raw_iface {
  *			  (op == KP_DELETE_OUTBOUND && ntohl(cur_spi) == SPI_HOLD));
  *
  * but was too forgiving.  It hid bugs such as trying to delete the
- * wrong policy.  Hopefully, over time these enums can go away:
- *
- * The biggest hack, IGNORE_FWD_INBOUND, gets around raw_policy() not
- * being good at figuring out when a "fwd" is needed.  Suspect problem
- * is with callers passing in dud parameters.
+ * wrong policy.
  */
 
-enum what_about_inbound {
-	THIS_IS_NOT_INBOUND = 1,
-	IGNORE_FWD_INBOUND,
+enum expect_kernel_policy {
+	/* Kernel policy can return either ENOENT or 0. */
+	IGNORE_KERNEL_POLICY_MISSING,
+#if 0
+	REPORT_KERNEL_POLICY_PRESENT,
+#endif
 	EXPECT_NO_INBOUND,
-	REPORT_NO_INBOUND,
+	/* op can only return 0 */
+	EXPECT_KERNEL_POLICY_OK,
 };
 
-#define what_about_inbound_name(E)					\
+#define expect_kernel_policy_name(E)					\
 	({								\
-		enum what_about_inbound e_ = E;				\
+		enum expect_kernel_policy e_ = E;			\
 		const char *n_ = "?";					\
 		switch (e_) {						\
-		case THIS_IS_NOT_INBOUND: n_ = "THIS_IS_NOT_INBOUND"; break; \
-		case IGNORE_FWD_INBOUND: n_ = "IGNORE_FWD_INBOUND"; break; \
+		case IGNORE_KERNEL_POLICY_MISSING: n_ = "IGNORE_KERNEL_POLICY_MISSING"; break; \
 		case EXPECT_NO_INBOUND: n_ = "EXPECT_NO_INBOUND"; break; \
-		case REPORT_NO_INBOUND: n_ = "REPORT_NO_INBOUND"; break; \
+		case EXPECT_KERNEL_POLICY_OK: n_ = "REPORT_NO_INBOUND"; break; \
 		}							\
 		n_;							\
 	})
 
-extern char *pluto_listen;	/* from --listen flag */
-
 struct kernel_ops {
-	const char *kern_name;
-	const char **aliases;
+	/*
+	 * The names used to identify the interface.
+	 *
+	 * It's assumed that protostack=PROTOSTACK_NAMES[0] is
+	 * preferend.
+	 */
+	const char **protostack_names;
+	/*
+	 * This name is fed to updown using the environment variable
+	 * PLUTO_STACK.  It needs to match the _updown.* name that was
+	 * installed.
+	 *
+	 * Typically its the same as PROTOSTACK_NAMES[0].  But not
+	 * necessarially.  On BSD it's currently "bsdkame", but could
+	 * easily be renamed to "setkey" as it is the setkey command
+	 * that is used to manage the interface.
+	 */
+	const char *updown_name;
+	/*
+	 * The user friendly name to used when logging errors.
+	 */
+	const char *interface_name;
+
 	bool overlap_supported;
 	bool sha2_truncbug_support;
 	bool esn_supported;
@@ -341,42 +378,64 @@ struct kernel_ops {
 
 	void (*init)(struct logger *logger);
 	void (*shutdown)(struct logger *logger);
-	void (*pfkey_register)(void);
 	void (*process_queue)(void);
 	void (*process_msg)(int, struct logger *);
 	bool (*raw_policy)(enum kernel_policy_op op,
-			   enum what_about_inbound what_about_inbound,
-			   const ip_selector *this_client,
-			   const ip_selector *that_client,
+			   enum expect_kernel_policy expect_kernel_policy,
+			   const ip_selector *src_client,
+			   const ip_selector *dst_client,
 			   enum shunt_policy shunt_policy,
-			   const struct kernel_encap *encap,
+			   const struct kernel_policy *policy,
 			   deltatime_t use_lifetime,
 			   uint32_t sa_priority,
 			   const struct sa_marks *sa_marks,
-			   const uint32_t xfrm_if_id,
+			   const struct pluto_xfrmi *xfrmi,
 			   const shunk_t sec_label,
 			   struct logger *logger);
-	bool (*eroute_idle)(struct state *st, deltatime_t idle_max);	/* may mutate *st */
+	/*
+	 * XXX: to delete an SA, delete it's SPI.
+	 */
 	bool (*add_sa)(const struct kernel_sa *sa,
 		       bool replace,
 		       struct logger *logger);
 	bool (*grp_sa)(const struct kernel_sa *sa_outer,
 		       const struct kernel_sa *sa_inner);
-	bool (*del_sa)(const struct kernel_sa *sa,
-		       struct logger *logger);
 	bool (*get_sa)(const struct kernel_sa *sa,
 		       uint64_t *bytes,
 		       uint64_t *add_time,
 		       struct logger *logger);
-	ipsec_spi_t (*get_spi)(const ip_address *src,
-			       const ip_address *dst,
-			       const struct ip_protocol *proto,
-			       bool tunnel_mode,
-			       reqid_t reqid,
-			       uintmax_t min, uintmax_t max,
-			       const char *story,	/* often SAID string */
-			       struct logger *logger);
-	void (*process_raw_ifaces)(struct raw_iface *rifaces, struct logger *logger);
+
+	/*
+	 * Allocate and delete IPsec ESP/AH (IPCOMP) SPIs. (creating a
+	 * larval kernel state).
+	 *
+	 * Compression IDs are allocated using the same system call;
+	 * except the MIN/MAX is smaller and IPCOMP is specified as
+	 * the protocol.
+	 *
+	 * Typically the larval kernel state is matured by adding the
+	 * negotiated crypto, key, et.al.
+	 *
+	 *
+	 * When deleting the kernel state (larval, mature, ...) only
+	 * the SPI and addresses are needed.
+	 */
+	ipsec_spi_t (*get_ipsec_spi)(ipsec_spi_t avoid,
+				     const ip_address *src,
+				     const ip_address *dst,
+				     const struct ip_protocol *proto,
+				     bool tunnel_mode,
+				     reqid_t reqid,
+				     uintmax_t min, uintmax_t max,
+				     const char *story,	/* often SAID string */
+				     struct logger *logger);
+	bool (*del_ipsec_spi)(ipsec_spi_t spi,
+			      const struct ip_protocol *proto,
+			      const ip_address *src,
+			      const ip_address *dst,
+			      const char *story,	/* often SAID string */
+			      struct logger *logger);
+
 	bool (*exceptsocket)(int socketfd, int family, struct logger *logger);
 	err_t (*migrate_sa_check)(struct logger *);
 	bool (*migrate_ipsec_sa)(struct child_sa *child);
@@ -387,15 +446,6 @@ struct kernel_ops {
 
 extern int create_socket(const struct raw_iface *ifp, const char *v_name, int port, int proto);
 
-#ifndef IPSECDEVPREFIX
-# define IPSECDEVPREFIX "ipsec"
-#endif
-
-extern int useful_mastno;
-#ifndef MASTDEVPREFIX
-# define MASTDEVPREFIX  "mast"
-#endif
-
 extern const struct kernel_ops *kernel_ops;
 #ifdef KERNEL_XFRM
 extern const struct kernel_ops xfrm_kernel_ops;
@@ -403,9 +453,11 @@ extern const struct kernel_ops xfrm_kernel_ops;
 #ifdef KERNEL_BSDKAME
 extern const struct kernel_ops bsdkame_kernel_ops;
 #endif
-extern const struct kernel_ops *const kernel_stacks[];
+#ifdef KERNEL_PFKEYV2
+extern const struct kernel_ops pfkeyv2_kernel_ops;
+#endif
 
-extern struct raw_iface *find_raw_ifaces6(struct logger *logger);
+extern const struct kernel_ops *const kernel_stacks[];
 
 /* helper for invoking call outs */
 extern bool fmt_common_shell_out(char *buf, size_t blen,
@@ -457,13 +509,13 @@ extern void init_kernel(struct logger *logger);
 struct connection;      /* forward declaration of tag */
 extern bool trap_connection(struct connection *c);
 extern void unroute_connection(struct connection *c);
-extern void migration_up(struct connection *c,  struct state *st);
-extern void migration_down(struct connection *c,  struct state *st);
+extern void migration_up(struct child_sa *child);
+extern void migration_down(struct child_sa *child);
 
-extern bool delete_bare_shunt(const ip_address *src, const ip_address *dst,
-			      const struct ip_protocol *transport_proto,
-			      bool skip_policy_delete,
-			      const char *why, struct logger *logger);
+extern bool flush_bare_shunt(const ip_address *src, const ip_address *dst,
+			     const struct ip_protocol *transport_proto,
+			     enum expect_kernel_policy expect_kernel_policy,
+			     const char *why, struct logger *logger);
 
 bool assign_holdpass(const struct connection *c,
 		     struct spd_route *sr,
@@ -490,22 +542,8 @@ void delete_ipsec_sa(struct state *st);
 void delete_larval_ipsec_sa(struct state *st);
 
 extern bool was_eroute_idle(struct state *st, deltatime_t idle_max);
-extern bool get_sa_info(struct state *st, bool inbound, deltatime_t *ago /* OUTPUT */);
+extern bool get_sa_bundle_info(struct state *st, bool inbound, monotime_t *last_contact /* OUTPUT */);
 extern bool migrate_ipsec_sa(struct child_sa *child);
-extern bool del_spi(ipsec_spi_t spi,
-		    const struct ip_protocol *proto,
-		    const ip_address *src,
-		    const ip_address *dest,
-		    struct logger *logger);
-
-static inline bool compatible_overlapping_connections(const struct connection *a,
-						      const struct connection *b)
-{
-	return kernel_ops->overlap_supported &&
-	       a != NULL && b != NULL &&
-	       a != b &&
-	       LIN(POLICY_OVERLAPIP, a->policy & b->policy);
-}
 
 extern void show_kernel_interface(struct show *s);
 void shutdown_kernel(struct logger *logger);
@@ -524,5 +562,6 @@ bool install_sec_label_connection_policies(struct connection *c, struct logger *
 
 extern deltatime_t bare_shunt_interval;
 
-#define _KERNEL_H_
-#endif /* _KERNEL_H_ */
+extern bool kernel_ops_detect_offload(const struct raw_iface *ifp, struct logger *logger);
+
+#endif

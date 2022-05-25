@@ -56,6 +56,8 @@
 #endif
 #include "demux.h"		/* for free_demux() */
 #include "impair_message.h"	/* for free_impair_message() */
+#include "state_db.h"		/* for check_state_db() */
+#include "connection_db.h"	/* for check_{connection,spd}_db() */
 
 volatile bool exiting_pluto = false;
 static enum pluto_exit_code pluto_exit_code;
@@ -113,26 +115,19 @@ void exit_epilogue(void)
 	}
 
 	/*
+	 * Before ripping everything down; check internal state.
+	 */
+	check_state_db(logger);
+	check_connection_db(logger);
+	check_spd_route_db(logger);
+
+	/*
 	 * This should wipe pretty much everything: states, revivals,
 	 * ...
 	 */
 	delete_every_connection();
 
-	/*
-	 * Deleting connections (which deletes states) don't try to
-	 * delete asynchronous jobs pending in helper queue; instead
-	 * they are just flagged as cancelled.
-	 *
-	 * The helper thread will then throw cancelled jobs back at a
-	 * main thread callback, and the main thread callback will
-	 * then clean it up.
-	 *
-	 * Except, during shutdown, there's no helper threads and no
-	 * event-loop.
-	 *
-	 * Hence, do it manually.
-	 */
-	free_server_helper_jobs();
+	free_server_helper_jobs(logger);
 
 	free_root_certs(logger);
 	free_preshared_secrets(logger);
@@ -194,6 +189,22 @@ void exit_epilogue(void)
 
 void shutdown_pluto(struct logger *logger, enum pluto_exit_code status)
 {
+	switch (status) {
+	case PLUTO_EXIT_LEAVE_STATE:
+		llog(LOG_STREAM|RC_LOG, logger, "Pluto is shutting down (leaving state)");
+		break;
+	case PLUTO_EXIT_OK:
+		llog(LOG_STREAM|RC_LOG, logger, "Pluto is shutting down");
+		break;
+	default:
+	{
+		enum_buf eb;
+		llog(LOG_STREAM|RC_LOG, logger, "Pluto is shutting down (%s)",
+		     str_enum_short(&pluto_exit_code_names, status, &eb));
+		break;
+	}
+	}
+
 	/*
 	 * Leak the whack FD so that only when pluto finally exits the
 	 * attached whack that is waiting on the socket will be

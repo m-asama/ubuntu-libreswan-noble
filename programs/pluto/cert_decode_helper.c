@@ -72,7 +72,7 @@ struct task_handler cert_decode_handler = {
 	.cleanup_cb = cert_decode_cleanup,
 };
 
-void submit_cert_decode(struct ike_sa *ike, struct state *state_to_resume,
+void submit_v2_cert_decode(struct ike_sa *ike,
 			struct msg_digest *md, struct payload_digest *cert_payloads,
 			cert_decode_cb *cb, const char *why)
 {
@@ -82,7 +82,7 @@ void submit_cert_decode(struct ike_sa *ike, struct state *state_to_resume,
 		.cert_payloads = cert_payloads,
 		.cb = cb,
 		.ike_version = ike->sa.st_ike_version,
-		.id = ike->sa.st_connection->spd.that.id, /* XXX: safe? */
+		.id = ike->sa.st_connection->remote->host.id, /* XXX: safe? */
 		.rev_opts = {
 			.ocsp = ocsp_enable,
 			.ocsp_strict = ocsp_strict,
@@ -90,7 +90,8 @@ void submit_cert_decode(struct ike_sa *ike, struct state *state_to_resume,
 			.crl_strict = crl_strict,
 		},
 	};
-	submit_task(ike->sa.st_logger, state_to_resume,
+	submit_task(ike->sa.st_logger,
+		    /*resume IKE*/&ike->sa,
 		    clone_thing(task, "decode certificate payload task"),
 		    &cert_decode_handler, why);
 }
@@ -130,7 +131,7 @@ static stf_status cert_decode_completed(struct state *st,
 		 */
 		chunk_t fdn = empty_chunk;
 		if (find_crl_fetch_dn(&fdn, ike->sa.st_connection)) {
-			submit_crl_fetch_request(fdn, ike->sa.st_logger);
+			submit_crl_fetch_request(ASN1(fdn), ike->sa.st_logger);
 		}
 		pexpect(task->verified.cert_chain == NULL);
 		pexpect(task->verified.pubkey_db == NULL);

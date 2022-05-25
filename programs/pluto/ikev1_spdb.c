@@ -544,8 +544,8 @@ static struct db_prop_conj IKEv1_oakley_props_rsasig_xauths[] =
 static struct db_prop_conj IKEv1_oakley_props_pskrsasig_xauths[] =
 	{ { AD_PC(IKEv1_oakley_pc_pskrsasig_xauths) } };
 
-/* the sadb entry, subscripted by IKEv1_sadb_index() */
-static struct db_sa IKEv1_oakley_sadb_table[] = {
+/* the sadb entry, subscripted by IKEv1_db_sa_index() */
+static struct db_sa IKEv1_oakley_main_mode_db_sa_table[16] = {
 	{ AD_NULL },                                    /* none */
 	{ AD_SAp(IKEv1_oakley_props_psk) },             /* PSK */
 	{ AD_SAp(IKEv1_oakley_props_rsasig) },          /* RSASIG */
@@ -635,8 +635,8 @@ static struct db_prop_conj IKEv1_oakley_am_props_psk_xauths[] =
 static struct db_prop_conj IKEv1_oakley_am_props_rsasig_xauths[] =
 	{ { AD_PC(oakley_am_pc_rsasig_xauths) } };
 
-/* the sadb entry, subscripted by IKEv1_sadb_index() */
-static struct db_sa IKEv1_oakley_am_sadb_table[] = {
+/* the sadb entry, subscripted by IKEv1_db_sa_index() */
+static struct db_sa IKEv1_oakley_aggr_mode_db_sa_table[16] = {
 	{ AD_NULL },                                    /* none */
 	{ AD_SAp(IKEv1_oakley_am_props_psk) },          /* PSK */
 	{ AD_SAp(IKEv1_oakley_am_props_rsasig) },       /* RSASIG */
@@ -660,25 +660,34 @@ static struct db_sa IKEv1_oakley_am_sadb_table[] = {
 
 /*
  * The oakley sadb is subscripted by a bitset computed by
- * IKEv1_sadb_index().
+ * IKEv1_db_sa_index().
  *
- * POLICY_PSK, POLICY_RSASIG, and XAUTH for this end (idiosyncratic).
+ * authby.psk, authby.rsasig, and xauth.{client,server} for this end
+ * (idiosyncratic).
  */
-static int IKEv1_sadb_index(lset_t x, const struct connection *c)
+
+struct db_sa *IKEv1_oakley_main_mode_db_sa(const struct connection *c)
 {
-	return (x & LRANGES(POLICY_PSK, POLICY_RSASIG)) |
-		((lset_t)c->spd.this.host->config->xauth.server << (POLICY_RSASIG_IX+1)) |
-		((lset_t)c->spd.this.host->config->xauth.client << (POLICY_RSASIG_IX+2));
+	/* IKEv1 is symmetric */
+	struct authby authby = c->local->config->host.authby;
+	pexpect(authby_eq(authby, c->remote->config->host.authby));
+	int index = ((authby.psk ? 1 : 0) |
+		     (authby.rsasig ? 2 : 0) |
+		     (c->local->config->host.xauth.server ? 4 : 0) |
+		     (c->local->config->host.xauth.client ? 8 : 0));
+	return &IKEv1_oakley_main_mode_db_sa_table[index];
 }
 
-struct db_sa *IKEv1_oakley_sadb(lset_t x, const struct connection *c)
+struct db_sa *IKEv1_oakley_aggr_mode_db_sa(const struct connection *c)
 {
-	return &IKEv1_oakley_sadb_table[IKEv1_sadb_index(x, c)];
-}
-
-struct db_sa *IKEv1_oakley_am_sadb(lset_t x, const struct connection *c)
-{
-	return &IKEv1_oakley_am_sadb_table[IKEv1_sadb_index(x, c)];
+	/* IKEv1 is symmetric */
+	enum keyword_auth auth = c->local->config->host.auth;
+	pexpect(auth == c->remote->config->host.auth);
+	int index = ((auth == AUTH_PSK ? 1 :
+		      auth == AUTH_RSASIG ? 2 : 0) |
+		     (c->local->config->host.xauth.server ? 4 : 0) |
+		     (c->local->config->host.xauth.client ? 8 : 0));
+	return &IKEv1_oakley_aggr_mode_db_sa_table[index];
 }
 
 /**************** IPsec (quick mode) SA database ****************/
@@ -778,11 +787,12 @@ static struct db_prop_conj esp_compress_props[] =
 static struct db_prop_conj ah_esp_compress_props[] =
 	{ { AD_PC(ah_esp_compress_pc) } };
 
-/* The IPsec sadb is subscripted by a bitset (subset of policy)
+/* The IPsec SA DB is subscripted by a bitset (subset of policy)
  * with members from { POLICY_ENCRYPT, POLICY_AUTHENTICATE, POLICY_COMPRESS }
  * shifted right by POLICY_IPSEC_SHIFT.
  */
-const struct db_sa ipsec_sadb[1 << 3] = {
+
+static const struct db_sa ipsec_db_sa[1 << 3] = {
 	{ AD_NULL },                            /* none */
 	{ AD_SAc(esp_props) },                  /* POLICY_ENCRYPT */
 	{ AD_SAc(ah_props) },                   /* POLICY_AUTHENTICATE */
@@ -792,6 +802,16 @@ const struct db_sa ipsec_sadb[1 << 3] = {
 	{ AD_SAc(ah_compress_props) },          /* POLICY_AUTHENTICATE+POLICY_COMPRESS */
 	{ AD_SAc(ah_esp_compress_props) },      /* POLICY_ENCRYPT+POLICY_AUTHENTICATE+POLICY_COMPRESS */
 };
+
+const struct db_sa *IKEv1_ipsec_db_sa(lset_t policy)
+{
+	passert((policy & ~(POLICY_ENCRYPT |
+			    POLICY_AUTHENTICATE |
+			    POLICY_COMPRESS)) == LEMPTY);
+	unsigned ix = (policy >> POLICY_ENCRYPT_IX);
+	passert(ix < elemsof(ipsec_db_sa));
+	return &ipsec_db_sa[ix];
+}
 
 #undef AD
 #undef AD_NULL

@@ -21,7 +21,6 @@
  * WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
  * or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
  * for more details.
- *
  */
 
 #include "defs.h"
@@ -39,13 +38,36 @@
 #include "iface.h"
 #include "pending.h"		/* for connection_is_pending() */
 
+typedef struct {
+	struct logger *logger;
+	unsigned level;
+} indent_t;
+
+#define TS_INDENT "ts:%*s "
+#define ts_indent indent.level*2, ""
+#define dbg_ts(FORMAT, ...) ldbg(indent.logger, TS_INDENT""FORMAT, ts_indent, ##__VA_ARGS__)
+
+struct narrowed_traffic_selector {
+	const char *name;
+	int port;
+	const struct ip_protocol *protocol;
+	ip_range range;
+};
+
+struct narrowed_traffic_selectors {
+	bool ok;
+	struct narrowed_traffic_selector i;
+	struct narrowed_traffic_selector r;
+};
+
 /*
  * While the RFC seems to suggest that the traffic selectors come in
  * pairs, strongswan, at least, doesn't.
  */
 
 struct traffic_selectors {
-	const char *name;
+	const char *ts_name;
+	const char *end_name;
 	bool contains_sec_label;
 	unsigned nr;
 	/* ??? is 16 an undocumented limit - IKEv2 has no limit */
@@ -59,10 +81,12 @@ struct traffic_selector_payloads {
 
 static const struct traffic_selector_payloads empty_traffic_selectors = {
 	.i = {
-		.name = "TSi",
+		.ts_name = "TSi",
+		.end_name = "initiator",
 	},
 	.r = {
-		.name = "TSr",
+		.ts_name = "TSr",
+		.end_name = "responder",
 	},
 };
 
@@ -77,13 +101,22 @@ enum fit {
 	END_WIDER_THAN_TS,
 };
 
-
-static const char *fit_string(enum fit fit)
+static const char *str_end_fit_ts(enum fit fit)
 {
 	switch (fit) {
-	case END_EQUALS_TS: return "==";
-	case END_NARROWER_THAN_TS: return "<=";
-	case END_WIDER_THAN_TS: return ">=";
+	case END_EQUALS_TS: return /*end*/"EQUALS"/*ts*/;
+	case END_NARROWER_THAN_TS: return /*end*/"NARROWER-THAN"/*ts*/;
+	case END_WIDER_THAN_TS: return /*end*/"WIDER-THAN"/*ts*/;
+	default: bad_case(fit);
+	}
+}
+
+static const char *str_fit_story(enum fit fit)
+{
+	switch (fit) {
+	case END_EQUALS_TS: return "must match";
+	case END_NARROWER_THAN_TS: return "use END, but must fit within TS";
+	case END_WIDER_THAN_TS: return "use TS, but must fit within END";
 	default: bad_case(fit);
 	}
 }
@@ -104,18 +137,16 @@ void dbg_v2_ts(const struct traffic_selector *ts, const char *prefix, ...)
 	}
 }
 
-static void traffic_selector_to_end(const struct traffic_selector *ts, struct end *end,
-				    const char *story)
+static void traffic_selector_to_end(const struct narrowed_traffic_selector *n,
+				    struct end *end, const char *story)
 {
-	dbg_v2_ts(ts, "%s() %s", __func__, story);
-	ip_subnet subnet;
-	happy(range_to_subnet(ts->net, &subnet));
-	const ip_protocol *protocol = protocol_by_ipproto(ts->ipprotoid);
-	/* XXX: check port range valid */
-	ip_port port = ip_hport(ts->startport);
-	end->client = selector_from_subnet_protocol_port(subnet, protocol, port);
+	range_buf rb;
+	dbg("%s() %s; protocol=%s port=%d range=%s",
+	    __func__, story, n->protocol->name, n->port, str_range(&n->range, &rb));
+	ip_port port = ip_hport(n->port);
+	end->client = selector_from_range_protocol_port(n->range, n->protocol, port);
 	/* redundant? */
-	end->has_client = !selector_eq_address(end->client, end->host_addr);
+	end->has_client = !selector_eq_address(end->client, end->host->addr);
 }
 
 /* rewrite me with address_as_{chunk,shunk}()? */
@@ -149,7 +180,7 @@ struct traffic_selector traffic_selector_from_end(const struct end *e, const cha
 	 * ICMPv6(58) we only support providing Type, not Code, eg
 	 * protoport=1/1
 	 */
-	if (e->client.hport == 0 || e->config->protoport.has_port_wildcard) {
+	if (e->client.hport == 0 || e->config->client.protoport.has_port_wildcard) {
 		ts.startport = 0;
 		ts.endport = 65535;
 	} else {
@@ -291,7 +322,6 @@ static struct traffic_selector impair_ts_to_subnet(const struct traffic_selector
 	return ts_ret;
 }
 
-
 static struct traffic_selector impair_ts_to_supernet(const struct traffic_selector ts)
 {
 	struct traffic_selector ts_ret = ts;
@@ -383,19 +413,19 @@ static bool v2_parse_tss(struct payload_digest *const ts_pd,
 			 struct logger *logger)
 {
 	dbg("%s: parsing %u traffic selectors",
-	    tss->name, ts_pd->payload.v2ts.isat_num);
+	    tss->ts_name, ts_pd->payload.v2ts.isat_num);
 
 	if (ts_pd->payload.v2ts.isat_num == 0) {
 		llog(RC_LOG, logger,
 		     "%s payload contains no entries when at least one is expected",
-		     tss->name);
+		     tss->ts_name);
 		return false;
 	}
 
 	if (ts_pd->payload.v2ts.isat_num >= elemsof(tss->ts)) {
 		llog(RC_LOG, logger,
 		     "%s contains %d entries which exceeds hardwired max of %zu",
-		     tss->name, ts_pd->payload.v2ts.isat_num, elemsof(tss->ts));
+		     tss->ts_name, ts_pd->payload.v2ts.isat_num, elemsof(tss->ts));
 		return false;	/* won't fit in array */
 	}
 
@@ -433,7 +463,7 @@ static bool v2_parse_tss(struct payload_digest *const ts_pd,
 			if (ts->startport > ts->endport) {
 				llog(RC_LOG, logger,
 				     "%s traffic selector %d has an invalid port range - ignored",
-				     tss->name, tss->nr);
+				     tss->ts_name, tss->nr);
 				continue;
 			}
 
@@ -519,7 +549,7 @@ static bool v2_parse_tss(struct payload_digest *const ts_pd,
 		tss->nr++;
 	}
 
-	dbg("%s: parsed %d traffic selectors", tss->name, tss->nr);
+	dbg("%s: parsed %d traffic selectors", tss->ts_name, tss->nr);
 	return true;
 }
 
@@ -538,76 +568,48 @@ static bool v2_parse_tsp(const struct msg_digest *md,
 	return true;
 }
 
-#define MATCH_PREFIX "        "
-
 /*
  * Check if our policy's protocol (proto) matches the Traffic Selector
  * protocol (ts_proto).
  */
 
-static int narrow_protocol(const struct end *end,
-			   const struct traffic_selectors *tss,
-			   enum fit fit, unsigned index)
+static const struct ip_protocol *narrow_protocol(const struct end *end,
+						 const struct traffic_selectors *tss,
+						 enum fit fit, unsigned index,
+						 indent_t indent)
 {
 	const struct traffic_selector *ts = &tss->ts[index];
-	int protocol = -1;
+	int ipproto = -1;
 
 	switch (fit) {
 	case END_EQUALS_TS:
 		if (end->client.ipproto == ts->ipprotoid) {
-			protocol = end->client.ipproto;
+			ipproto = end->client.ipproto;
 		}
 		break;
 	case END_NARROWER_THAN_TS:
 		if (ts->ipprotoid == 0 /* wild-card */ ||
 		    ts->ipprotoid == end->client.ipproto) {
-			protocol = end->client.ipproto;
+			ipproto = end->client.ipproto;
 		}
 		break;
 	case END_WIDER_THAN_TS:
 		if (end->client.ipproto == 0 /* wild-card */ ||
 		    end->client.ipproto == ts->ipprotoid) {
-			protocol = ts->ipprotoid;
+			ipproto = ts->ipprotoid;
 		}
 		break;
 	default:
 		bad_case(fit);
 	}
-	dbg(MATCH_PREFIX "narrow protocol end=%s%d %s %s[%u]=%s%d: %d",
-	    end->client.ipproto == 0 ? "*" : "", end->client.ipproto,
-	    fit_string(fit),
-	    tss->name, index, ts->ipprotoid == 0 ? "*" : "", ts->ipprotoid,
-	    protocol);
+	const struct ip_protocol *protocol = ipproto >= 0 ? protocol_by_ipproto(ipproto) : NULL;
+	dbg_ts("narrow protocol: END %s.client.ipproto=%s%d %s TS %s[%u]=%s%d ==> %s (%s)",
+	       tss->end_name, end->client.ipproto == 0 ? "*" : "", end->client.ipproto,
+	       str_end_fit_ts(fit),
+	       tss->ts_name, index, ts->ipprotoid == 0 ? "*" : "", ts->ipprotoid,
+	       (protocol == NULL ? "<unset>" : protocol->name),
+	       str_fit_story(fit));
 	return protocol;
-}
-
-static int score_narrow_protocol(const struct end *end,
-				 const struct traffic_selectors *tss,
-				 enum fit fit, unsigned index)
-{
-	int f;	/* strength of match */
-
-	int protocol = narrow_protocol(end, tss, fit, index);
-	if (protocol == 0) {
-		f = 255;	/* ??? odd value */
-	} else if (protocol > 0) {
-		f = 1;
-	} else {
-		f = 0;
-	}
-	LSWDBGP(DBG_BASE, buf) {
-		const struct traffic_selector *ts = &tss->ts[index];
-		jam(buf, MATCH_PREFIX "match end->client.ipproto=%s%d %s %s[%u].ipprotoid=%s%d: ",
-			end->client.ipproto == 0 ? "*" : "", end->client.ipproto,
-			fit_string(fit),
-			tss->name, index, ts->ipprotoid == 0 ? "*" : "", ts->ipprotoid);
-		if (f > 0) {
-			jam(buf, "YES fitness %d", f);
-		} else {
-			jam(buf, "NO");
-		}
-	}
-	return f;
 }
 
 /*
@@ -615,84 +617,61 @@ static int score_narrow_protocol(const struct end *end,
  *
  * Returns 0 (all ports), a specific port number, or -1 (no luck).
  *
- * Since 'struct end' only describes all-ports or a single port; only
- * narrow to that.
+ * Since 'struct end' only describes all-ports or a single port; can
+ * only narrow to that.
  */
 
 static int narrow_port(const struct end *end,
 		       const struct traffic_selectors *tss,
-		       enum fit fit, unsigned index)
+		       enum fit fit, unsigned index,
+		       indent_t indent)
 {
 	passert(index < tss->nr);
 	const struct traffic_selector *ts = &tss->ts[index];
 
 	int end_low = end->client.hport;
 	int end_high = end->client.hport == 0 ? 65535 : end->client.hport;
-	int port = -1;
+	int port_low = -1;
+	int port_high = -1;
 
 	switch (fit) {
 	case END_EQUALS_TS:
 		if (end_low == ts->startport && ts->endport == end_high) {
-			/* end=ts=0-65535 || end=ts=N-N */
-			port = end_low;
+			/* end=ts=[0..65535] || end=ts=[N..N] */
+			port_low = end_low;
+			port_high = end_high;
 		}
 		break;
 	case END_NARROWER_THAN_TS:
 		if (ts->startport <= end_low && end_high <= ts->endport) {
-			/* end=ts=0-65535 || ts=N<=end<=M */
-			port = end_low;
+			/* end=ts=[0..65535] || ts=N<=end<=M */
+			port_low = end_low;
+			port_high = end_high;
 		}
 		break;
 	case END_WIDER_THAN_TS:
 		if (end_low < ts->startport && ts->endport < end_high &&
 		    ts->startport == ts->endport) {
-			/*ts=0<N-N<65535*/
-			port = ts->startport;
+			/*ts=0<[N..N]<65535*/
+			port_low = ts->startport;
+			port_high = ts->endport;
 		} else if (end_low == ts->startport && ts->endport == end_high) {
-			/* end=ts=0-65535 || end=ts=N-N */
-			port = ts->startport;
+			/* end=ts=[0..65535] || end=ts=[N..N] */
+			port_low = ts->startport;
+			port_high = ts->endport;
 		}
 		break;
 	default:
 		bad_case(fit);
 	}
-	dbg(MATCH_PREFIX "narrow port end=%u..%u %s %s[%u]=%u..%u: %d",
-	    end_low, end_high,
-	    fit_string(fit),
-	    tss->name, index, ts->startport, ts->endport,
-	    port);
-	return port;
+	dbg_ts("narrow port: END %s.client.port=%u..%u %s TS %s[%u]=%u..%u ==> %d..%d(%d) (%s)",
+	       tss->end_name, end_low, end_high,
+	       str_end_fit_ts(fit),
+	       tss->ts_name, index, ts->startport, ts->endport,
+	       port_low, port_high, port_low,
+	       str_fit_story(fit));
+	return port_low;
 }
-
-/*
- * Assign a score to the narrowed port, rationale for score lost in
- * time?
- */
-
-static int score_narrow_port(const struct end *end,
-			     const struct traffic_selectors *tss,
-			     enum fit fit, unsigned index)
-{
-	int f;	/* strength of match */
-
-	int port = narrow_port(end, tss, fit, index);
-	if (port > 0) {
-		f = 1;
-	} else if (port == 0) {
-		f = 65536; /* from 1 + 65535-0 */
-	} else {
-		f = 0;
-	}
-	if (f > 0) {
-		dbg(MATCH_PREFIX "  %s[%u] port match: YES fitness %d",
-		    tss->name, index, f);
-	} else {
-		dbg(MATCH_PREFIX "  %s[%u] port match: NO",
-		    tss->name, index);
-	}
-	return f;
-}
-
 
 /*
  * Does TS fit inside of END?
@@ -705,21 +684,11 @@ static int score_narrow_port(const struct end *end,
  *       a single CIDR
  */
 
-static int score_address_range(const struct end *end,
-			       const struct traffic_selectors *tss,
-			       enum fit fit, unsigned index)
+static ip_range narrow_range(const struct end *end,
+			     const struct traffic_selectors *tss,
+			     enum fit fit,
+			     unsigned index, indent_t indent)
 {
-	const struct traffic_selector *ts = &tss->ts[index];
-	/*
-	 * Pre-compute possible fit --- sum of bits gives how good a
-	 * fit this is.
-	 */
-	int ts_range = range_host_bits(ts->net);
-	int maskbits = end->client.maskbits;
-	int fitbits = maskbits + ts_range;
-
-	int f = 0;
-
 	/*
 	 * NOTE: Our parser/config only allows 1 CIDR, however IKEv2
 	 *       ranges can be non-CIDR for now we really
@@ -727,126 +696,192 @@ static int score_address_range(const struct end *end,
 	 *
 	 * XXX: so what is CIDR?
 	 */
-	ip_range range = selector_range(end->client);
+	const struct traffic_selector *ts = &tss->ts[index];
+	ip_range range = unset_range;
+	ip_range client_range = selector_range(end->client);
 	switch (fit) {
 	case END_EQUALS_TS:
-		if (range_eq_range(range, ts->net)) {
-			f = fitbits;
+		if (range_eq_range(client_range, ts->net)) {
+			range = client_range;
 		}
 		break;
 	case END_NARROWER_THAN_TS:
-		if (range_in_range(range, ts->net)) {
-			f = fitbits;
+		if (range_in_range(client_range, ts->net)) {
+			range = client_range;
 		}
 		break;
 	case END_WIDER_THAN_TS:
-		if (range_in_range(ts->net, range)) {
-			f = fitbits;
+		if (range_in_range(ts->net, client_range)) {
+			range = ts->net;
 		}
 		break;
 	default:
 		bad_case(fit);
 	}
 
-	/*
-	 * comparing for ports for finding better local policy
-	 *
-	 * XXX: why do this?
-	 */
-	/* ??? arbitrary modification to objective function */
-	if (end->client.hport != 0 &&
-	    ts->startport == end->client.hport &&
-	    ts->endport == end->client.hport)
-		f = f << 1;
+	selector_buf cb;
+	range_buf tsb, rb;
+	dbg_ts("narrow range: END %s.client.selector=%s %s TS %s[%u]=%s ==> %s (%s)",
+	       tss->end_name, str_selector(&end->client, &cb),
+	       str_end_fit_ts(fit),
+	       tss->ts_name, index, str_range(&ts->net, &tsb),
+	       str_range(&range, &rb), str_fit_story(fit));
+	return range;
+}
 
-	LSWDBGP(DBG_BASE, buf) {
-	    jam(buf, MATCH_PREFIX "match address end->client=");
-	    jam_selector_subnet_port(buf, &end->client);
-	    jam(buf, " %s %s[%u]net=", fit_string(fit), tss->name, index);
-	    jam_range(buf, &ts->net);
-	    jam(buf, ": ");
-	    if (f > 0) {
-		jam(buf, "YES fitness %d", f);
-	    } else {
-		jam(buf, "NO");
-	    }
+static bool narrow_ts_end(struct narrowed_traffic_selector *n,
+			  const struct end *end,
+			  const struct traffic_selectors *tss,
+			  enum fit fit, unsigned index,
+			  indent_t indent)
+{
+	passert(tss->nr >= 1);
+	*n = (struct narrowed_traffic_selector) {
+		.name = tss->end_name,
+	};
+
+	const struct traffic_selector *ts = &tss->ts[index];
+	switch (ts->ts_type) {
+	case IKEv2_TS_IPV4_ADDR_RANGE:
+	case IKEv2_TS_IPV6_ADDR_RANGE:
+		break;
+	default:
+		return false;
 	}
+
+	n->port = narrow_port(end, tss, fit, index, indent);
+	if (n->port < 0) {
+		dbg_ts("skipping; %s port too wide", tss->ts_name);
+		return false;
+	}
+
+	n->protocol = narrow_protocol(end, tss, fit, index, indent);
+	if (n->protocol == NULL) {
+		dbg_ts("skipping; %s protocol too wide", tss->ts_name);
+		return false;
+	}
+
+	n->range = narrow_range(end, tss, fit, index, indent);
+	if (range_is_unset(&n->range)) {
+		dbg_ts("skipping; %s range too wide", tss->ts_name);
+		return false;
+	}
+
+	return true;
+}
+
+static struct narrowed_traffic_selectors narrow_tss_ends(struct ends *ends,
+							 const struct traffic_selector_payloads *tsp,
+							 enum fit fit, unsigned index,
+							 indent_t indent)
+{
+	struct narrowed_traffic_selectors n = {
+		.ok = false, /* until proven */
+	};
+
+	/* Remember: THAT=INITIATOR; THIS=RESPONDER. */
+
+	if (!narrow_ts_end(&n.i, ends->i, &tsp->i, fit, index, indent)) {
+		return n;
+	}
+
+	if (!narrow_ts_end(&n.r, ends->r, &tsp->r, fit, index, indent)) {
+		return n;
+	}
+
+	n.ok = true;
+	return n;
+}
+
+static int score_narrowed_protocol(const struct narrowed_traffic_selector *ts,
+				   indent_t indent)
+{
+	int f;	/* strength of match */
+	if (ts->protocol == NULL) {
+		f = 0;
+	} else if (ts->protocol == &ip_protocol_all) {
+		f = 255;	/* ??? odd value */
+	} else {
+		f = 1;
+	}
+
+	dbg_ts("%s: narrowed %s protocol %s has fitness %d",
+	       (f > 0 ? "YES" : "NO"),
+	       ts->name,
+	       (ts->protocol == NULL ? "<unset>" : ts->protocol->name),
+	       f);
+	return f;
+}
+
+/*
+ * Assign a score to the narrowed port, rationale for score lost in
+ * time?
+ */
+
+static int score_narrowed_port(const struct narrowed_traffic_selector *ts,
+			       indent_t indent)
+{
+	int f;	/* strength of match */
+	if (ts->port > 0) {
+		f = 1;
+	} else if (ts->port == 0) {
+		f = 65536; /* from 1 + 65535-0 */
+	} else {
+		f = 0;
+	}
+
+	dbg_ts("%s: narrowed %s port %d has fitness %d",
+	       f > 0 ? "YES" : "NO", ts->name, ts->port, f);
+	return f;
+}
+
+static int score_narrowed_range(const struct narrowed_traffic_selector *ts,
+				indent_t indent)
+{
+	int f;
+	if (range_is_unset(&ts->range)) {
+		f = 0;
+	} else {
+		f = range_prefix_len(ts->range) + 1;
+	}
+
+	range_buf rb;
+	dbg_ts("%s: narrowed %s address-range %s has fitness %d",
+	       (f > 0 ? "YES" : "NO"), ts->name, str_range(&ts->range, &rb), f);
 	return f;
 }
 
 struct score {
 	bool ok;
-	int address;
+	int range;
 	int port;
 	int protocol;
 };
 
-static struct score score_end(const struct end *end,
-			      const struct traffic_selectors *tss,
-			      enum fit fit, unsigned index)
+static struct score score_narrowed_ts(const struct narrowed_traffic_selector *ts,
+				      indent_t indent)
 {
-	const struct traffic_selector *ts = &tss->ts[index];
-
-	LSWDBGP(DBG_BASE, buf) {
-		jam(buf, "    %s[%u]", tss->name, index);
-		if (ts->sec_label.len > 0) {
-			jam(buf, " sec_label=");
-			jam_sanitized_hunk(buf, ts->sec_label);
-		} else {
-			range_buf ts_net;
-			jam(buf, " net=%s iporotoid=%d {start,end}port=%d..%d",
-			    str_range(&ts->net, &ts_net),
-			    ts->ipprotoid,
-			    ts->startport,
-			    ts->endport);
-		}
-	}
+	indent.level++;
 
 	struct score score = {
 		.ok = false,
 	};
 
-	switch(ts->ts_type) {
-	case IKEv2_TS_IPV4_ADDR_RANGE:
-	case IKEv2_TS_IPV6_ADDR_RANGE:
-		score.address = score_address_range(end, tss, fit, index);
-		if (score.address <= 0) {
-			return score;
-		}
-		score.port = score_narrow_port(end, tss, fit, index);
-		if (score.port <= 0) {
-			return score;
-		}
-		score.protocol = score_narrow_protocol(end, tss, fit, index);
-		if (score.protocol <= 0) {
-			return score;
-		}
-		score.ok = true;
-		return score;
-	case IKEv2_TS_SECLABEL:
-	default:
+	score.range = score_narrowed_range(ts, indent);
+	if (score.range <= 0) {
 		return score;
 	}
-}
-
-struct best_score {
-	bool ok;
-	int address;
-	int port;
-	int protocol;
-	const struct traffic_selector *tsi;
-	const struct traffic_selector *tsr;
-};
-#define  NO_SCORE { .ok = false, .address = -1, .port = -1, .protocol = -1, }
-
-static bool score_gt(const struct best_score *score, const struct best_score *best)
-{
-	return (score->address > best->address ||
-		(score->address == best->address &&
-		 score->port > best->port) ||
-		(score->address == best->address &&
-		 score->port == best->port &&
-		 score->protocol > best->protocol));
+	score.port = score_narrowed_port(ts, indent);
+	if (score.port <= 0) {
+		return score;
+	}
+	score.protocol = score_narrowed_protocol(ts, indent);
+	if (score.protocol <= 0) {
+		return score;
+	}
+	/* made it! */
+	score.ok = true;
+	return score;
 }
 
 /*
@@ -886,7 +921,8 @@ static bool score_gt(const struct best_score *score, const struct best_score *be
 static bool check_tss_sec_label(const struct traffic_selectors *tss,
 				chunk_t config_sec_label,
 				shunk_t *selected_sec_label,
-				struct logger *logger)
+				struct logger *logger,
+				indent_t indent)
 {
 	passert(tss->contains_sec_label);
 
@@ -901,13 +937,13 @@ static bool check_tss_sec_label(const struct traffic_selectors *tss,
 
 		if (!sec_label_within_range("Traffic Selector",
 					    ts->sec_label, config_sec_label, logger)) {
-			dbg("ikev2ts: %s sec_label="PRI_SHUNK" is not within range connection sec_label="PRI_SHUNK,
-			    tss->name, pri_shunk(ts->sec_label), pri_shunk(config_sec_label));
+			dbg_ts("%s sec_label="PRI_SHUNK" is not within range connection sec_label="PRI_SHUNK,
+			       tss->ts_name, pri_shunk(ts->sec_label), pri_shunk(config_sec_label));
 			continue;
 		}
 
-		dbg("ikev2ts: received %s label within range of our security label",
-		    tss->name);
+		dbg_ts("received %s label within range of our security label",
+		    tss->ts_name);
 
 		/* XXX we return the first match.  Should we return the best? */
 		*selected_sec_label = ts->sec_label;	/* first match */
@@ -920,12 +956,13 @@ static bool check_tss_sec_label(const struct traffic_selectors *tss,
 static bool score_tsp_sec_label(const struct traffic_selector_payloads *tsp,
 				chunk_t config_sec_label,
 				shunk_t *selected_sec_label,
-				struct logger *logger)
+				struct logger *logger,
+				indent_t indent)
 {
 	if (config_sec_label.len == 0) {
 		/* This endpoint is not configured to use labeled IPsec. */
 		if (tsp->i.contains_sec_label || tsp->r.contains_sec_label) {
-			dbg("error: received sec_label but this end is *not* configured to use sec_label");
+			dbg_ts("error: received sec_label but this end is *not* configured to use sec_label");
 			return false;
 		}
 		/* No sec_label was found and none was expected */
@@ -936,12 +973,12 @@ static bool score_tsp_sec_label(const struct traffic_selector_payloads *tsp,
 	passert(vet_seclabel(HUNK_AS_SHUNK(config_sec_label)) == NULL);
 
 	if (!tsp->i.contains_sec_label || !tsp->r.contains_sec_label) {
-		dbg("error: connection requires sec_label but not received TSi/TSr with sec_label");
+		dbg_ts("error: connection requires sec_label but not received TSi/TSr with sec_label");
 		return false;
 	}
 
-	if (!check_tss_sec_label(&tsp->i, config_sec_label, selected_sec_label, logger) ||
-	    !check_tss_sec_label(&tsp->r, config_sec_label, selected_sec_label, logger)) {
+	if (!check_tss_sec_label(&tsp->i, config_sec_label, selected_sec_label, logger, indent) ||
+	    !check_tss_sec_label(&tsp->r, config_sec_label, selected_sec_label, logger, indent)) {
 		return false;
 	}
 
@@ -949,63 +986,90 @@ static bool score_tsp_sec_label(const struct traffic_selector_payloads *tsp,
 	return true;
 }
 
-static struct best_score score_ends_iprange(enum fit fit,
-					    const struct connection *d,
-					    const struct ends *ends,
-					    const struct traffic_selector_payloads *tsp)
+struct best_score {
+	bool ok;
+	int range;
+	int port;
+	int protocol;
+	struct narrowed_traffic_selectors n;
+};
+#define  NO_SCORE { .ok = false, .range = -1, .port = -1, .protocol = -1, }
+
+static bool score_gt(const struct best_score *score, const struct best_score *best)
 {
-	if (DBGP(DBG_BASE)) {
-		selector_buf ei3;
-		selector_buf er3;
-		connection_buf cib;
-		DBG_log("evaluating local "PRI_CONNECTION" "PRI_CO" I=%s:%d/%d R=%s:%d/%d fit %s%s to remote:",
-			pri_connection(d, &cib), pri_co(d->serialno),
-			str_selector_subnet_port(&ends->i->client, &ei3),
-			ends->i->client.ipproto,
-			ends->i->client.hport,
-			str_selector_subnet_port(&ends->r->client, &er3),
-			ends->r->client.ipproto,
-			ends->r->client.hport,
-			fit_string(fit),
-			(is_virtual_connection(d) ? " (virt)" : ""));
-	}
+	return ((score->range > best->range) ||
+		(score->range == best->range && score->port > best->port) ||
+		(score->range == best->range && score->port == best->port && score->protocol > best->protocol));
+}
+
+static struct best_score score_ends(enum fit fit,
+				    const struct connection *d,
+				    const struct ends *ends,
+				    const struct traffic_selector_payloads *tsp,
+				    indent_t indent)
+{
+	selector_buf ei3;
+	selector_buf er3;
+	dbg_ts("evaluating%s END %s=%s:%d/%d %s=%s:%d/%d %s TS:",
+	       (is_virtual_connection(d) ? " (virt)" : ""),
+	       tsp->i.end_name, str_selector_subnet_port(&ends->i->client, &ei3),
+	       ends->i->client.ipproto,
+	       ends->i->client.hport,
+	       tsp->r.end_name, str_selector_subnet_port(&ends->r->client, &er3),
+	       ends->r->client.ipproto,
+	       ends->r->client.hport,
+	       str_end_fit_ts(fit));
+
+	indent.level++;
 
 	struct best_score best_score = NO_SCORE;
 
 	/* compare tsi/r array to this/that, evaluating how well it fits */
 	for (unsigned tsi_n = 0; tsi_n < tsp->i.nr; tsi_n++) {
-		const struct traffic_selector *tni = &tsp->i.ts[tsi_n];
+
+		struct narrowed_traffic_selector narrowed_tsi;
+		if (!narrow_ts_end(&narrowed_tsi, ends->i, &tsp->i, fit, tsi_n, indent)) {
+			continue;
+		}
 
 		/* choice hardwired for IPrange and sec_label */
-		struct score score_i = score_end(ends->i, &tsp->i, fit, tsi_n);
+		struct score score_i = score_narrowed_ts(&narrowed_tsi, indent);
 		if (!score_i.ok) {
 			continue;
 		}
 
 		for (unsigned tsr_n = 0; tsr_n < tsp->r.nr; tsr_n++) {
-			const struct traffic_selector *tnr = &tsp->r.ts[tsr_n];
 
-			struct score score_r = score_end(ends->r, &tsp->r, fit, tsr_n);
+			struct narrowed_traffic_selector narrowed_tsr;
+			if (!narrow_ts_end(&narrowed_tsr, ends->r, &tsp->r, fit, tsr_n, indent)) {
+				continue;
+			}
+
+			struct score score_r = score_narrowed_ts(&narrowed_tsr, indent);
 			if (!score_r.ok) {
 				continue;
 			}
 			struct best_score score = {
 				.ok = true,
 				/* ??? this objective function is odd and arbitrary */
-				.address = (score_i.address << 8) + score_r.address,
+				.range = (score_i.range << 8) + score_r.range,
 				/* ??? arbitrary objective function */
 				.port = score_i.port + score_r.port,
 				/* ??? arbitrary objective function */
 				.protocol = score_i.protocol + score_r.protocol,
 				/* which one */
-				.tsi = tni, .tsr = tnr,
+				.n = {
+					.ok = true,
+					.i = narrowed_tsi,
+					.r = narrowed_tsr,
+				},
 			};
 
 			/* score >= best_score? */
 			if (score_gt(&score, &best_score)) {
 				best_score = score;
-				dbg("best fit so far: TSi[%d] TSr[%d]",
-				    tsi_n, tsr_n);
+				dbg_ts("best score so far: TSi[%d] TSr[%d]",
+				       tsi_n, tsr_n);
 			}
 		}
 	}
@@ -1013,13 +1077,14 @@ static struct best_score score_ends_iprange(enum fit fit,
 	return best_score;
 }
 
-static bool v2_child_connection_probably_shared(struct child_sa *child)
+static bool v2_child_connection_probably_shared(struct child_sa *child,
+						indent_t indent)
 {
 	struct connection *c = child->sa.st_connection;
 
 	if (connection_is_pending(c)) {
-		dbg("#%lu connection is also pending; but what about pending for this state???",
-		    child->sa.st_serialno);
+		dbg_ts("#%lu connection is also pending; but what about pending for this state???",
+		       child->sa.st_serialno);
 		return true;
 	}
 
@@ -1031,101 +1096,62 @@ static bool v2_child_connection_probably_shared(struct child_sa *child)
 			continue;
 		}
 		if (st == &child->sa) {
-			dbg("ignoring ourselves #%lu sharing connection %s",
-			    st->st_serialno, c->name);
+			dbg_ts("ignoring ourselves #%lu sharing connection %s",
+			       st->st_serialno, c->name);
 			continue;
 		}
 		if (st == &ike->sa) {
-			dbg("ignoring IKE SA #%lu sharing connection %s with #%lu",
-			    st->st_serialno, c->name, child->sa.st_serialno);
+			dbg_ts("ignoring IKE SA #%lu sharing connection %s with #%lu",
+			       st->st_serialno, c->name, child->sa.st_serialno);
 			continue;
 		}
-		dbg("#%lu and #%lu share connection %s",
-		    child->sa.st_serialno, st->st_serialno,
-		    c->name);
+		dbg_ts("#%lu and #%lu share connection %s",
+		       child->sa.st_serialno, st->st_serialno,
+		       c->name);
 		return true;
 	}
 
 	return false;
 }
 
-struct narrowed_ts {
-	bool ok;
-	int tsi_port;
-	int tsi_protocol;
-	int tsr_port;
-	int tsr_protocol;
-};
-
-static struct narrowed_ts narrow_request_ts(struct connection *c,
-					    const struct traffic_selector_payloads *tsp,
-					    enum fit fit)
-{
-	struct narrowed_ts n = {
-		.ok = false, /* until proven */
-	};
-
-	passert(tsp->i.nr >= 1);
-	n.tsi_port = narrow_port(&c->spd.that, &tsp->i, fit, 0);
-	if (n.tsi_port < 0) {
-		dbg("    skipping; TSi port too wide");
-		return n;
-	}
-
-	n.tsi_protocol = narrow_protocol(&c->spd.that, &tsp->r, fit, 0);
-	if (n.tsi_protocol < 0) {
-		dbg("    skipping; TSi protocol too wide");
-		return n;
-	}
-
-	passert(tsp->r.nr >= 1);
-	n.tsr_port = narrow_port(&c->spd.this, &tsp->r, fit, 0);
-	if (n.tsr_port < 0) {
-		dbg("    skipping; TSr port too wide");
-		return n;
-	}
-
-	n.tsr_protocol = narrow_protocol(&c->spd.this, &tsp->r, fit, 0);
-	if (n.tsr_protocol < 0) {
-		dbg("    skipping; TSr protocol too wide");
-		return n;
-	}
-
-	n.ok = true;
-	return n;
-}
-
 static void scribble_request_ts_on_connection(struct child_sa *child,
 					      struct connection *c,
-					      struct narrowed_ts n)
+					      struct narrowed_traffic_selectors n,
+					      indent_t indent)
 {
 	if (c != child->sa.st_connection) {
 		connection_buf from, to;
-		dbg("  switching #%lu from "PRI_CONNECTION" to just-instantiated "PRI_CONNECTION,
-		    child->sa.st_serialno,
-		    pri_connection(child->sa.st_connection, &from),
-		    pri_connection(c, &to));
+		dbg_ts("switching #%lu from "PRI_CONNECTION" to just-instantiated "PRI_CONNECTION,
+		       child->sa.st_serialno,
+		       pri_connection(child->sa.st_connection, &from),
+		       pri_connection(c, &to));
 	} else {
 		connection_buf cib;
-		dbg("  overwrote #%lu connection "PRI_CONNECTION,
-		    child->sa.st_serialno, pri_connection(c, &cib));
+		dbg_ts("overwrote #%lu connection "PRI_CONNECTION,
+		       child->sa.st_serialno, pri_connection(c, &cib));
 	}
 
-	/* hack */
-	dbg("XXX: updating best connection's ports/protocols");
-	update_selector_hport(&c->spd.this.client, n.tsr_port);
-	update_selector_hport(&c->spd.that.client, n.tsi_port);
-	update_selector_ipproto(&c->spd.this.client, n.tsr_protocol);
-	update_selector_ipproto(&c->spd.that.client, n.tsi_protocol);
+	/*
+	 * hack
+	 *
+	 * Responder processing a request so THIS==RESPONDER and
+	 * THAT=INITIATOR.
+	 */
+	dbg_ts("XXX: updating best connection's ports/protocols");
+	c->spd.this.client = selector_from_range_protocol_port(n.r.range, n.r.protocol, ip_hport(n.r.port));
+	c->spd.that.client = selector_from_range_protocol_port(n.i.range, n.i.protocol, ip_hport(n.i.port));
 }
 
 /*
- * Find the best connection, possibly scribbling on the just
- * instantiated child, possibly instantiating a new connection.
+ * Find the best connection: possibly scribbling on the just
+ * instantiated child; possibly instantiating a new connection;
+ * possibly giving up.
  */
+
 bool v2_process_request_ts_payloads(struct child_sa *child,
 				    const struct msg_digest *md)
 {
+	indent_t indent = {child->sa.st_logger, 0};
 	passert(v2_msg_role(md) == MESSAGE_REQUEST);
 	passert(child->sa.st_sa_role == SA_RESPONDER);
 
@@ -1134,12 +1160,9 @@ bool v2_process_request_ts_payloads(struct child_sa *child,
 		return false;
 	}
 
-
-	struct connection *const c = child->sa.st_connection;
-
 	/*
 	 * Start with nothing.  The loop then evaluates each
-	 * connection, including C.
+	 * connection, including the child's existing connection.
 	 *
 	 * Note in particular the code that allows C to be evaluated
 	 * when it is an ID_NULL OE instance (normally these are
@@ -1157,36 +1180,79 @@ bool v2_process_request_ts_payloads(struct child_sa *child,
 		.selected_sec_label = null_shunk,
 	};
 
+#define CONNECTION_POLICIES	(POLICY_DONT_REKEY |		\
+				 POLICY_REAUTH |		\
+				 POLICY_OPPORTUNISTIC |		\
+				 POLICY_GROUP |			\
+				 POLICY_GROUTED |		\
+				 POLICY_GROUPINSTANCE |		\
+				 POLICY_UP |			\
+				 POLICY_XAUTH |			\
+				 POLICY_MODECFG_PULL |		\
+				 POLICY_AGGRESSIVE |		\
+				 POLICY_OVERLAPIP |		\
+				 POLICY_IKEV2_ALLOW_NARROWING)
+
 	/*
-	 * XXX: It's performing two searches:
+	 * XXX: This double loop is performing two searches:
 	 *
 	 * - look for any matching local<->remote address: aka INSTANCE
 	 * - look for any matching local<->* address: aka all TEMPLATEs
+	 *
+	 * If the connection has POLICY_IKEV2_ALLOW_NARROWING then
+	 * score ends using the comparison END_NARROWER_THAN_TS (else
+	 * equality).
 	 */
 
-	dbg("looking for better host pair");
+	connection_buf cb;
+	policy_buf pb;
+	struct connection *const c = child->sa.st_connection;
+	dbg_ts("looking to best connection "PRI_CONNECTION" "PRI_CO" with policy <%s>:",
+	       pri_connection(c, &cb), pri_co(c->serialno),
+	       str_policy(c->policy & CONNECTION_POLICIES, &pb));
 
 	const ip_address local = md->iface->ip_dev->id_address;
 	FOR_EACH_THING(remote, endpoint_address(md->sender), unset_address) {
+		indent.level = 1;
+
+		address_buf rab, lab;
+		dbg_ts("searching host_pair %s->%s",
+		       str_address(&remote, &rab), str_address(&local, &lab));
 
 		FOR_EACH_HOST_PAIR_CONNECTION(local, remote, d) {
+			indent.level = 2;
 
+			/* XXX: sec_label connections all look a-like, include CO */
 			connection_buf cb;
-			dbg("  investigating connection "PRI_CONNECTION" "PRI_CO" as a better match",
-			    pri_connection(d, &cb), pri_co(d->serialno));
+			policy_buf pb;
+			dbg_ts("evaluating connection "PRI_CONNECTION" "PRI_CO" with policy <%s>:",
+			       pri_connection(d, &cb), pri_co(d->serialno),
+			       str_policy(d->policy & CONNECTION_POLICIES, &pb));
+
+			indent.level = 3;
 
 			if (d->config->ike_version != IKEv2) {
 				connection_buf cb;
-				dbg("    skipping "PRI_CONNECTION", not IKEv2",
-				    pri_connection(d, &cb));
+				dbg_ts("skipping "PRI_CONNECTION", not IKEv2",
+				       pri_connection(d, &cb));
 				continue;
 			}
 
-			/* groups are templates instantiated as GROUPINSTANCE */
+			/*
+			 * Groups are like template templates?  They
+			 * get instantiated into GROUPINSTANCEs (when
+			 * this happens the POLICY_GROUP bit is
+			 * stripped off and POLICY_GROUPINSTANCE is
+			 * added)?
+			 *
+			 * They also seem to be very like sec_labels
+			 * which start as templates, become hybrid
+			 * template instances, and finally instances.
+			 */
 			if (d->policy & POLICY_GROUP) {
 				connection_buf cb;
-				dbg("    skipping "PRI_CONNECTION", group policy",
-				    pri_connection(d, &cb));
+				dbg_ts("skipping "PRI_CONNECTION", group policy",
+				       pri_connection(d, &cb));
 				continue;
 			}
 
@@ -1196,11 +1262,11 @@ bool v2_process_request_ts_payloads(struct child_sa *child,
 			 * current connection - it needs a score.
 			 */
 			if (d->kind == CK_INSTANCE &&
-			    d->spd.that.id.kind == ID_NULL &&
+			    d->remote->host.id.kind == ID_NULL &&
 			    d != child->sa.st_connection) {
 				connection_buf cb;
-				dbg("    skipping "PRI_CONNECTION", ID_NULL instance (and not original)",
-				    pri_connection(d, &cb));
+				dbg_ts("skipping "PRI_CONNECTION", ID_NULL instance (and not original)",
+				       pri_connection(d, &cb));
 				continue;
 			}
 
@@ -1216,28 +1282,31 @@ bool v2_process_request_ts_payloads(struct child_sa *child,
 			if (d->config->sec_label.len > 0 &&
 			    d->kind != CK_TEMPLATE) {
 				connection_buf cb;
-				dbg("    skipping "PRI_CONNECTION",  non-template IKEv2 with a security label",
-				    pri_connection(d, &cb));
+				dbg_ts("skipping "PRI_CONNECTION",  non-template IKEv2 with a security label",
+				       pri_connection(d, &cb));
 				continue;
 			}
 
 			shunk_t selected_sec_label = null_shunk;
 			if (!score_tsp_sec_label(&tsp, d->config->sec_label,
 						 &selected_sec_label,
-						 child->sa.st_logger)) {
+						 child->sa.st_logger, indent)) {
 				/*
 				 * Either:
 				 *  - Security label required, but not found.
 				 *    OR
 				 *  - Security label *not* required, but found.
 				 */
+				connection_buf cb;
+				dbg_ts("skipping "PRI_CONNECTION",  sec_label mis-match",
+				       pri_connection(d, &cb));
 				continue;
 			}
 
 			/*
 			 * ??? same_id && match_id seems redundant.
-			 * if d->spd.this.id.kind == ID_NONE, both TRUE
-			 * else if c->spd.this.id.kind == ID_NONE,
+			 * if d->local->host.id.kind == ID_NONE, both TRUE
+			 * else if c->local->host.id.kind == ID_NONE,
 			 *     same_id treats it as a wildcard and match_id
 			 *     does not.  Odd.
 			 * else if kinds differ, match_id FALSE
@@ -1246,43 +1315,70 @@ bool v2_process_request_ts_payloads(struct child_sa *child,
 			 * So: if wildcards are desired, just use match_id.
 			 * If they are not, just use same_id
 			 */
-			int wildcards;	/* value ignored */
-			int pathlen;	/* value ignored */
 
 			/* conns created as aliases from the same source have identical ID/CA */
-			if (!(c->connalias != NULL && d->connalias != NULL && streq(c->connalias, d->connalias))) {
-				if (!(same_id(&c->spd.this.id, &d->spd.this.id) &&
-				      match_id("    ", &c->spd.that.id, &d->spd.that.id, &wildcards) &&
-				      trusted_ca_nss(c->remote->host.ca, d->remote->host.ca, &pathlen))) {
+			if (!(c->config->connalias != NULL &&
+			      d->config->connalias != NULL &&
+			      streq(c->config->connalias, d->config->connalias))) {
+				int wildcards;	/* value ignored */
+				int pathlen;	/* value ignored */
+
+				if (!(same_id(&c->local->host.id, &d->local->host.id) &&
+				      match_id("ts:       ", &c->remote->host.id, &d->remote->host.id, &wildcards) &&
+				      trusted_ca(ASN1(c->remote->config->host.ca),
+						 ASN1(d->remote->config->host.ca), &pathlen))) {
 					connection_buf cb;
-					dbg("    skipping "PRI_CONNECTION" does not match IDs or CA of current connection \"%s\"",
-					    pri_connection(d, &cb), c->name);
+					dbg_ts("skipping "PRI_CONNECTION" does not match IDs or CA of current connection \"%s\"",
+					       pri_connection(d, &cb), c->name);
 					continue;
 				}
 			}
 
-			for (const struct spd_route *sr = &d->spd; sr != NULL; sr = sr->spd_next) {
+			/* responder -- note D! */
+			enum fit responder_fit;
+			if (d->policy & POLICY_IKEV2_ALLOW_NARROWING) {
+				if (d->kind == CK_TEMPLATE) {
+					/*
+					 * A template starts wider
+					 * than the TS and then, when
+					 * it is instantiated, gets
+					 * narrowed.
+					 */
+					responder_fit = END_WIDER_THAN_TS;
+				} else {
+					/*
+					 * An existing instance needs
+					 * to just accomodate the
+					 * existing traffic
+					 * selectors?!?
+					 *
+					 * XXX: should this instead
+					 * only allow a strict equals?
+					 */
+					responder_fit = END_NARROWER_THAN_TS;
+				}
+			} else {
+				responder_fit = END_EQUALS_TS;
+			}
+
+			for (const struct spd_route *sr = &d->spd;
+			     sr != NULL; sr = sr->spd_next) {
 
 				/* responder */
 				const struct ends ends = {
 					.i = &sr->that,
 					.r = &sr->this,
 				};
-				/* responder -- note D! */
-				enum fit responder_fit =
-					(d->policy & POLICY_IKEV2_ALLOW_NARROWING)
-					? END_NARROWER_THAN_TS
-					: END_EQUALS_TS;
 
-				struct best_score score = score_ends_iprange(responder_fit, d/*note D*/,
-									     &ends, &tsp);
+				struct best_score score = score_ends(responder_fit, d/*note D*/,
+								     &ends, &tsp, indent);
 				if (!score.ok) {
 					continue;
 				}
 				if (score_gt(&score, &best.score)) {
-					dbg("    protocol fitness found better match d %s, TSi[%td],TSr[%td]",
-					    d->name,
-					    score.tsi - tsp.i.ts, score.tsr - tsp.r.ts);
+					connection_buf cb;
+					dbg_ts("protocol fitness found better match "PRI_CONNECTION"",
+					       pri_connection(d, &cb));
 					best = (struct best) {
 						.connection = d,
 						.score = score,
@@ -1294,27 +1390,32 @@ bool v2_process_request_ts_payloads(struct child_sa *child,
 		}
 	}
 
+	indent.level = 1;
+
 	if (best.connection == NULL) {
 		connection_buf cb;
-		dbg("  did not find a connection to best "PRI_CONNECTION" "PRI_CO" using host pair; instantiate new?",
-		    pri_connection(c, &cb), pri_so(c->serialno));
+		dbg_ts("connection "PRI_CONNECTION" "PRI_CO" is as good as it gets",
+		       pri_connection(c, &cb), pri_so(c->serialno));
+	} else {
+		connection_buf cb, bcb;
+		dbg_ts("connection "PRI_CONNECTION" "PRI_CO" best by "PRI_CONNECTION" "PRI_CO"%s%s",
+		       pri_connection(c, &cb), pri_so(c->serialno),
+		       pri_connection(best.connection, &bcb), pri_so(best.connection->serialno),
+		       (best.connection->kind == CK_TEMPLATE ? " needs instantiating!" : ""),
+		       (best.connection->policy & POLICY_GROUPINSTANCE ? " group-instance!" : ""))
 	}
 
-#define CONNECTION_POLICIES (POLICY_DONT_REKEY |			\
-			     POLICY_REAUTH |				\
-			     POLICY_OPPORTUNISTIC |			\
-			     POLICY_GROUP |				\
-			     POLICY_GROUTED |				\
-			     POLICY_GROUPINSTANCE |			\
-			     POLICY_UP |				\
-			     POLICY_XAUTH |				\
-			     POLICY_MODECFG_PULL |			\
-			     POLICY_AGGRESSIVE |			\
-			     POLICY_OVERLAPIP |				\
-			     POLICY_IKEV2_ALLOW_NARROWING)
-
 	/*
-	 * Can something better be instantiated?
+	 * Did the the search fail badly?
+	 *
+	 * - no existing connection (or connection template) matched
+	 *   the proposed traffic selectors.
+	 *
+	 * - more importantly, the existing connection is "permanent"
+	 *   (or permanent like) so there isn't the option of
+	 *   instantiating something better (switching away from
+	 *   permenant connections isn't allowed; explaining why might
+	 *   be helpful here).
 	 */
 	if (best.connection == NULL &&
 	    c->kind != CK_INSTANCE) {
@@ -1340,23 +1441,35 @@ bool v2_process_request_ts_payloads(struct child_sa *child,
 		 * values - something that should not be done to a
 		 * permanent connection.
 		 */
-		dbg("  no best spd route; but the current %s connection \"%s\" is not a CK_INSTANCE; giving up",
-		    enum_name(&connection_kind_names, c->kind), c->name);
+		dbg_ts("no best spd route; but the current %s connection \"%s\" is not a CK_INSTANCE; giving up",
+		       enum_name(&connection_kind_names, c->kind), c->name);
 		llog_sa(RC_LOG_SERIOUS, child, "No IKEv2 connection found with compatible Traffic Selectors");
 		return false;
 	}
 
 	/*
-	 * C is either a true CK_INSTANCE, or a hybrid sec_label
-	 * template-instance (see instantiate()).
 	 *
-	 * XXX: why does this require a second loop?
+	 * Now retry the search looking for group instances:
+	 *
+	 * Why?
+	 *
+	 * Who knows, but I suspect it goes back to the original
+	 * choice made during IKE_SA_INIT where:
+	 *
+	 * - OE templates (group instances?!?) connections
+	 *
+	 *   During IKE_SA_INIT, the OE connection with the narrowest
+	 *   <remote.client> subnet that contained <remote.address>
+	 *   was chosen; so now it is looking to see if one of the
+	 *   other OE connections does better
+	 *
+	 * SEC_LABLES and other connections, by this point, are locked
+	 * in.
 	 */
 
 	if (best.connection == NULL &&
 	    c->config->sec_label.len == 0 &&
-	    ((c->policy & POLICY_GROUPINSTANCE) ||
-	     (c->policy & POLICY_IKEV2_ALLOW_NARROWING))) {
+	    c->policy & POLICY_GROUPINSTANCE) {
 		/*
 		 * Is there something better than the current
 		 * connection?
@@ -1369,7 +1482,7 @@ bool v2_process_request_ts_payloads(struct child_sa *child,
 		 *
 		 * If the connection seems to be shared, this happens.
 		 */
-		dbg("no best spd route; looking for a better template connection to instantiate");
+		dbg_ts("no best spd route; looking for a better template connection to instantiate");
 
 		struct connection_filter cf = {
 			.kind = CK_TEMPLATE /* require a template */,
@@ -1377,16 +1490,21 @@ bool v2_process_request_ts_payloads(struct child_sa *child,
 		};
 		while (next_connection_new2old(&cf)) {
 			struct connection *t = cf.c;
+			indent.level = 2;
 
 			LSWDBGP(DBG_BASE, buf) {
-				jam(buf, "  investigating template \"%s\";",
+				jam(buf, TS_INDENT, ts_indent);
+				jam(buf, "investigating template \"%s\";",
 					t->name);
 				if (t->foodgroup != NULL) {
 					jam(buf, " food-group=\"%s\"", t->foodgroup);
 				}
-				jam(buf, " policy=");
+				jam(buf, " with policy <");
 				jam_policy(buf, t->policy & CONNECTION_POLICIES);
+				jam(buf, ">");
 			}
+
+			indent.level++;
 
 			/*
 			 * Is it worth looking at the template.
@@ -1395,122 +1513,126 @@ bool v2_process_request_ts_payloads(struct child_sa *child,
 			 * group instance, like the old code did; is
 			 * this valid?
 			 */
-			switch (c->policy & (POLICY_GROUPINSTANCE |
-					      POLICY_IKEV2_ALLOW_NARROWING)) {
-			case POLICY_GROUPINSTANCE:
-			case POLICY_GROUPINSTANCE | POLICY_IKEV2_ALLOW_NARROWING: /* XXX: true */
-				/* XXX: why does this matter; does it imply t->foodgroup != NULL? */
-				if (!LIN(POLICY_GROUPINSTANCE, t->policy)) {
-					dbg("    skipping; not a group instance");
-					continue;
-				}
-				/* when OE, don't change food groups? */
-				if (!streq(c->foodgroup, t->foodgroup)) {
-					dbg("    skipping; wrong foodgroup name");
-					continue;
-				}
-				/* ??? why require current connection->name and t->name to be different */
-				/* XXX: don't re-instantiate the same connection template???? */
-				if (streq(c->name, t->name)) {
-					dbg("    skipping; name same as current connection");
-					continue;
-				}
-				break;
-			case POLICY_IKEV2_ALLOW_NARROWING:
-				if (!LIN(POLICY_IKEV2_ALLOW_NARROWING, t->policy)) {
-					dbg("    skipping; cannot narrow");
-					continue;
-				}
-				break;
-			default:
-				bad_case(c->policy); /* not quite true */
+
+			/*
+			 * XXX: why does this matter; does it imply
+			 * t->foodgroup != NULL?
+			 */
+			if (!LIN(POLICY_GROUPINSTANCE, t->policy)) {
+				dbg_ts("skipping; not a group instance");
+				continue;
+			}
+			/* when OE, don't change food groups? */
+			if (!streq(c->foodgroup, t->foodgroup)) {
+				dbg_ts("skipping; wrong foodgroup name");
+				continue;
+			}
+			/*
+			 * ??? why require current connection->name
+			 * and t->name to be different.
+			 *
+			 * XXX: don't re-instantiate the same
+			 * connection template????
+			 */
+			if (streq(c->name, t->name)) {
+				dbg_ts("skipping; name same as current connection");
+				continue;
 			}
 
-			/* require initiator's subnet <= T; why? */
+			/*
+			 * Require that the connection instantiated
+			 * during IKE_SA_INIT has a client that falls
+			 * within T.
+			 *
+			 * Why?
+			 *
+			 * Something to do with the IKE_SA_INIT client
+			 * being chosen because it had the narrowest
+			 * client selector?
+			 */
 			if (!selector_in_selector(c->spd.that.client, t->spd.that.client)) {
-				dbg("    skipping; current connection's initiator subnet is not <= template");
+				dbg_ts("skipping; current connection's initiator subnet is not <= template");
 				continue;
 			}
 			/* require responder address match; why? */
 			ip_address c_this_client_address = selector_prefix(c->spd.this.client);
 			ip_address t_this_client_address = selector_prefix(t->spd.this.client);
 			if (!address_eq_address(c_this_client_address, t_this_client_address)) {
-				dbg("    skipping; responder addresses don't match");
+				dbg_ts("skipping; responder addresses don't match");
 				continue;
 			}
 
 			/* require a valid narrowed port? */
-			enum fit fit;
-			switch (c->policy & (POLICY_GROUPINSTANCE |
-					     POLICY_IKEV2_ALLOW_NARROWING)) {
-			case POLICY_GROUPINSTANCE:
-			case POLICY_GROUPINSTANCE | POLICY_IKEV2_ALLOW_NARROWING: /* XXX: true */
-				/* exact match; XXX: 'cos that is what old code did */
-				fit = END_EQUALS_TS;
-				break;
-			case POLICY_IKEV2_ALLOW_NARROWING:
-				/* narrow END's port to TS port */
-				fit = END_WIDER_THAN_TS;
-				break;
-			default:
-				bad_case(c->policy);
-			}
+			/* exact match; XXX: 'cos that is what old code did */
+			enum fit responder_fit = END_EQUALS_TS;
 
-			struct narrowed_ts n = narrow_request_ts(t, &tsp, fit);
+			/* responder: THIS=RESPONDER; THAT=INITIATOR */
+			struct ends ends = {
+				.i = &t->spd.that,
+				.r = &t->spd.this,
+			};
+
+			struct narrowed_traffic_selectors n = narrow_tss_ends(&ends, &tsp,
+									      responder_fit,
+									      0, indent);
 			if (!n.ok) {
 				continue;
 			}
 
+			indent.level--;
+
+			/*
+			 * XXX: isn't this a template, or are group
+			 * instances shared?
+			 */
 			struct connection *s;
-			if (v2_child_connection_probably_shared(child)) {
+			if (v2_child_connection_probably_shared(child, indent)) {
 				/* instantiate it, filling in peer's ID */
-				s = instantiate(t, &child->sa.st_connection->spd.that.host_addr,
+				s = instantiate(t, &child->sa.st_connection->remote->host.addr,
 						NULL, /*sec_label*/null_shunk);
 			} else {
 				s = child->sa.st_connection;
 			}
-			scribble_request_ts_on_connection(child, s, n);
+			scribble_request_ts_on_connection(child, s, n, indent);
 
 			/* switch */
 			best = (struct best) {
 				.connection = s,
 				.spd_route = &s->spd,
-				/*.score*/
+				.score = {
+					.n = n,
+				},
 			};
 			break;
 		}
-
 	}
 
 	/*
-	 * Is best.connection a hybrid template-instance sec_label
-	 * connection?
+	 * Is best.connection is a template:
 	 *
-	 * XXX: If it is then, most likely all the above achieved
-	 * nothing (other than check that this isn't already
-	 * instantiated???, and set best_sec_label).  All that's
-	 * needed here is for the hybrid template-instance to be
-	 * instantiated.
+	 * - a hybrid template-instance sec_label connection
 	 *
-	 * The best was the one that we started with (big circle).
+	 *   XXX:
+	 *
+	 *   If it is then, expect it to be the connection we started
+	 *   with.  All the above achieved nothing (other than check
+	 *   that this isn't already instantiated???, and set
+	 *   best_sec_label).  All that's needed here is for the
+	 *   hybrid template-instance to be instantiated.
+	 *
+	 * - a more straight forward template that needs narrowing
 	 */
 
+	indent.level = 1;
 	if (best.connection != NULL &&
-	    best.connection->kind == CK_TEMPLATE &&
-	    best.connection->config->sec_label.len > 0 &&
-	    best.selected_sec_label.len > 0) {
-		pexpect(c == best.connection); /* big circle */
-		dbg("  instantiating a hybrid sec_label template-instance connection");
+	    best.connection->kind == CK_TEMPLATE) {
+		dbg_ts("instantiating the template connection");
+		indent.level = 2;
 
-		/*
-		 * Narrow down the connection so that it matches
-		 * traffic selector packet.
-		 */
-		struct narrowed_ts n = narrow_request_ts(best.connection, &tsp,
-							 END_WIDER_THAN_TS);
-		if (!n.ok) {
-			llog_sa(RC_LOG_SERIOUS, child, "no IKEv2 connection found with compatible Traffic Selectors");
-			return false;
+		if (best.connection->config->sec_label.len > 0) {
+			pexpect(best.connection == child->sa.st_connection); /* big circle */
+			pexpect(best.selected_sec_label.len > 0);
+			pexpect(best.connection->spd.this.sec_label.len == 0);
 		}
 
 		/*
@@ -1518,11 +1640,11 @@ bool v2_process_request_ts_payloads(struct child_sa *child,
 		 * a proper instance, and then update its selectors.
 		 */
 		struct connection *s = instantiate(best.connection,
-						   &child->sa.st_connection->spd.that.host_addr,
+						   &child->sa.st_connection->remote->host.addr,
 						   NULL, best.selected_sec_label);
-		scribble_request_ts_on_connection(child, s, n);
+		scribble_request_ts_on_connection(child, s, best.score.n, indent);
 
-		/* switch */
+		/* switch to instance */
 		best = (struct best) {
 			.connection = s,
 			.spd_route = &s->spd,
@@ -1530,8 +1652,10 @@ bool v2_process_request_ts_payloads(struct child_sa *child,
 		};
 	}
 
+	indent.level = 1;
+
 	if (best.connection == NULL) {
-		dbg("giving up");
+		dbg_ts("giving up");
 		return false;
 	}
 
@@ -1553,6 +1677,8 @@ bool v2_process_request_ts_payloads(struct child_sa *child,
 bool v2_process_ts_response(struct child_sa *child,
 			    struct msg_digest *md)
 {
+	indent_t indent = {child->sa.st_logger, 0};
+
 	passert(child->sa.st_sa_role == SA_INITIATOR);
 	passert(v2_msg_role(md) == MESSAGE_RESPONSE);
 
@@ -1569,15 +1695,20 @@ bool v2_process_ts_response(struct child_sa *child,
 		.i = &sra->this,
 		.r = &sra->that,
 	};
-	enum fit initiator_widening =
-		(c->policy & POLICY_IKEV2_ALLOW_NARROWING)
-		? END_WIDER_THAN_TS
-		: END_EQUALS_TS;
+
+	/*
+	 * When allow narrowing, it's ok for the responders TS to be
+	 * smaller than the END.
+	 */
+	enum fit initiator_fit =
+		((c->policy & POLICY_IKEV2_ALLOW_NARROWING) ? END_WIDER_THAN_TS
+		 : END_EQUALS_TS);
 
 	/* Returns NULL(ok), &null_shunk(skip), memory(ok). */
 	shunk_t selected_sec_label = null_shunk;
 	if (!score_tsp_sec_label(&tsp, c->config->sec_label,
-				 &selected_sec_label, child->sa.st_logger)) {
+				 &selected_sec_label,
+				 child->sa.st_logger, indent)) {
 		/*
 		 * Either:
 		 *  - Security label required, but not found.
@@ -1587,17 +1718,17 @@ bool v2_process_ts_response(struct child_sa *child,
 		return false;
 	}
 
-	struct best_score best = score_ends_iprange(initiator_widening, c, &e, &tsp);
+	struct best_score best = score_ends(initiator_fit, c, &e, &tsp, indent);
 
 	if (!best.ok) {
-		dbg("reject responder TSi/TSr Traffic Selector");
+		dbg_ts("reject responder TSi/TSr Traffic Selector");
 		/* prevents parent from going to I3 */
 		return false;
 	}
 
-	traffic_selector_to_end(best.tsi, &c->spd.this,
+	traffic_selector_to_end(&best.n.i, &c->spd.this,
 				"scribble accepted TSi response on initiator's this");
-	traffic_selector_to_end(best.tsr, &c->spd.that,
+	traffic_selector_to_end(&best.n.r, &c->spd.that,
 				"scribble accepted TSr response on initiator's that");
 	rehash_db_spd_route_remote_client(&c->spd);
 
@@ -1626,8 +1757,10 @@ bool v2_process_ts_response(struct child_sa *child,
  *
  * We already matched the right connection by the SPI of v2N_REKEY_SA
  */
-bool child_rekey_responder_ts_verify(struct child_sa *child, struct msg_digest *md)
+bool verify_rekey_child_request_ts(struct child_sa *child, struct msg_digest *md)
 {
+	indent_t indent = {child->sa.st_logger, 0};
+
 	if (!pexpect(child->sa.st_state->kind == STATE_V2_REKEY_CHILD_R0))
 		return false;
 
@@ -1645,13 +1778,13 @@ bool child_rekey_responder_ts_verify(struct child_sa *child, struct msg_digest *
 		.r = &c->spd.this,
 	};
 
-	enum fit fitness = END_NARROWER_THAN_TS;
+	enum fit responder_fit = END_NARROWER_THAN_TS;
 
 	/* Returns NULL(ok), &null_shunk(skip), memory(ok). */
 	shunk_t selected_sec_label = null_shunk;
 	if (!score_tsp_sec_label(&their_tsp, c->config->sec_label,
 				 &selected_sec_label,
-				 child->sa.st_logger)) {
+				 child->sa.st_logger, indent)) {
 		/*
 		 * Either:
 		 *  - Security label required, but not found.
@@ -1663,7 +1796,7 @@ bool child_rekey_responder_ts_verify(struct child_sa *child, struct msg_digest *
 		return false;
 	}
 
-	struct best_score score = score_ends_iprange(fitness, c, &ends, &their_tsp);
+	struct best_score score = score_ends(responder_fit, c, &ends, &their_tsp, indent);
 
 	if (!score.ok) {
 		log_state(RC_LOG_SERIOUS, &child->sa,

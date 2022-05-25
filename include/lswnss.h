@@ -80,7 +80,7 @@ void passert_nss_error(struct logger *logger, where_t where,
 void pexpect_nss_error(struct logger *logger, where_t where,
 		       const char *message, ...) PRINTF_LIKE(3);
 
-#define dbg_nss_error(LOGGER, MESSAGE, ...)				\
+#define ldbg_nss_error(LOGGER, MESSAGE, ...)				\
 	{								\
 		if (DBGP(DBG_BASE)) {					\
 			llog_nss_error(DEBUG_STREAM, logger,		\
@@ -88,9 +88,22 @@ void pexpect_nss_error(struct logger *logger, where_t where,
 		}							\
 	}
 
-size_t jam_nss_ckm(struct jambuf *buf, CK_MECHANISM_TYPE mechanism);
-size_t jam_nss_ckf(struct jambuf *buf, CK_FLAGS flags);
 size_t jam_nss_cka(struct jambuf *buf, CK_ATTRIBUTE_TYPE attribute);
+size_t jam_nss_ckf(struct jambuf *buf, CK_FLAGS flags);
+size_t jam_nss_ckm(struct jambuf *buf, CK_MECHANISM_TYPE mechanism);
+size_t jam_nss_oid(struct jambuf *buf, SECOidTag oidtag);
 size_t jam_nss_secitem(struct jambuf *buf, const SECItem *secitem);
+
+const char *str_nss_oid(SECOidTag oid, enum_buf *buf);
+const char *str_nss_ckm(CK_MECHANISM_TYPE mechanism, enum_buf *buf);
+
+/* these do not clone */
+chunk_t same_secitem_as_chunk(SECItem si);
+shunk_t same_secitem_as_shunk(SECItem si);
+SECItem same_chunk_as_secitem(chunk_t chunk, SECItemType type);
+SECItem same_shunk_as_secitem(shunk_t chunk, SECItemType type); /* NSS doesn't do const */
+
+/* this clones */
+chunk_t clone_secitem_as_chunk(SECItem si, const char *name);
 
 #endif

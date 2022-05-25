@@ -35,7 +35,7 @@
 #include "ikev2_redirect.h"
 #include "ikev2_host_pair.h"
 #include "ikev2_states.h"
-#include "vendor.h"
+#include "ikev2_vendorid.h"
 #include "ikev2_cookie.h"
 #include "ikev2.h"
 #include "ikev2_ike_sa_init.h"
@@ -48,9 +48,9 @@
 #include "unpack.h"
 #include "ikev2_message.h"
 #include "crypt_dh.h"
-#include "ipsec_doi.h"			/* for has_preloaded_public_key()!?! */
 #include "ikev2_send.h"
 #include "pluto_x509.h"
+#include "ikev2_cert.h"
 #include "iface.h"
 #include "pending.h"
 #include "ikev2_ipseckey.h"
@@ -60,6 +60,7 @@
 static ke_and_nonce_cb initiate_v2_IKE_SA_INIT_request_continue;	/* type assertion */
 static dh_shared_secret_cb process_v2_request_no_skeyseed_continue;	/* type assertion */
 static dh_shared_secret_cb process_v2_IKE_SA_INIT_response_continue;	/* type assertion */
+static ke_and_nonce_cb process_v2_IKE_SA_INIT_request_continue;		/* forward decl and type assertion */
 
 void process_v2_IKE_SA_INIT(struct msg_digest *md)
 {
@@ -209,7 +210,7 @@ void process_v2_IKE_SA_INIT(struct msg_digest *md)
 				   old->sa.st_v2_msgid_windows.responder.recv == 0 &&
 				   old->sa.st_v2_msgid_windows.responder.sent == 0 &&
 				   hunk_eq(old->sa.st_firstpacket_peer,
-					   same_pbs_in_as_shunk(&md->message_pbs))) {
+					   pbs_in_all_as_shunk(&md->message_pbs))) {
 				/*
 				 * It looks a lot like a shiny new IKE
 				 * SA that only just responded to a
@@ -344,10 +345,8 @@ void process_v2_IKE_SA_INIT(struct msg_digest *md)
 		/*
 		 * Is there a connection that matches the message?
 		 */
-		lset_t policy = LEMPTY;
 		bool send_reject_response = true;
-		struct connection *c = find_v2_host_pair_connection(md, &policy,
-								    &send_reject_response);
+		struct connection *c = find_v2_host_pair_connection(md, &send_reject_response);
 		if (c == NULL) {
 			if (send_reject_response) {
 				/*
@@ -373,14 +372,14 @@ void process_v2_IKE_SA_INIT(struct msg_digest *md)
 						      md->hdr.isa_ike_spis.initiator,
 						      ike_responder_spi(&md->sender,
 									md->md_logger),
-						      policy, 0, null_fd);
+						      LEMPTY, 0, null_fd);
 
 		statetime_t start = statetime_backdate(&ike->sa, &md->md_inception);
 		/* XXX: keep test results happy */
 		if (md->fake_clone) {
 			log_state(RC_LOG, &ike->sa, "IMPAIR: processing a fake (cloned) message");
 		}
-		v2_dispatch(ike, &ike->sa, md, transition);
+		v2_dispatch(ike, md, transition);
 		statetime_stop(&start, "%s()", __func__);
 		return;
 	}
@@ -448,7 +447,7 @@ void process_v2_IKE_SA_INIT(struct msg_digest *md)
 		if (ike->sa.st_state->kind != STATE_V2_PARENT_I1 ||
 		    ike->sa.st_v2_msgid_windows.initiator.sent != 0 ||
 		    ike->sa.st_v2_msgid_windows.initiator.recv != -1 ||
-		    ike->sa.st_v2_msgid_wip.initiator != 0) {
+		    ike->sa.st_v2_msgid_windows.initiator.wip != 0) {
 			/*
 			 * This doesn't seem right; drop the
 			 * packet.
@@ -481,7 +480,7 @@ void process_v2_IKE_SA_INIT(struct msg_digest *md)
 		}
 
 		statetime_t start = statetime_backdate(&ike->sa, &md->md_inception);
-		v2_dispatch(ike, &ike->sa, md, transition);
+		v2_dispatch(ike, md, transition);
 		statetime_stop(&start, "%s()", __func__);
 		return;
 	}
@@ -580,15 +579,14 @@ void initiate_v2_IKE_SA_INIT_request(struct connection *c,
 	if (predecessor != NULL) {
 		const char *what;
 		if (IS_CHILD_SA_ESTABLISHED(predecessor)) {
-			ike->sa.st_ipsec_pred = predecessor->st_serialno;
-			what = "established CHILD SA";
+			what = "established Child SA";
 		} else if (IS_IKE_SA_ESTABLISHED(predecessor)) {
-			ike->sa.st_ike_pred = predecessor->st_serialno;
+			ike->sa.st_v2_ike_pred = predecessor->st_serialno;
 			what = "established IKE SA";
 		} else if (IS_IKE_SA(predecessor)) {
 			what = "establishing IKE SA";
 		} else {
-			what = "establishing CHILD SA";
+			what = "establishing Child SA";
 		}
 		log_state(log_stream | (RC_NEW_V2_STATE + STATE_V2_PARENT_I1), &ike->sa,
 			  "initiating IKEv2 connection to replace %s #%lu",
@@ -604,8 +602,7 @@ void initiate_v2_IKE_SA_INIT_request(struct connection *c,
 	 * been logged.  Better to do that in the caller?
 	 */
 	if (background) {
-		fd_delref(&ike->sa.st_logger->object_whackfd);
-		fd_delref(&ike->sa.st_logger->global_whackfd);
+		release_whack(ike->sa.st_logger, HERE);
 	}
 
 	if (IS_LIBUNBOUND && id_ipseckey_allowed(ike, IKEv2_AUTH_RESERVED)) {
@@ -665,10 +662,14 @@ bool record_v2_IKE_SA_INIT_request(struct ike_sa *ike)
 {
 	struct connection *c = ike->sa.st_connection;
 
-	/* set up reply */
-	struct pbs_out reply_stream = open_pbs_out("reply packet",
-						   reply_buffer, sizeof(reply_buffer),
-						   ike->sa.st_logger);
+	struct v2_message request;
+	if (!open_v2_message("IKE_SA_INIT request",
+			     ike, ike->sa.st_logger, NULL/*request*/,
+			     ISAKMP_v2_IKE_SA_INIT,
+			     reply_buffer, sizeof(reply_buffer),
+			     &request, UNENCRYPTED_PAYLOAD)) {
+		return false;
+	}
 
 	if (impair.send_bogus_dcookie) {
 		/* add or mangle a dcookie so what we will send is bogus */
@@ -677,21 +678,13 @@ bool record_v2_IKE_SA_INIT_request(struct ike_sa *ike)
 		messupn(ike->sa.st_dcookie.ptr, 1);
 	}
 
-	/* HDR out */
-
-	pb_stream rbody = open_v2_message(&reply_stream, ike, NULL /* request */,
-					  ISAKMP_v2_IKE_SA_INIT);
-	if (!pbs_ok(&rbody)) {
-		return false;
-	}
-
 	/*
 	 * https://tools.ietf.org/html/rfc5996#section-2.6
 	 * reply with the anti DDOS cookie if we received one (remote is under attack)
 	 */
 	if (ike->sa.st_dcookie.ptr != NULL) {
 		/* In v2, for parent, protoid must be 0 and SPI must be empty */
-		if (!emit_v2N_hunk(v2N_COOKIE, ike->sa.st_dcookie, &rbody)) {
+		if (!emit_v2N_hunk(v2N_COOKIE, ike->sa.st_dcookie, request.pbs)) {
 			return false;
 		}
 	}
@@ -699,7 +692,7 @@ bool record_v2_IKE_SA_INIT_request(struct ike_sa *ike)
 	/* SA out */
 
 	const struct ikev2_proposals *ike_proposals = c->config->v2_ike_proposals;
-	if (!ikev2_emit_sa_proposals(&rbody, ike_proposals,
+	if (!ikev2_emit_sa_proposals(request.pbs, ike_proposals,
 				     null_shunk /* IKE - no CHILD SPI */)) {
 		return false;
 	}
@@ -710,7 +703,7 @@ bool record_v2_IKE_SA_INIT_request(struct ike_sa *ike)
 	 */
 
 	/* send KE */
-	if (!emit_v2KE(ike->sa.st_gi, ike->sa.st_oakley.ta_dh, &rbody))
+	if (!emit_v2KE(ike->sa.st_gi, ike->sa.st_oakley.ta_dh, request.pbs))
 		return false;
 
 	/* send NONCE */
@@ -720,7 +713,7 @@ bool record_v2_IKE_SA_INIT_request(struct ike_sa *ike)
 			.isag_critical = build_ikev2_critical(false, ike->sa.st_logger),
 		};
 
-		if (!out_struct(&in, &ikev2_nonce_desc, &rbody, &pb) ||
+		if (!out_struct(&in, &ikev2_nonce_desc, request.pbs, &pb) ||
 		    !out_hunk(ike->sa.st_ni, &pb, "IKEv2 nonce"))
 			return false;
 
@@ -729,19 +722,19 @@ bool record_v2_IKE_SA_INIT_request(struct ike_sa *ike)
 
 	/* Send fragmentation support notification */
 	if (c->policy & POLICY_IKE_FRAG_ALLOW) {
-		if (!emit_v2N(v2N_IKEV2_FRAGMENTATION_SUPPORTED, &rbody))
+		if (!emit_v2N(v2N_IKEV2_FRAGMENTATION_SUPPORTED, request.pbs))
 			return false;
 	}
 
 	/* Send USE_PPK Notify payload */
 	if (LIN(POLICY_PPK_ALLOW, c->policy)) {
-		if (!emit_v2N(v2N_USE_PPK, &rbody))
+		if (!emit_v2N(v2N_USE_PPK, request.pbs))
 			return false;
 	}
 
 	/* Send INTERMEDIATE_EXCHANGE_SUPPORTED Notify payload */
 	if (c->policy & POLICY_INTERMEDIATE) {
-		if (!emit_v2N(v2N_INTERMEDIATE_EXCHANGE_SUPPORTED, &rbody))
+		if (!emit_v2N(v2N_INTERMEDIATE_EXCHANGE_SUPPORTED, request.pbs))
 			return STF_INTERNAL_ERROR;
 	}
 
@@ -753,55 +746,70 @@ bool record_v2_IKE_SA_INIT_request(struct ike_sa *ike)
 	 *   and send v2N_REDIRECT_SUPPORTED if we do
 	 */
 	if (address_is_specified(c->temp_vars.redirect_ip)) {
-		if (!emit_redirected_from_notification(&c->temp_vars.old_gw_address, &rbody))
+		if (!emit_redirected_from_notification(&c->temp_vars.old_gw_address, request.pbs))
 			return false;
 	} else if (LIN(POLICY_ACCEPT_REDIRECT_YES, c->policy)) {
-		if (!emit_v2N(v2N_REDIRECT_SUPPORTED, &rbody))
+		if (!emit_v2N(v2N_REDIRECT_SUPPORTED, request.pbs))
 			return false;
 	}
 
-	/* Send SIGNATURE_HASH_ALGORITHMS Notify payload */
-	if (!impair.omit_hash_notify_request) {
-		if (((c->policy & POLICY_RSASIG) || (c->policy & POLICY_ECDSA))
-			&& (c->config->sighash_policy != LEMPTY)) {
-			if (!emit_v2N_signature_hash_algorithms(c->config->sighash_policy, &rbody))
-				return false;
-		}
-	} else {
+	/*
+	 * Send the initiator's SIGNATURE_HASH_ALGORITHMS notification
+	 * based on the remote's .authby.
+	 *
+	 * The initiator would like the responder to prove their
+	 * identity using one of these hashes (plus a signature).
+	 * Since the iniator can't switch connections the decision is
+	 * final.
+	 */
+	if (impair.omit_v2N_SIGNATURE_HASH_ALGORITHMS) {
 		log_state(RC_LOG, &ike->sa,
-			  "Impair: Skipping the Signature hash notify in IKE_SA_INIT Request");
+			  "IMPAIR: omitting the SIGNATURE_HASH_ALGORITHM notification in IKE_SA_INIT request");
+	} else if (authby_has_digsig(c->remote->config->host.authby) &&
+		   (c->config->sighash_policy != LEMPTY)) {
+		if (!emit_v2N_SIGNATURE_HASH_ALGORITHMS(c->config->sighash_policy, request.pbs))
+			return false;
 	}
 
 	/* Send NAT-T Notify payloads */
-	if (!ikev2_out_nat_v2n(&rbody, &ike->sa, &zero_ike_spi/*responder unknown*/))
+	if (!ikev2_out_nat_v2n(request.pbs, &ike->sa, &zero_ike_spi/*responder unknown*/))
 		return false;
 
 	/* From here on, only payloads left are Vendor IDs */
-	if (c->send_vendorid) {
-		if (!emit_v2V(pluto_vendorid, &rbody))
+	if (c->config->send_vendorid) {
+		if (!emit_v2V(request.pbs, pluto_vendorid))
 			return false;
 	}
 
-	if (c->fake_strongswan) {
-		if (!emit_v2V("strongSwan", &rbody))
+	if (c->config->send_vid_fake_strongswan) {
+		if (!emit_v2VID(request.pbs, VID_STRONGSWAN))
 			return false;
 	}
 
-	if (c->policy & POLICY_AUTH_NULL) {
-		if (!emit_v2V("Opportunistic IPsec", &rbody))
+	/*
+	 * Announce to the world that this end likes NULL
+	 * authentication (either accepts NULL authentication or is
+	 * going to use to authenticate).
+	 *
+	 * XXX: is announcing to the world that this end accepts NULL
+	 * authentication really a good idea?
+	 *
+	 * XXX: should this check POLICY_OPPORTUNISTIC?
+	 */
+	if (c->local->config->host.authby.null ||
+	    c->remote->config->host.authby.null) {
+		if (!emit_v2VID(request.pbs, VID_OPPORTUNISTIC))
 			return STF_INTERNAL_ERROR;
 	}
 
-	close_output_pbs(&rbody);
-	close_output_pbs(&reply_stream);
+	if (!close_and_record_v2_message(&request)) {
+		return false;
+	}
 
 	/* save packet for later signing */
 	replace_chunk(&ike->sa.st_firstpacket_me,
-		      clone_pbs_out_as_chunk(&reply_stream, "saved first packet"));
+		      clone_pbs_out_as_chunk(&request.message, "saved first packet"));
 
-	/* Transmit */
-	record_v2_message(ike, &reply_stream, "IKE_SA_INIT request",
-			  MESSAGE_REQUEST);
 	return true;
 }
 
@@ -820,8 +828,6 @@ bool record_v2_IKE_SA_INIT_request(struct ike_sa *ike)
  * HDR, SAr1, KEr, Nr, [CERTREQ] -->
  */
 
-static ke_and_nonce_cb process_v2_IKE_SA_INIT_request_continue;	/* forward decl and type assertion */
-
 stf_status process_v2_IKE_SA_INIT_request(struct ike_sa *ike,
 					  struct child_sa *child,
 					  struct msg_digest *md)
@@ -837,7 +843,7 @@ stf_status process_v2_IKE_SA_INIT_request(struct ike_sa *ike,
 
 	/* Vendor ID processing */
 	for (struct payload_digest *v = md->chain[ISAKMP_NEXT_v2V]; v != NULL; v = v->next) {
-		handle_vendorid(md, (char *)v->pbs.cur, pbs_left(&v->pbs), true, ike->sa.st_logger);
+		handle_v2_vendorid(pbs_in_left_as_shunk(&v->pbs), ike->sa.st_logger);
 	}
 
 	/* Get the proposals ready. */
@@ -858,7 +864,12 @@ stf_status process_v2_IKE_SA_INIT_request(struct ike_sa *ike,
 		pexpect(ike->sa.st_sa_role == SA_RESPONDER);
 		record_v2N_response(ike->sa.st_logger, ike, md,
 				    n, NULL, UNENCRYPTED_PAYLOAD);
-		return v2_notification_fatal(n) ? STF_FATAL : STF_FAIL;
+		/*
+		 * STF_FATAL will send the recorded message and then
+		 * kill the IKE SA.  Should it instead zombify the IKE
+		 * SA so that retransmits get a response?
+		 */
+		return STF_FATAL;
 	}
 
 	if (DBGP(DBG_BASE)) {
@@ -886,7 +897,12 @@ stf_status process_v2_IKE_SA_INIT_request(struct ike_sa *ike,
 				       ike->sa.st_oakley.ta_dh,
 				       UNENCRYPTED_PAYLOAD)) {
 		/* pexpect(reply-recorded) */
-		return STF_FAIL;
+		/*
+		 * STF_FATAL will send the recorded message and then
+		 * kill the IKE SA.  Should it instead zombify the IKE
+		 * SA so that retransmits get a response?
+		 */
+		return STF_FATAL;
 	}
 
 	/*
@@ -895,7 +911,14 @@ stf_status process_v2_IKE_SA_INIT_request(struct ike_sa *ike,
 	/* note: v1 notification! */
 	if (!unpack_KE(&ike->sa.st_gi, "Gi", ike->sa.st_oakley.ta_dh,
 		       md->chain[ISAKMP_NEXT_v2KE], ike->sa.st_logger)) {
-		send_v2N_response_from_md(md, v2N_INVALID_SYNTAX, NULL);
+		record_v2N_response(ike->sa.st_logger, ike, md,
+				    v2N_INVALID_SYNTAX,
+				    NULL, UNENCRYPTED_PAYLOAD);
+		/*
+		 * STF_FATAL will send the recorded message and then
+		 * kill the IKE SA.  Should it instead zombify the IKE
+		 * SA so that retransmits get a response?
+		 */
 		return STF_FATAL;
 	}
 
@@ -927,12 +950,24 @@ stf_status process_v2_IKE_SA_INIT_request(struct ike_sa *ike,
 	}
 
 	if (md->pd[PD_v2N_SIGNATURE_HASH_ALGORITHMS] != NULL) {
-		if (impair.ignore_hash_notify_response) {
-			log_state(RC_LOG, &ike->sa, "IMPAIR: ignoring the hash notify in IKE_SA_INIT request");
-		} else if (!negotiate_hash_algo_from_notification(&md->pd[PD_v2N_SIGNATURE_HASH_ALGORITHMS]->pbs, ike)) {
-			return STF_FATAL;
+		if (impair.ignore_v2N_SIGNATURE_HASH_ALGORITHMS) {
+			llog_sa(RC_LOG, ike,
+				"IMPAIR: ignoring SIGNATURE_HASH_ALGORITHMS notify in IKE_SA_INIT request");
+		} else {
+			if (!negotiate_hash_algo_from_notification(&md->pd[PD_v2N_SIGNATURE_HASH_ALGORITHMS]->pbs, ike)) {
+				record_v2N_response(ike->sa.st_logger, ike, md,
+						    v2N_INVALID_SYNTAX, NULL, UNENCRYPTED_PAYLOAD);
+				/*
+				 * STF_FATAL will send the recorded
+				 * message and then kill the IKE SA.
+				 * Should it instead zombify the IKE
+				 * SA so that retransmits get a
+				 * response?
+				 */
+				return STF_FATAL;
+			}
+			ike->sa.st_seen_hashnotify = true;
 		}
-		ike->sa.st_seen_hashnotify = true;
 	}
 
 	/* calculate the nonce and the KE */
@@ -956,7 +991,6 @@ static stf_status process_v2_IKE_SA_INIT_request_continue(struct state *ike_st,
 	    __func__, ike->sa.st_serialno, ike->sa.st_state->name);
 
 	struct connection *c = ike->sa.st_connection;
-	bool send_certreq = false;
 
 	/* note that we don't update the state here yet */
 
@@ -983,15 +1017,13 @@ static stf_status process_v2_IKE_SA_INIT_request_continue(struct state *ike_st,
 			"saved first received packet in inI1outR1_continue_tail"));
 
 	/* make sure HDR is at start of a clean buffer */
-	struct pbs_out reply_stream = open_pbs_out("reply packet",
-						   reply_buffer, sizeof(reply_buffer),
-						   ike->sa.st_logger);
 
-	/* HDR out */
-	struct pbs_out rbody = open_v2_message(&reply_stream, ike,
-					       md /* response */,
-					       ISAKMP_v2_IKE_SA_INIT);
-	if (!pbs_ok(&rbody)) {
+	struct v2_message response;
+	if (!open_v2_message("IKE_SA_INIT response",
+			     ike, ike->sa.st_logger, md/*response*/,
+			     ISAKMP_v2_IKE_SA_INIT,
+			     reply_buffer, sizeof(reply_buffer),
+			     &response, UNENCRYPTED_PAYLOAD)) {
 		return STF_INTERNAL_ERROR;
 	}
 
@@ -1003,7 +1035,7 @@ static stf_status process_v2_IKE_SA_INIT_request_continue(struct state *ike_st,
 		 * part of the proposal.  Hence the NULL SPI.
 		 */
 		passert(ike->sa.st_v2_accepted_proposal != NULL);
-		if (!ikev2_emit_sa_proposal(&rbody, ike->sa.st_v2_accepted_proposal,
+		if (!ikev2_emit_sa_proposal(response.pbs, ike->sa.st_v2_accepted_proposal,
 					    null_shunk/*IKE has no SPI*/)) {
 			dbg("problem emitting accepted proposal");
 			return STF_INTERNAL_ERROR;
@@ -1038,7 +1070,7 @@ static stf_status process_v2_IKE_SA_INIT_request_continue(struct state *ike_st,
 	 */
 	pexpect(ike->sa.st_oakley.ta_dh == dh_local_secret_desc(local_secret));
 	unpack_KE_from_helper(&ike->sa, local_secret, &ike->sa.st_gr);
-	if (!emit_v2KE(ike->sa.st_gr, dh_local_secret_desc(local_secret), &rbody)) {
+	if (!emit_v2KE(ike->sa.st_gr, dh_local_secret_desc(local_secret), response.pbs)) {
 		return STF_INTERNAL_ERROR;
 	}
 
@@ -1050,86 +1082,108 @@ static stf_status process_v2_IKE_SA_INIT_request_continue(struct state *ike_st,
 			.isag_critical = build_ikev2_critical(false, ike->sa.st_logger),
 		};
 
-		if (!out_struct(&in, &ikev2_nonce_desc, &rbody, &pb) ||
+		if (!out_struct(&in, &ikev2_nonce_desc, response.pbs, &pb) ||
 		    !out_hunk(ike->sa.st_nr, &pb, "IKEv2 nonce"))
 			return STF_INTERNAL_ERROR;
 
 		close_output_pbs(&pb);
 	}
 
-	/* decide to send a CERTREQ - for RSASIG or GSSAPI */
-	send_certreq = (((c->policy & POLICY_RSASIG) &&
-			 !has_preloaded_public_key(&ike->sa)));
-
 	/* Send fragmentation support notification */
 	if (c->policy & POLICY_IKE_FRAG_ALLOW) {
-		if (!emit_v2N(v2N_IKEV2_FRAGMENTATION_SUPPORTED, &rbody))
+		if (!emit_v2N(v2N_IKEV2_FRAGMENTATION_SUPPORTED, response.pbs))
 			return STF_INTERNAL_ERROR;
 	}
 
 	/* Send USE_PPK Notify payload */
 	if (ike->sa.st_seen_ppk) {
-		if (!emit_v2N(v2N_USE_PPK, &rbody))
+		if (!emit_v2N(v2N_USE_PPK, response.pbs))
 			return STF_INTERNAL_ERROR;
 	 }
 
 	/* Send INTERMEDIATE_EXCHANGE_SUPPORTED Notify payload */
 	if ((c->policy & POLICY_INTERMEDIATE) &&
 	    md->pd[PD_v2N_INTERMEDIATE_EXCHANGE_SUPPORTED] != NULL) {
-		if (!emit_v2N(v2N_INTERMEDIATE_EXCHANGE_SUPPORTED, &rbody))
+		if (!emit_v2N(v2N_INTERMEDIATE_EXCHANGE_SUPPORTED, response.pbs))
 			return STF_INTERNAL_ERROR;
-		ike->sa.st_v2_ike_intermediate_used = true;
+		ike->sa.st_v2_ike_intermediate.used = true;
 	}
 
-	/* Send SIGNATURE_HASH_ALGORITHMS notification only if we received one */
-	if (!impair.ignore_hash_notify_request) {
-		if (ike->sa.st_seen_hashnotify && ((c->policy & POLICY_RSASIG) || (c->policy & POLICY_ECDSA))
-			&& (c->config->sighash_policy != LEMPTY)) {
-			if (!emit_v2N_signature_hash_algorithms(c->config->sighash_policy, &rbody))
-				return STF_INTERNAL_ERROR;
+	/*
+	 * Send the responder's SIGNATURE_HASH_ALGORITHMS notification
+	 * unconditionally:
+	 *
+	 * + the connection is tentative, remote .authby could be
+	 *   wrong (for instance, IKE_AUTH may trigger a switch from
+	 *   host-host:PSK -> host-any:RSA).
+	 *
+	 * + not sending SIGNATURE_HASH_ALGORITHM leaks configuration
+	 *   information
+	 */
+	if (impair.omit_v2N_SIGNATURE_HASH_ALGORITHMS) {
+		llog_sa(RC_LOG, ike, "IMPAIR: omitting SIGNATURE_HASH_ALGORITHMS notification in IKE_SA_INIT response");
+	} else if (c->config->sighash_policy != LEMPTY) {
+		if (!emit_v2N_SIGNATURE_HASH_ALGORITHMS(c->config->sighash_policy, response.pbs)) {
+			return STF_INTERNAL_ERROR;
 		}
-	} else {
-		log_state(RC_LOG, &ike->sa, "Impair: Not sending out signature hash notify");
 	}
 
 	/* Send NAT-T Notify payloads */
-	if (!ikev2_out_nat_v2n(&rbody, &ike->sa, &ike->sa.st_ike_spis.responder)) {
+	if (!ikev2_out_nat_v2n(response.pbs, &ike->sa, &ike->sa.st_ike_spis.responder)) {
 		return STF_INTERNAL_ERROR;
+	}
+
+	if (impair.childless_ikev2_supported) {
+		llog_sa(RC_LOG, ike, "IMPAIR: omitting CHILDESS_IKEV2_SUPPORTED notify");
+	} else {
+		if (!emit_v2N(v2N_CHILDLESS_IKEV2_SUPPORTED, response.pbs)) {
+			return STF_INTERNAL_ERROR;
+		}
+		ike->sa.st_v2_childless_ikev2_supported = true;
 	}
 
 	/* something the other end won't like */
 
 	/* send CERTREQ */
-	if (send_certreq) {
+
+	if (need_v2CERTREQ_in_IKE_SA_INIT_response(ike)) {
 		dbg("going to send a certreq");
-		ikev2_send_certreq(&ike->sa, md, &rbody);
+		emit_v2CERTREQ(ike, md, response.pbs);
 	}
 
-	if (c->send_vendorid) {
-		if (!emit_v2V(pluto_vendorid, &rbody))
+	if (c->config->send_vendorid) {
+		if (!emit_v2V(response.pbs, pluto_vendorid))
 			return STF_INTERNAL_ERROR;
 	}
 
-	if (c->fake_strongswan) {
-		if (!emit_v2V("strongSwan", &rbody))
+	if (c->config->send_vid_fake_strongswan) {
+		if (!emit_v2VID(response.pbs, VID_STRONGSWAN))
 			return STF_INTERNAL_ERROR;
 	}
 
-	if (c->policy & POLICY_AUTH_NULL) {
-		if (!emit_v2V("Opportunistic IPsec", &rbody))
+	/*
+	 * Announce to the world that this end likes NULL
+	 * authentication (either accepts NULL authentication or is
+	 * going to use to authenticate).
+	 *
+	 * XXX: is announcing to the world that this end accepts NULL
+	 * authentication really a good idea?
+	 *
+	 * XXX: should this check POLICY_OPPORTUNISTIC?
+	 */
+	if (c->local->config->host.authby.null ||
+	    c->remote->config->host.authby.null) {
+		if (!emit_v2VID(response.pbs, VID_OPPORTUNISTIC))
 			return STF_INTERNAL_ERROR;
 	}
 
-	close_output_pbs(&rbody);
-	close_output_pbs(&reply_stream);
-
-	record_v2_message(ike, &reply_stream,
-			  "reply packet for IKE_SA_INIT request",
-			  MESSAGE_RESPONSE);
+	if (!close_and_record_v2_message(&response)) {
+		return STF_INTERNAL_ERROR;
+	}
 
 	/* save packet for later signing */
 	replace_chunk(&ike->sa.st_firstpacket_me,
-		      clone_pbs_out_as_chunk(&reply_stream, "saved first packet"));
+		      clone_pbs_out_as_chunk(&response.message, "saved first packet"));
 
 	return STF_OK;
 }
@@ -1283,16 +1337,23 @@ stf_status process_v2_IKE_SA_INIT_response(struct ike_sa *ike,
 	ike->sa.st_seen_fragmentation_supported = false;
 	ike->sa.st_seen_ppk = false;
 
+	ike->sa.st_v2_childless_ikev2_supported =
+		(impair.childless_ikev2_supported ? false :
+		 md->pd[PD_v2N_CHILDLESS_IKEV2_SUPPORTED] != NULL);
+
 	ike->sa.st_seen_fragmentation_supported = md->pd[PD_v2N_IKEV2_FRAGMENTATION_SUPPORTED] != NULL;
 	ike->sa.st_seen_ppk = md->pd[PD_v2N_USE_PPK] != NULL;
+
 	if (md->pd[PD_v2N_SIGNATURE_HASH_ALGORITHMS] != NULL) {
-		if (impair.ignore_hash_notify_request) {
-			log_state(RC_LOG, &ike->sa,
-				  "IMPAIR: ignoring the Signature hash notify in IKE_SA_INIT response");
-		} else if (!negotiate_hash_algo_from_notification(&md->pd[PD_v2N_SIGNATURE_HASH_ALGORITHMS]->pbs, ike)) {
-			return STF_FATAL;
+		if (impair.ignore_v2N_SIGNATURE_HASH_ALGORITHMS) {
+			llog_sa(RC_LOG, ike,
+				"IMPAIR: ignoring SIGNATURE_HASH_ALGORITHMS notify in IKE_SA_INIT response");
+		} else {
+			if (!negotiate_hash_algo_from_notification(&md->pd[PD_v2N_SIGNATURE_HASH_ALGORITHMS]->pbs, ike)) {
+				return STF_FATAL;
+			}
+			ike->sa.st_seen_hashnotify = true;
 		}
-		ike->sa.st_seen_hashnotify = true;
 	}
 
 	/*
@@ -1346,20 +1407,25 @@ stf_status process_v2_IKE_SA_INIT_response(struct ike_sa *ike,
 					     ike_proposals, ike->sa.st_logger);
 		if (n != v2N_NOTHING_WRONG) {
 			dbg("ikev2_parse_parent_sa_body() failed in ikev2_parent_inR1outI2()");
-			return v2_notification_fatal(n) ? STF_FATAL : STF_FAIL; /* initiator; no response */
+			/*
+			 * STF_FATAL will send the code down the retry path.
+			 */
+			return STF_FATAL; /* initiator; no response */
 		}
 
 		if (!ikev2_proposal_to_trans_attrs(ike->sa.st_v2_accepted_proposal,
 						   &ike->sa.st_oakley, ike->sa.st_logger)) {
-			log_state(RC_LOG_SERIOUS, &ike->sa,
-				  "IKE initiator proposed an unsupported algorithm");
+			llog_sa(RC_LOG_SERIOUS, ike,
+				"IKE initiator proposed an unsupported algorithm");
 			free_ikev2_proposal(&ike->sa.st_v2_accepted_proposal);
 			passert(ike->sa.st_v2_accepted_proposal == NULL);
 			/*
 			 * Assume caller et.al. will clean up the
 			 * reset of the mess?
+			 *
+			 * STF_FATAL will send the code down the retry path.
 			 */
-			return STF_FAIL;
+			return STF_FATAL;
 		}
 	}
 	replace_chunk(&ike->sa.st_firstpacket_peer,
@@ -1413,7 +1479,7 @@ stf_status process_v2_IKE_SA_INIT_response(struct ike_sa *ike,
 	 * For now, do only one Intermediate Exchange round and
 	 * proceed with IKE_AUTH.
 	 */
-	ike->sa.st_v2_ike_intermediate_used = ((c->policy & POLICY_INTERMEDIATE) &&
+	ike->sa.st_v2_ike_intermediate.used = ((c->policy & POLICY_INTERMEDIATE) &&
 					       md->pd[PD_v2N_INTERMEDIATE_EXCHANGE_SUPPORTED] != NULL);
 
 	submit_dh_shared_secret(&ike->sa, &ike->sa, ike->sa.st_gr/*initiator needs responder KE*/,
@@ -1433,9 +1499,11 @@ stf_status process_v2_IKE_SA_INIT_response_continue(struct state *ike_sa,
 		/*
 		 * XXX: this is the initiator so returning a
 		 * notification is kind of useless.
+		 *
+		 * STF_FATAL will send the code down the retry path.
 		 */
 		pstat_sa_failed(&ike->sa, REASON_CRYPTO_FAILED);
-		return STF_FAIL;
+		return STF_FATAL;
 	}
 
 	calc_v2_keymat(&ike->sa,
@@ -1462,7 +1530,7 @@ stf_status process_v2_IKE_SA_INIT_response_continue(struct state *ike_sa,
 	 * The IKE_SA_INIT response has been processed, now dispatch
 	 * the next request.
 	 */
-	return (ike->sa.st_v2_ike_intermediate_used /* SHH: GNU style ?: */
+	return (ike->sa.st_v2_ike_intermediate.used /* SHH: GNU style ?: */
 		? initiate_v2_IKE_INTERMEDIATE_request
 		: initiate_v2_IKE_AUTH_request)(ike, md);
 }
@@ -1598,7 +1666,7 @@ static stf_status process_v2_request_no_skeyseed_continue(struct state *ike_st,
 		md = reassemble_v2_incoming_fragments(frags);
 	}
 
-	process_protected_v2_message(ike, &ike->sa, md);
+	process_protected_v2_message(ike, md);
 	md_delref(&md);
 	return STF_SKIP_COMPLETE_STATE_TRANSITION;
 }

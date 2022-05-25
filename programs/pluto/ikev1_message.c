@@ -28,7 +28,7 @@
 struct isakmp_ipsec_id build_v1_id_payload(const struct end *end, shunk_t *body)
 {
 	struct isakmp_ipsec_id id_hd = {
-		.isaiid_idtype = id_to_payload(&end->id, &end->host_addr, body),
+		.isaiid_idtype = id_to_payload(&end->host->id, &end->host->addr, body),
 	};
 	return id_hd;
 }
@@ -79,9 +79,9 @@ bool ikev1_ship_nonce(chunk_t *n, chunk_t *nonce,
 	return ikev1_justship_nonce(n, outs, name);
 }
 
-notification_t accept_v1_nonce(struct logger *logger,
-			       struct msg_digest *md, chunk_t *dest,
-			       const char *name)
+v1_notification_t accept_v1_nonce(struct logger *logger,
+				  struct msg_digest *md, chunk_t *dest,
+				  const char *name)
 {
 	pb_stream *nonce_pbs = &md->chain[ISAKMP_NEXT_NONCE]->pbs;
 	size_t len = pbs_left(nonce_pbs);
@@ -89,11 +89,11 @@ notification_t accept_v1_nonce(struct logger *logger,
 	if (len < IKEv1_MINIMUM_NONCE_SIZE || IKEv1_MAXIMUM_NONCE_SIZE < len) {
 		llog(RC_LOG_SERIOUS, logger, "%s length not between %d and %d",
 			    name, IKEv1_MINIMUM_NONCE_SIZE, IKEv1_MAXIMUM_NONCE_SIZE);
-		return PAYLOAD_MALFORMED; /* ??? */
+		return v1N_PAYLOAD_MALFORMED; /* ??? */
 	}
 	replace_chunk(dest, clone_hunk(pbs_in_left_as_shunk(nonce_pbs), "nonce"));
 	passert(len == dest->len);
-	return NOTHING_WRONG;
+	return v1N_NOTHING_WRONG;
 }
 
 /*

@@ -35,8 +35,8 @@ west #
 1v2 "west-east-delete1" #1: initiating IKEv2 connection
 1v2 "west-east-delete1" #1: sent IKE_SA_INIT request
 1v2 "west-east-delete1" #1: sent IKE_AUTH request {cipher=AES_GCM_16_256 integ=n/a prf=HMAC_SHA2_512 group=MODP2048}
-003 "west-east-delete1" #1: established IKE SA; authenticated using authby=secret and peer ID_FQDN '@east'
-004 "west-east-delete1" #2: established Child SA using #1; IPsec tunnel [192.0.1.0-192.0.1.255:0-65535 0] -> [192.0.2.0-192.0.2.255:0-65535 0] {ESP/ESN=>0xESPESP <0xESPESP xfrm=AES_GCM_16_256-NONE DPD=passive}
+003 "west-east-delete1" #1: initiator established IKE SA; authenticated using authby=secret and peer ID_FQDN '@east'
+004 "west-east-delete1" #2: initiator established Child SA using #1; IPsec tunnel [192.0.1.0-192.0.1.255:0-65535 0] -> [192.0.2.0-192.0.2.255:0-65535 0] {ESP/ESN=>0xESPESP <0xESPESP xfrm=AES_GCM_16_256-NONE DPD=passive}
 west #
  ../../guestbin/ping-once.sh --up -I 192.0.1.254 192.0.2.254
 up
@@ -145,7 +145,8 @@ west #
 000 "west-east-delete1":   conn_prio: 24,24; interface: eth1; metric: 0; mtu: unset; sa_prio:auto; sa_tfc:none;
 000 "west-east-delete1":   nflog-group: unset; mark: unset; vti-iface:unset; vti-routing:no; vti-shared:no; nic-offload:auto;
 000 "west-east-delete1":   our idtype: ID_FQDN; our id=@west; their idtype: ID_FQDN; their id=@east
-000 "west-east-delete1":   dpd: action:hold; delay:0; timeout:0; nat-t: encaps:auto; nat_keepalive:yes; ikev1_natt:both
+000 "west-east-delete1":   liveness: passive; dpdaction:hold; dpddelay:0s; retransmit-timeout:60s
+000 "west-east-delete1":   nat-traversal: encaps:auto; keepalive:20s
 000 "west-east-delete1":   newest ISAKMP SA: #1; newest IPsec SA: #2; conn serial: $1;
 000 "west-east-delete1":   IKEv2 algorithm newest: AES_GCM_16_256-HMAC_SHA2_512-MODP2048
 000 "west-east-delete1":   ESP algorithm newest: AES_GCM_16_256-NONE; pfsgroup=<Phase1>
@@ -169,6 +170,7 @@ west #
  sleep 2
 west #
  ipsec whack --deletestate 2
+002 "west-east-delete1" #2: deleting established Child SA using IKE SA #1
 005 "west-east-delete1" #2: ESP traffic information: in=84B out=84B
 west #
  echo "sleeping a bit.. 2"
@@ -277,7 +279,8 @@ west #
 000 "west-east-delete1":   conn_prio: 24,24; interface: eth1; metric: 0; mtu: unset; sa_prio:auto; sa_tfc:none;
 000 "west-east-delete1":   nflog-group: unset; mark: unset; vti-iface:unset; vti-routing:no; vti-shared:no; nic-offload:auto;
 000 "west-east-delete1":   our idtype: ID_FQDN; our id=@west; their idtype: ID_FQDN; their id=@east
-000 "west-east-delete1":   dpd: action:hold; delay:0; timeout:0; nat-t: encaps:auto; nat_keepalive:yes; ikev1_natt:both
+000 "west-east-delete1":   liveness: passive; dpdaction:hold; dpddelay:0s; retransmit-timeout:60s
+000 "west-east-delete1":   nat-traversal: encaps:auto; keepalive:20s
 000 "west-east-delete1":   newest ISAKMP SA: #1; newest IPsec SA: #0; conn serial: $1;
 000 "west-east-delete1":   IKEv2 algorithm newest: AES_GCM_16_256-HMAC_SHA2_512-MODP2048
 000  
@@ -296,7 +299,8 @@ west #
 sleeping a bit.. 2
 west #
  ipsec whack --deletestate 1
-002 "west-east-delete1" #1: deleting state (STATE_V2_ESTABLISHED_IKE_SA) and sending notification
+002 "west-east-delete1" #1: intiating delete
+002 "west-east-delete1" #1: deleting state (STATE_V2_IKE_SA_DELETE) and NOT sending notification
 002 "west-east-delete1" #1: IMPAIR: skipping revival of connection that is supposed to remain up
 west #
  sleep 2
@@ -402,7 +406,8 @@ west #
 000 "west-east-delete1":   conn_prio: 24,24; interface: eth1; metric: 0; mtu: unset; sa_prio:auto; sa_tfc:none;
 000 "west-east-delete1":   nflog-group: unset; mark: unset; vti-iface:unset; vti-routing:no; vti-shared:no; nic-offload:auto;
 000 "west-east-delete1":   our idtype: ID_FQDN; our id=@west; their idtype: ID_FQDN; their id=@east
-000 "west-east-delete1":   dpd: action:hold; delay:0; timeout:0; nat-t: encaps:auto; nat_keepalive:yes; ikev1_natt:both
+000 "west-east-delete1":   liveness: passive; dpdaction:hold; dpddelay:0s; retransmit-timeout:60s
+000 "west-east-delete1":   nat-traversal: encaps:auto; keepalive:20s
 000 "west-east-delete1":   newest ISAKMP SA: #0; newest IPsec SA: #0; conn serial: $1;
 000  
 000 Total IPsec connections: loaded 1, active 0

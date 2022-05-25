@@ -46,13 +46,14 @@
 
 bool nat_traversal_enabled = true; /* can get disabled if kernel lacks support */
 
-static deltatime_t nat_kap = DELTATIME_INIT(DEFAULT_KEEP_ALIVE_SECS);	/* keep-alive period */
+deltatime_t nat_keepalive_period = DELTATIME_INIT(DEFAULT_KEEP_ALIVE_SECS);
 static bool nat_kap_event = false;
 
 void init_nat_traversal_timer(deltatime_t keep_alive_period, struct logger *logger)
 {
-	if (deltamillisecs(keep_alive_period) != 0)
-		nat_kap = keep_alive_period;
+	if (deltamillisecs(keep_alive_period) != 0) {
+		nat_keepalive_period = keep_alive_period;
+	}
 
 	dbg("init_nat_traversal_timer() initialized with keep_alive=%jds",
 	    deltasecs(keep_alive_period));
@@ -113,7 +114,7 @@ void natd_lookup_common(struct state *st,
 			const ip_endpoint sender,
 			bool found_me, bool found_peer)
 {
-	st->hidden_variables.st_natd = ipv4_info.address.any;
+	st->hidden_variables.st_natd = ipv4_info.address.unspec;
 
 	/* update NAT-T settings for local policy */
 	switch (st->st_connection->encaps) {
@@ -163,7 +164,7 @@ void nat_traversal_new_ka_event(void)
 	if (nat_kap_event)
 		return;	/* Event already schedule */
 
-	schedule_oneshot_timer(EVENT_NAT_T_KEEPALIVE, nat_kap);
+	schedule_oneshot_timer(EVENT_NAT_T_KEEPALIVE, nat_keepalive_period);
 	nat_kap_event = true;
 }
 
@@ -205,40 +206,32 @@ static void nat_traversal_ka_event_state(struct state *st, unsigned *data)
 		    st->st_serialno, st->st_interface->io->protocol->name);
 		return;
 	}
-	if (c->newest_ike_sa != st->st_serialno) {
-		dbg("skipping NAT-T KEEP-ALIVE: #%lu is not current IKE SA", st->st_serialno);
-		return;
-	}
-
-	/*
-	 * As long as we don't check get_sa_info() in IPsec SA's, and for
-	 * IKEv1 IPsec SA's always send a keepalive, we might as well
-	 * _not_ send keepalives for IKEv1 IKE SA's.
-	 *
-	 * XXX: IKEv2?
-	 */
 
 	switch (st->st_ike_version) {
 	case IKEv2:
 		/*
-		 * - IKE SA established
-		 * - we are behind NAT
-		 * - NAT-KeepAlive needed (we are NATed)
+		 * In IKEv2 all messages go through the IKE SA.  Hence
+		 * check its timers.
 		 */
+
 		if (!IS_IKE_SA_ESTABLISHED(st)) {
-			dbg("skipping NAT-T KEEP-ALIVE: #%lu is not established", st->st_serialno);
+			dbg("skipping NAT-T KEEP-ALIVE: #%lu is not an established IKE SA", st->st_serialno);
+			return;
+		}
+
+		if (c->newest_ike_sa != st->st_serialno) {
+			dbg("skipping NAT-T KEEP-ALIVE: #%lu is not current IKE SA", st->st_serialno);
 			return;
 		}
 
 		/*
 		 * If this IKE SA sent a packet recently, no need for
-		 * anything eg, if short DPD timers are used we can
-		 * skip this.
+		 * anything eg, if short LIVENESS timers are used we
+		 * can skip this.
 		 */
-		if (!is_monotime_epoch(st->st_v2_last_liveness) &&
-		    deltasecs(monotimediff(mononow(), st->st_v2_last_liveness)) < DEFAULT_KEEP_ALIVE_SECS)
-		{
-			dbg("NAT-T KEEP-ALIVE packet not required as recent DPD event used the IKE SA on conn %s",
+		if (!is_monotime_epoch(st->st_v2_msgid_windows.last_sent) &&
+		    deltasecs(monotimediff(mononow(), st->st_v2_msgid_windows.last_sent)) < DEFAULT_KEEP_ALIVE_SECS) {
+			dbg("skipping NAT-T KEEP-ALIVE: recent message sent using the IKE SA on conn %s",
 			    c->name);
 			return;
 		}
@@ -251,45 +244,52 @@ static void nat_traversal_ka_event_state(struct state *st, unsigned *data)
 		 * need to send keepalives, but that check is a little
 		 * expensive as we have to find some/all IPsec states
 		 * and ask the kernel, every 20s.
+		 *
+		 * XXX:
+		 *
+		 * But that call is being made every minute or so for
+		 * LIVENESS, and it's NAT so probably not that many
+		 * SAs, and finding the IKE SA is cheap.
 		 */
-		dbg("we are behind NAT: sending of NAT-T KEEP-ALIVE for conn %s",
-		    c->name);
-
-		(*nat_kap_st)++;
-		nat_traversal_send_ka(st);
-		return;
+		break;
 
 #ifdef USE_IKEv1
 	case IKEv1:
 		/*
-		 * IKE SA and IPsec SA keepalives happen over the same
-		 * port/NAT mapping.  If the IKE SA is idle and
-		 * triggers keepalives, we don't need to check IPsec
-		 * SA's being idle. If we were to check IPsec SA, we
-		 * could then also update the IKE SA
-		 * st->st_v2_last_liveness, but we think this is too
-		 * expensive (call get_sa_info() to kernel _and_ find
-		 * IKE SA.
+		 * For IKEv1, there can be orphaned IPsec SA's.  Since
+		 * we are not checking the kernel we just have to
+		 * always send the keepalive for all IPsec SAs.
 		 *
-		 * For IKEv2, just use the one IKE SA instead of the
-		 * one or more IPsec SA's (and ignore whether IPsec SA
-		 * was active or not)
+		 * Older comment providing some backstory:
 		 *
-		 * for IKEv1, there can be orphan IPsec SA's. We still
-		 * are not checking the kernel, so we just have to
-		 * always send the keepalive.
+		 * ISAKMP SA and IPsec SA keepalives happen over the
+		 * same port/NAT mapping.  If the ISAKMP SA is idle
+		 * and triggers keepalives, we don't need to check
+		 * IPsec SA's being idle.  If we were to check IPsec
+		 * SA, we could then also update the ISAKMP SA, but we
+		 * think this is too expensive (call get_sa_bundle_info() to
+		 * kernel _and_ find ISAKMP SA.
 		 */
 		if (!IS_IPSEC_SA_ESTABLISHED(st)) {
-			dbg("skipping NAT-T KEEP-ALIVE: #%lu is not established", st->st_serialno);
+			dbg("skipping NAT-T KEEP-ALIVE: #%lu is not established IPsec SA", st->st_serialno);
 			return;
 		}
-		nat_traversal_send_ka(st);
-		(*nat_kap_st)++;
-		return;
+
+		if (c->newest_ipsec_sa != st->st_serialno) {
+			dbg("skipping NAT-T KEEP-ALIVE: #%lu is not current IPsec SA", st->st_serialno);
+			return;
+		}
+
+		break;
 #endif
 	default:
 		bad_case(st->st_ike_version);
 	}
+
+	dbg("we are behind NAT: sending of NAT-T KEEP-ALIVE for conn %s",
+	    c->name);
+	(*nat_kap_st)++;
+	nat_traversal_send_ka(st);
 }
 
 void nat_traversal_ka_event(struct logger *unused_logger UNUSED)
@@ -342,7 +342,7 @@ static bool nat_traversal_update_family_mapp_state(struct state *st, void *data)
 		st->hidden_variables.st_natd = endpoint_address(nfo->new_remote_endpoint);
 		struct connection *c = st->st_connection;
 		if (c->kind == CK_INSTANCE)
-			c->spd.that.host_addr = endpoint_address(nfo->new_remote_endpoint);
+			c->remote->host.addr = endpoint_address(nfo->new_remote_endpoint);
 	}
 	return false; /* search for more */
 }
@@ -408,8 +408,8 @@ void nat_traversal_change_port_lookup(struct msg_digest *md, struct state *st)
 void show_setup_natt(struct show *s)
 {
 	show_separator(s);
-	show_comment(s, "nat-traversal=%s, keep-alive=%ld, nat-ikeport=%d",
+	show_comment(s, "nat-traversal=%s, keep-alive=%jd, nat-ikeport=%d",
 		     bool_str(nat_traversal_enabled),
-		     (long) deltasecs(nat_kap),
+		     deltasecs(nat_keepalive_period),
 		     NAT_IKE_UDP_PORT);
 }

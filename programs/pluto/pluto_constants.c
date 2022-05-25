@@ -59,7 +59,7 @@ static const char *const dpd_action_name[] = {
 enum_names dpd_action_names = {
 	DPD_ACTION_DISABLED, DPD_ACTION_RESTART,
 	ARRAY_REF(dpd_action_name),
-	NULL, /* prefix */
+	"action:", /* prefix */
 	NULL
 };
 
@@ -138,9 +138,10 @@ static const char *const stf_status_strings[] = {
 	A(STF_SUSPEND),
 	A(STF_OK),
 	A(STF_INTERNAL_ERROR),
-	A(STF_V2_DELETE_IKE_AUTH_INITIATOR),
+	A(STF_V2_RESPONDER_DELETE_IKE_FAMILY),
+	A(STF_V2_INITIATOR_DELETE_IKE_FAMILY),
 	A(STF_FATAL),
-	A(STF_FAIL),
+	A(STF_FAIL_v1N),
 #undef A
 };
 
@@ -156,11 +157,6 @@ enum_names stf_status_names = {
  */
 static const char *const sa_policy_bit_name[] = {
 #define P(N) [N##_IX] = #N
-	P(POLICY_PSK),
-	P(POLICY_RSASIG),
-	P(POLICY_ECDSA),
-	P(POLICY_AUTH_NEVER),
-	P(POLICY_AUTH_NULL),
 	P(POLICY_ENCRYPT),
 	P(POLICY_AUTHENTICATE),
 	P(POLICY_COMPRESS),
@@ -198,7 +194,6 @@ static const char *const sa_policy_bit_name[] = {
 	P(POLICY_ESN_YES),
 	P(POLICY_INTERMEDIATE),
 	P(POLICY_IGNORE_PEER_DNS),
-	P(POLICY_RSASIG_v1_5),
 #undef P
 };
 
@@ -209,25 +204,7 @@ enum_names sa_policy_bit_names = {
 	NULL
 };
 
-
-/*
- * Names for RFC 7427 IKEv2 AUTH signature hash algo sighash_policy_bits
- */
-static const char *const sighash_policy_bit_name[] = {
-	"SHA2_256",
-	"SHA2_384",
-	"SHA2_512",
-};
-
-const struct enum_names sighash_policy_bit_names = {
-	POL_SIGHASH_SHA2_256_IX,
-	POL_SIGHASH_SHA2_512_IX,
-	ARRAY_REF(sighash_policy_bit_name),
-	NULL, /* prefix */
-	NULL, /* next */
-};
-
-static const char *const keyword_authby_name[] = {
+static const char *const keyword_auth_name[] = {
 	"unset",
 	"never",
 	"secret",
@@ -237,11 +214,42 @@ static const char *const keyword_authby_name[] = {
 	"eaponly",
 };
 
-enum_names keyword_authby_names = {
-	AUTHBY_UNSET, AUTHBY_EAPONLY,
-	ARRAY_REF(keyword_authby_name),
+enum_names keyword_auth_names = {
+	AUTH_UNSET, AUTH_EAPONLY,
+	ARRAY_REF(keyword_auth_name),
 	NULL, /* prefix */
 	NULL
+};
+
+static const char *const keyword_host_name_ipaddr[] = {
+	"KH_IPADDR",
+};
+
+static enum_names keyword_host_names_ipaddr = {
+	KH_IPADDR, KH_IPADDR,
+	ARRAY_REF(keyword_host_name_ipaddr),
+	"KH_", /* prefix */
+	NULL
+};
+
+static const char *const keyword_host_name[] = {
+#define P(N) [N] = #N
+	P(KH_NOTSET),
+	P(KH_DEFAULTROUTE),
+	P(KH_ANY),
+	P(KH_IFACE),
+	P(KH_OPPO),
+	P(KH_OPPOGROUP),
+	P(KH_GROUP),
+	P(KH_IPHOSTNAME),
+#undef P
+};
+
+enum_names keyword_host_names = {
+	KH_NOTSET, KH_IPHOSTNAME,
+	ARRAY_REF(keyword_host_name),
+	"KH_", /* prefix */
+	&keyword_host_names_ipaddr,
 };
 
 static const char *const allow_global_redirect_name[] = {
@@ -269,42 +277,6 @@ enum_names dns_auth_level_names = {
 	ARRAY_REF(dns_auth_level_name),
 	NULL, /* prefix */
 	NULL
-};
-
-/*
- * enum sa_type -> enum ike_version
- */
-
-static const char *const ike_version_child_sa_name[] = {
-	[IKEv1-IKEv1] = "IPsec SA",
-	[IKEv2-IKEv1] = "Child SA"
-};
-
-enum_names ike_version_child_sa_names = {
-	IKEv1, IKEv2,
-	ARRAY_REF(ike_version_child_sa_name),
-	NULL, NULL,
-};
-
-static const char *const ike_version_parent_sa_name[] = {
-	[IKEv1-IKEv1] = "ISAKMP SA",
-	[IKEv2-IKEv1] = "IKE SA"
-};
-
-enum_names ike_version_parent_sa_names = {
-	IKEv1, IKEv2,
-	ARRAY_REF(ike_version_parent_sa_name),
-	NULL, NULL,
-};
-
-static const enum_names *sa_type_ike_version_sa_name[] = {
-	[IKE_SA] = &ike_version_parent_sa_names,
-	[IPSEC_SA] = &ike_version_child_sa_names,
-};
-
-enum_enum_names sa_type_ike_version_sa_names = {
-	SA_TYPE_FLOOR, SA_TYPE_ROOF-1,
-	ARRAY_REF(sa_type_ike_version_sa_name),
 };
 
 /* enum kernel_policy_op_names */
@@ -391,12 +363,12 @@ static const enum_names *pluto_enum_names_checklist[] = {
 #ifdef KERNEL_XFRM
 	&netkey_sa_dir_names,
 #endif
-	&ike_version_parent_sa_names,
-	&ike_version_child_sa_names,
 	&perspective_names,
 	&sa_policy_bit_names,
 	&kernel_policy_op_names,
 	&shunt_policy_names,
+	&keyword_auth_names,
+	&keyword_host_names,
 };
 
 void init_pluto_constants(void) {

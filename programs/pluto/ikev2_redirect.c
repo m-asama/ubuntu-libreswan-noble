@@ -30,7 +30,6 @@
 #include "ipsec_doi.h"
 #include "ikev2.h"
 #include "ikev2_send.h"
-#include "kernel.h"		/* needed for del_spi */
 #include "ip_info.h"
 #include "ikev2_redirect.h"
 #include "initiate.h"
@@ -176,7 +175,9 @@ static shunk_t build_redirect_notification_data_ip(const ip_address *dest_ip,
 {
 	enum gw_identity_type gwit;
 
-	switch (addrtypeof(dest_ip)) {
+	const struct ip_info *afi = address_type(dest_ip);
+	passert(afi != NULL);
+	switch (afi->af) {
 	case AF_INET:
 		gwit = GW_IPV4;
 		break;
@@ -184,7 +185,7 @@ static shunk_t build_redirect_notification_data_ip(const ip_address *dest_ip,
 		gwit = GW_IPV6;
 		break;
 	default:
-		bad_case(addrtypeof(dest_ip));
+		bad_case(afi->af);
 	}
 
 	return build_redirect_notification_data_common(gwit, address_as_shunk(dest_ip), nonce,
@@ -453,7 +454,7 @@ bool redirect_ike_auth(struct ike_sa *ike, struct msg_digest *md, stf_status *re
 
 	ip_address redirect_ip;
 	err_t err = parse_redirect_payload(&md->pd[PD_v2N_REDIRECT]->pbs,
-					   ike->sa.st_connection->accept_redirect_to,
+					   ike->sa.st_connection->config->redirect.accept,
 					   NULL,
 					   &redirect_ip,
 					   ike->sa.st_logger);
@@ -523,9 +524,9 @@ static void initiate_redirect(const char *story, struct state *ike_sa, void *con
 	c->temp_vars.num_redirects++;
 
 	/* save old address for REDIRECTED_FROM notify */
-	c->temp_vars.old_gw_address = c->spd.that.host_addr;
+	c->temp_vars.old_gw_address = c->remote->host.addr;
 	/* update host_addr of other end, port stays the same */
-	c->spd.that.host_addr = redirect_ip;
+	c->remote->host.addr = redirect_ip;
 
 	address_buf b;
 	llog_sa(RC_LOG, ike,
@@ -568,8 +569,10 @@ static const struct v2_state_transition v2_redirect_ike_transition = {
 	.story = "redirect IKE SA",
 	.state = STATE_V2_ESTABLISHED_IKE_SA,
 	.next_state = STATE_V2_ESTABLISHED_IKE_SA,
-	.send = MESSAGE_REQUEST,
+	.exchange = ISAKMP_v2_INFORMATIONAL,
+	.send_role = MESSAGE_REQUEST,
 	.processor = send_v2_redirect_ike_request,
+	.llog_success = ldbg_v2_success,
 	.timeout_event =  EVENT_RETAIN,
 };
 
@@ -597,8 +600,8 @@ void find_and_active_redirect_states(const char *conn_name,
 			free_chunk_content(&ike->sa.st_active_redirect_gw);
 			ike->sa.st_active_redirect_gw = clone_hunk(active_dest, "redirect");
 			cnt++;
-			v2_msgid_queue_initiator(ike, NULL, NULL, ISAKMP_v2_INFORMATIONAL,
-						 &v2_redirect_ike_transition);
+			pexpect(v2_redirect_ike_transition.exchange == ISAKMP_v2_INFORMATIONAL);
+			v2_msgid_queue_initiator(ike, NULL, &v2_redirect_ike_transition);
 		}
 	}
 
@@ -639,7 +642,7 @@ stf_status process_v2_IKE_SA_INIT_response_v2N_REDIRECT(struct ike_sa *ike,
 
 	ip_address redirect_ip;
 	err_t err = parse_redirect_payload(&redirect_pbs,
-					   c->accept_redirect_to,
+					   c->config->redirect.accept,
 					   &ike->sa.st_ni,
 					   &redirect_ip,
 					   ike->sa.st_logger);
@@ -671,7 +674,7 @@ void process_v2_INFORMATIONAL_request_v2N_REDIRECT(struct ike_sa *ike, struct ms
 	struct pbs_in pbs = md->pd[PD_v2N_REDIRECT]->pbs;
 	dbg("received v2N_REDIRECT in informational");
 	ip_address redirect_to;
-	err_t e = parse_redirect_payload(&pbs, ike->sa.st_connection->accept_redirect_to,
+	err_t e = parse_redirect_payload(&pbs, ike->sa.st_connection->config->redirect.accept,
 					 NULL, &redirect_to, ike->sa.st_logger);
 	if (e != NULL) {
 		/* XXX: parse_redirect_payload() also often logs! */

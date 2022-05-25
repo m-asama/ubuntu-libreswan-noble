@@ -23,29 +23,23 @@
  * described by RFC 2368 (along with any extensions which use the
  * prefix SADB_X_... or sadb_x_...).
  *
- * Typically this just involves including <net/pfkeyv2.h>, but on
- * linux it needs to pull in the local hacked up version of the same
- * file.
- *
- * Why?
- *
- * the kernel_alg.[hc] code uses structures found in this header;
- * because the official version lacks some algorithm definitions (but
- * are they still needed); and linux kernel code is using the compress
- * macro values.
+ * This header also tries to define macros that flag any divergence
+ * from the origin PF_KEY v2 spec.
  */
 
-#ifdef linux
-#include "rfc2367-pfkeyv2.h"
-/* Compression algorithms */
-#define SADB_X_CALG_NONE		0
-#define SADB_X_CALG_OUI			1
-#define SADB_X_CALG_DEFLATE		2
-#define SADB_X_CALG_LZS			3
-#define SADB_X_CALG_LZJH		4
-#define SADB_X_CALG_MAX			4
-#else
-#include <net/pfkeyv2.h>
+#if defined(KERNEL_BSDKAME) || defined(KERNEL_PFKEYV2)
+# ifdef linux
+#  include <stdint.h>
+#  include <linux/pfkeyv2.h>
+#  define sadb_x_policy_priority sadb_x_policy_priority
+# else
+#  include <sys/types.h>
+#  include <net/pfkeyv2.h>
+# endif
+# ifdef __FreeBSD__
+#  define sadb_x_policy_scope sadb_x_policy_scope
+#  define sadb_x_policy_priority sadb_x_policy_priority
+# endif
 #endif
 
 #endif

@@ -109,10 +109,10 @@ bool ikev1_decode_peer_id_main_mode_responder(struct state *st, struct msg_diges
 	lset_t proposed_authbys;
 	switch (auth) {
 	case OAKLEY_PRESHARED_KEY:
-		proposed_authbys = LELEM(AUTHBY_PSK);
+		proposed_authbys = LELEM(AUTH_PSK);
 		break;
 	case OAKLEY_RSA_SIG:
-		proposed_authbys = LELEM(AUTHBY_RSASIG);
+		proposed_authbys = LELEM(AUTH_RSASIG);
 		break;
 		/* Not implemented */
 	case OAKLEY_DSS_SIG:
@@ -136,7 +136,7 @@ bool ikev1_decode_peer_id_main_mode_responder(struct state *st, struct msg_diges
 	 * !IS_MOST_REFINED: is less specific.  For IKEv1, the search
 	 * didn't find a best; for IKEv2 it can additionally mean that
 	 * there was no search because the initiator proposed
-	 * AUTHBY_NULL.  AUTHBY_NULL never switches as it is assumed
+	 * AUTH_NULL.  AUTH_NULL never switches as it is assumed
 	 * that the perfect connection was chosen during IKE_SA_INIT.
 	 *
 	 * Either way, !IS_MOST_REFINED leads to a same_id() and other
@@ -267,7 +267,7 @@ stf_status oakley_auth(struct msg_digest *md, bool initiator)
 			log_state(RC_LOG_SERIOUS, st,
 				  "received Hash Payload does not match computed value");
 			/* XXX Could send notification back */
-			r = STF_FAIL + INVALID_HASH_INFORMATION;
+			r = STF_FAIL_v1N + v1N_INVALID_HASH_INFORMATION;
 		} else {
 			dbg("received message HASH_%s data ok",
 			    initiator ? "R" : "I" /*reverse*/);
@@ -280,13 +280,12 @@ stf_status oakley_auth(struct msg_digest *md, bool initiator)
 		shunk_t signature = pbs_in_left_as_shunk(&md->chain[ISAKMP_NEXT_SIG]->pbs);
 		diag_t d = authsig_and_log_using_pubkey(ike_sa(st, HERE), &hash, signature,
 							&ike_alg_hash_sha1, /*always*/
-							&pubkey_type_rsa,
-							authsig_using_RSA_pubkey);
+							&pubkey_signer_raw_rsa);
 		if (d != NULL) {
 			llog_diag(RC_LOG_SERIOUS, st->st_logger, &d, "%s", "");
 			dbg("received message SIG_%s data did not match computed value",
 			    initiator ? "R" : "I" /*reverse*/);
-			r = STF_FAIL + INVALID_KEY_INFORMATION;
+			r = STF_FAIL_v1N + v1N_INVALID_KEY_INFORMATION;
 		}
 		break;
 	}

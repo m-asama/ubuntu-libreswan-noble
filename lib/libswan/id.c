@@ -90,7 +90,8 @@ err_t atoid(const char *src, struct id *id)
 		}
 		*id = (struct id) {
 			.kind = ID_DER_ASN1_DN,
-			.name = name,
+			.name = HUNK_AS_SHUNK(name),
+			.scratch = name.ptr,
 		};
 		return NULL;
 	}
@@ -142,7 +143,8 @@ err_t atoid(const char *src, struct id *id)
 		}
 		*id = (struct id) {
 			.kind = ID_KEY_ID,
-			.name = name,
+			.name = HUNK_AS_SHUNK(name),
+			.scratch = name.ptr,
 		};
 		return NULL;
 	}
@@ -163,7 +165,8 @@ err_t atoid(const char *src, struct id *id)
 		}
 		*id = (struct id) {
 			.kind = ID_DER_ASN1_DN,
-			.name = name,
+			.name = HUNK_AS_SHUNK(name),
+			.scratch = name.ptr,
 		};
 		return NULL;
 	}
@@ -179,18 +182,22 @@ err_t atoid(const char *src, struct id *id)
 		if (src[len-1] == ']') {
 			len -= 1; /* drop trailing "]" */
 		}
+		chunk_t name = clone_bytes_as_chunk(src, len, "key id");
 		*id = (struct id) {
 			.kind = ID_KEY_ID,
-			.name = clone_bytes_as_chunk(src, len, "key id"),
+			.name = ASN1(name),
+			.scratch = name.ptr,
 		};
 		return NULL;
 	}
 
 	if (*src == '@') {
+		chunk_t name = clone_bytes_as_chunk(src + 1, strlen(src)-1, "fqdn id");
 		*id = (struct id) {
 			.kind = ID_FQDN,
 			/* discard @ */
-			.name = clone_bytes_as_chunk(src + 1, strlen(src)-1, "fqdn id"),
+			.name = ASN1(name),
+			.scratch = name.ptr,
 		};
 		return NULL;
 	}
@@ -199,9 +206,11 @@ err_t atoid(const char *src, struct id *id)
 	 * We leave in @, as per DOI 4.6.2.4 (but DNS wants
 	 * . instead).
 	 */
+	chunk_t name = clone_bytes_as_chunk(src, strlen(src), "DOI 4.6.2.4");
 	*id = (struct id) {
 		.kind = ID_USER_FQDN,
-		.name = clone_bytes_as_chunk(src, strlen(src), "DOI 4.6.2.4"),
+		.name = ASN1(name),
+		.scratch = name.ptr,
 	};
 	return NULL;
 }
@@ -220,11 +229,10 @@ void jam_id_bytes(struct jambuf *buf, const struct id *id, jam_bytes_fn *jam_byt
 		break;
 	case ID_IPV4_ADDR:
 	case ID_IPV6_ADDR:
-		if (address_is_unset(&id->ip_addr) /*short-circuit*/||
-		    address_is_any(id->ip_addr)) {
-			jam(buf, "%%any");
-		} else {
+		if (address_is_specified(id->ip_addr)) {
 			jam_address(buf, &id->ip_addr);
+		} else {
+			jam_string(buf, "%any");
 		}
 		break;
 	case ID_FQDN:
@@ -255,12 +263,14 @@ const char *str_id_bytes(const struct id *id, jam_bytes_fn *jam_bytes, id_buf *d
 	return dst->buf;
 }
 
-struct id clone_id(const struct id *src, const char *name)
+struct id clone_id(const struct id *src, const char *story)
 {
+	chunk_t name = clone_hunk(src->name, story);
 	struct id dst = {
 		.kind = src->kind,
 		.ip_addr = src->ip_addr,
-		.name = clone_hunk(src->name, name),
+		.name = ASN1(name),
+		.scratch = name.ptr,
 	};
 	return dst;
 }
@@ -272,7 +282,7 @@ void free_id_content(struct id *id)
 	case ID_USER_FQDN:
 	case ID_DER_ASN1_DN:
 	case ID_KEY_ID:
-		free_chunk_content(&id->name);
+		pfreeany(id->scratch);
 		break;
 	case ID_FROMCERT:
 	case ID_NONE:
@@ -297,7 +307,7 @@ bool id_is_any(const struct id *a)
 
 	case ID_IPV4_ADDR:
 	case ID_IPV6_ADDR:
-		return (address_is_unset(&a->ip_addr) || address_is_any(a->ip_addr));
+		return (!address_is_specified(a->ip_addr));
 
 	case ID_FQDN:
 	case ID_USER_FQDN:
@@ -344,10 +354,10 @@ bool id_eq(const struct id *a, const struct id *b)
 
 		/* strip trailing dots */
 		size_t al = a->name.len;
-		while (al > 0 && a->name.ptr[al - 1] == '.')
+		while (al > 0 && ((const uint8_t*)a->name.ptr)[al - 1] == '.')
 			al--;
 		size_t bl = b->name.len;
-		while (bl > 0 && b->name.ptr[bl - 1] == '.')
+		while (bl > 0 && ((const uint8_t*)b->name.ptr)[bl - 1] == '.')
 			bl--;
 
 		return (al == bl /* same length */ &&
@@ -356,8 +366,9 @@ bool id_eq(const struct id *a, const struct id *b)
 	}
 
 	case ID_FROMCERT:
-		dbg("same_id() received ID_FROMCERT - unexpected");
-		/* FALLTHROUGH */
+		dbg("%s() received ID_FROMCERT - unexpected", __func__);
+		return same_dn(a->name, b->name);
+
 	case ID_DER_ASN1_DN:
 		return same_dn(a->name, b->name);
 
@@ -417,150 +428,35 @@ bool match_id(const char *prefix, const struct id *a, const struct id *b,
 }
 
 /* count the number of wildcards in an id */
-int id_count_wildcards(const struct id *id)
+bool id_has_wildcards(const struct id *id)
 {
-	int count = 0;
+	bool has_wildcards;
 
 	switch (id->kind) {
 	case ID_NONE:
-		count = MAX_WILDCARDS;
+		has_wildcards = true;
 		break;
+
+#if 0 /* true? */
+	case ID_IPV4_ADDR:
+	case ID_IPV6_ADDR:
+		has_willdcards = !address_is_specified(id->ip_addr);
+		break;
+#endif
+
 	case ID_DER_ASN1_DN:
-		count = dn_count_wildcards(id->name);
+		has_wildcards = dn_has_wildcards(id->name);
 		break;
+
 	default:
+		has_wildcards = false;
 		break;
 	}
 
 	id_buf b;
-	dbg("counting wild cards for %s is %d", str_id(id, &b), count);
+	dbg("id %s has wildcards: %s", str_id(id, &b), bool_str(has_wildcards));
 
-	return count;
-}
-
-static bool match_rdn(const CERTRDN *const rdn_a, const CERTRDN *const rdn_b, bool *const has_wild)
-{
-	if (rdn_a == NULL || rdn_b == NULL)
-		return false;
-
-	int matched = 0;
-	int ava_num = 0;
-
-	CERTAVA *const *avas_b;
-	for (avas_b = rdn_b->avas; *avas_b != NULL; avas_b++) {
-		CERTAVA *const ava_b = *avas_b;
-		const SECOidTag tag_b = CERT_GetAVATag(ava_b);
-
-		ava_num++;
-
-		CERTAVA *const *avas_a;
-		for (avas_a = rdn_a->avas; *avas_a != NULL; avas_a++) {
-			CERTAVA *const ava_a = *avas_a;
-
-			if (CERT_GetAVATag(ava_a) == tag_b) {
-				SECItem *val_b = CERT_DecodeAVAValue(&ava_b->value);
-
-				/* XXX Can CERT_DecodeAVAValue() return NULL? No man page :( */
-				if (val_b != NULL) {
-					if (has_wild != NULL &&
-					    val_b->len == 1 &&
-					    val_b->data[0] == '*') {
-						*has_wild = true;
-						matched++;
-						SECITEM_FreeItem(val_b, PR_TRUE);
-						break;
-					}
-					SECITEM_FreeItem(val_b, PR_TRUE);
-				}
-				if (CERT_CompareAVA(ava_a, ava_b) == SECEqual) {
-					matched++;
-					break;
-				}
-			}
-		}
-	}
-
-	return matched > 0 && matched == ava_num;
-}
-
-/*
- * match an equal number of RDNs, in any order
- * if wildcards != NULL, wildcard matches are enabled
- */
-static bool match_dn_unordered(const char *prefix, const chunk_t a, const chunk_t b, int *const wildcards)
-{
-	dn_buf a_dnbuf = { "", };
-	dn_buf b_dnbuf = { "", };
-
-
-	/*
-	 * Escape the ASN.1 into RFC-1485 (actually RFC-4514 and
-	 * printable ASCII) so that that it is suitable for NSS's
-	 * CERT_AsciiToName().
-	 */
-	const char *abuf = str_dn(a, &a_dnbuf); /* RFC1485 for NSS */
-	const char *bbuf = str_dn(b, &b_dnbuf); /* RFC1485 for NSS */
-
-	/*
-	 * ABUF and BBUF, set by dntoa(), contain an RFC 1485(?)
-	 * encoded string and that can contain UTF-8 (i.e.,
-	 * !isprint()).  Strip that out before logging.
-	 */
-	dbg("%smatching unordered DNs A: '%s' B: '%s'", prefix, abuf, bbuf);
-
-	CERTName *const a_name = CERT_AsciiToName(abuf);
-	CERTName *const b_name = CERT_AsciiToName(bbuf);
-
-	if (a_name == NULL || b_name == NULL) {
-		/* NULL is ignored; see NSS commit 206 */
-		CERT_DestroyName(a_name);
-		CERT_DestroyName(b_name);
-		return false;
-	}
-
-	int rdn_num = 0;
-	int matched = 0;
-	CERTRDN *const *rdns_b;
-	for (rdns_b = b_name->rdns; *rdns_b != NULL; rdns_b++) {
-		CERTRDN *const rdn_b = *rdns_b;
-
-		rdn_num++;
-
-		CERTRDN *const *rdns_a;
-		for (rdns_a = a_name->rdns; *rdns_a != NULL; rdns_a++) {
-			CERTRDN *const rdn_a = *rdns_a;
-			bool has_wild = false;
-
-			if (match_rdn(rdn_a, rdn_b,
-				      wildcards != NULL ? &has_wild : NULL)) {
-				matched++;
-				if (wildcards != NULL && has_wild)
-					(*wildcards)++;
-				break;
-			}
-		}
-	}
-
-	CERT_DestroyName(a_name);
-	CERT_DestroyName(b_name);
-	dbg("%s%s matched: %d, rdn_num: %d, wc %d",
-	    prefix, __func__, matched, rdn_num, wildcards ? *wildcards : 0);
-
-	return matched > 0 && rdn_num > 0 && matched == rdn_num;
-}
-
-bool match_dn_any_order_wild(const char *prefix, chunk_t a, chunk_t b, int *wildcards)
-{
-	bool ret = match_dn(a, b, wildcards);
-
-	if (!ret) {
-		dbg("%s%s: not an exact match, now checking any RDN order with %d wildcards",
-		    prefix, __func__, *wildcards);
-		/* recount wildcards */
-		*wildcards = 0;
-		ret = match_dn_unordered(prefix, a, b, wildcards);
-	}
-	return ret;
+	return has_wildcards;
 }
 
 /*
