@@ -188,6 +188,8 @@ struct impairment impairments[] = {
 	  .how_enum_names = &ikev2_exchange_names),
 	V("unknown-v2-payload-critical", unknown_v2_payload_critical,
 	  "include the unknown payload in the encrypted SK payload"),
+	V("ignore-soft-expire", ignore_soft_expire, "ignore kernel soft expire events"),
+	V("ignore-hard-expire", ignore_hard_expire, "ignore kernel hard expire events"),
 
 	V("force-v2-auth-method", force_v2_auth_method,
 	  "force the use of the specified IKEv2 AUTH method",
@@ -266,12 +268,18 @@ static unsigned parse_biased_unsigned(shunk_t string, const struct impairment *c
 {
 	unsigned bias = cr->how_keywords != NULL ? cr->how_keywords->nr_values : 1;
 	uintmax_t u;
-	err_t err = shunk_to_uintmax(string, NULL, 0/*base*/, &u, UINTMAX_MAX - bias/*ceiling*/);
-	if (err == NULL) {
-		return u + bias;
-	} else {
+	err_t err = shunk_to_uintmax(string, NULL, 0/*base*/, &u);
+	/*
+	 * Since, after bias, value must be non-zero, this acts as an
+	 * error flag.
+	 */
+	if (err != NULL) {
 		return 0;
 	}
+	if (u > UINTMAX_MAX - bias) {
+		return 0; /* i.e., u+bias overflows */
+	}
+	return u + bias;
 }
 
 #define IMPAIR_DISABLE (elemsof(impairments) + 0)

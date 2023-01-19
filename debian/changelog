@@ -1,3 +1,22 @@
+libreswan (4.9-1) unstable; urgency=medium
+
+  [ Daniel Kahn Gillmor ]
+  * New upstream release
+    - upstream fixed LTO (Closes: #1015517)
+  * d/upstream/signing-key.asc: update with better bindings
+  * Standards-Version: bump to 4.6.2 (no changes needed)
+
+  [ Vagrant Cascadian ]
+  * debian/rules: Pass OBJDIR to avoid embedding hostname. (Closes: #1020736)
+
+  [ Daniel Kahn Gillmor ]
+  * refresh patches
+  * d/copyright: remove reference to upstream-deleted BSDKAME code
+  * update lintian overrides
+  * d/copyright: update years to relevant years
+
+ -- Daniel Kahn Gillmor <dkg@fifthhorseman.net>  Thu, 19 Jan 2023 17:41:25 -0500
+
 libreswan (4.7-1) unstable; urgency=medium
 
   * New upstream release

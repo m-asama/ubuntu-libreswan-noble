@@ -100,6 +100,7 @@
 #include "ikev1_peer_id.h"
 #include "lswnss.h"
 #include "ikev1_vendorid.h"
+#include "ikev1_cert.h"
 
 /*
  * Initiate an Oakley Main Mode exchange.
@@ -299,7 +300,7 @@ struct hash_signature v1_sign_hash_RSA(const struct connection *c,
 				       const struct crypt_mac *hash,
 				       struct logger *logger)
 {
-	const struct private_key_stuff *pks = get_local_private_key(c, &pubkey_type_rsa,
+	const struct secret_stuff *pks = get_local_private_key(c, &pubkey_type_rsa,
 								    logger);
 	if (pks == NULL) {
 		llog(RC_LOG_SERIOUS, logger,
@@ -307,14 +308,8 @@ struct hash_signature v1_sign_hash_RSA(const struct connection *c,
 		return (struct hash_signature) { .len = 0, }; /* failure: no key to use */
 	}
 
-	size_t sz = pks->size;
-	struct hash_signature sig;
-	passert(RSA_MIN_OCTETS <= sz &&
-		4 + hash->len < sz &&
-		sz <= sizeof(sig.ptr/*array*/));
-	sig = pubkey_signer_raw_rsa.sign_hash(pks, hash->ptr, hash->len,
-					      &ike_alg_hash_sha1, logger);
-	passert(sig.len == 0 || sz == sig.len);
+	struct hash_signature sig = pubkey_signer_raw_rsa.sign_hash(pks, hash->ptr, hash->len,
+								    &ike_alg_hash_sha1, logger);
 	return sig;
 }
 
@@ -345,8 +340,10 @@ bool ikev1_encrypt_message(pb_stream *pbs, struct state *st)
 		size_t padding = pad_up(enc_len, e->enc_blocksize);
 
 		if (padding != 0) {
-			if (!out_zero(padding, pbs, "encryption padding"))
-				return false;
+			if (!pbs_out_zero(pbs, padding, "encryption padding")) {
+				/* already logged */
+				return false; /*fatal*/
+			}
 
 			enc_len += padding;
 		}
@@ -409,8 +406,10 @@ bool ikev1_close_message(pb_stream *pbs, const struct state *st)
 		    padding);
 	} else {
 		dbg("padding IKEv1 message with %zu bytes", padding);
-		if (!out_zero(padding, pbs, "message padding"))
-			return false;
+		if (!pbs_out_zero(pbs, padding, "message padding")) {
+			/* already logged */
+			return false; /*fatal*/
+		}
 	}
 
 	close_output_pbs(pbs);
@@ -589,7 +588,7 @@ stf_status main_inR1_outI2(struct state *st, struct msg_digest *md)
 	set_nat_traversal(st, md);
 
 	submit_ke_and_nonce(st, st->st_oakley.ta_dh,
-			    main_inR1_outI2_continue, "outI2 KE");
+			    main_inR1_outI2_continue, HERE);
 	return STF_SUSPEND;
 }
 
@@ -647,8 +646,10 @@ static stf_status main_inR1_outI2_continue(struct state *st,
 					&vid_pbs))
 			return STF_INTERNAL_ERROR;
 
-		if (!out_zero(1500 /*MTU?*/, &vid_pbs, "Filler VID"))
+		if (!pbs_out_zero(&vid_pbs, 1500/*MTU?*/, "Filler VID")) {
+			/* already logged */
 			return STF_INTERNAL_ERROR;
+		}
 
 		close_output_pbs(&vid_pbs);
 	}
@@ -700,14 +701,10 @@ stf_status main_inI2_outR2(struct state *st, struct msg_digest *md)
 	/* decode certificate requests */
 	decode_v1_certificate_requests(st, md);
 
-	if (st->st_requested_ca != NULL)
-		st->hidden_variables.st_v1_got_certrequest = true;
-
 	ikev1_natd_init(st, md);
 
 	submit_ke_and_nonce(st, st->st_oakley.ta_dh,
-			    main_inI2_outR2_continue1,
-			    "inI2_outR2 KE");
+			    main_inI2_outR2_continue1, HERE);
 	return STF_SUSPEND;
 }
 
@@ -797,8 +794,11 @@ static stf_status main_inI2_outR2_continue1(struct state *st,
 		if (!ikev1_out_generic(&isakmp_vendor_id_desc, &rbody,
 				       &vid_pbs))
 			return STF_INTERNAL_ERROR;
-		if (!out_zero(1500 /*MTU?*/, &vid_pbs, "Filler VID"))
+		if (!pbs_out_zero(&vid_pbs, 1500/*MTU?*/, "Filler VID")) {
+			/* already logged */
 			return STF_INTERNAL_ERROR;
+		}
+
 		close_output_pbs(&vid_pbs);
 	}
 
@@ -938,20 +938,16 @@ static stf_status main_inR2_outI3_continue(struct state *st,
 
 	/* decode certificate requests */
 	decode_v1_certificate_requests(st, md);
-
-	if (st->st_requested_ca != NULL)
-		st->hidden_variables.st_v1_got_certrequest = true;
+	bool cert_requested = (st->st_v1_requested_ca != NULL);
 
 	/*
 	 * send certificate if we have one and auth is RSA, and we were
 	 * told we can send one if asked, and we were asked, or we were told
 	 * to always send one.
 	 */
-	bool send_cert = (st->st_oakley.auth == OAKLEY_RSA_SIG &&
-			  mycert != NULL &&
-			  ((c->local->config->host.sendcert == CERT_SENDIFASKED &&
-			    st->hidden_variables.st_v1_got_certrequest) ||
-			   c->local->config->host.sendcert == CERT_ALWAYSSEND));
+	bool send_cert = (st->st_oakley.auth == OAKLEY_RSA_SIG && mycert != NULL &&
+			  ((c->local->config->host.sendcert == CERT_SENDIFASKED && cert_requested) ||
+			   (c->local->config->host.sendcert == CERT_ALWAYSSEND)));
 
 	bool send_authcerts = (send_cert &&
 			  c->send_ca != CA_SEND_NONE);
@@ -972,8 +968,7 @@ static stf_status main_inR2_outI3_continue(struct state *st,
 	}
 
 	doi_log_cert_thinking(st->st_oakley.auth, cert_ike_type(mycert),
-			      c->local->config->host.sendcert,
-			      st->hidden_variables.st_v1_got_certrequest,
+			      c->local->config->host.sendcert, cert_requested,
 			      send_cert, send_authcerts);
 
 	/*
@@ -1104,7 +1099,6 @@ static stf_status main_inR2_outI3_continue(struct state *st,
 		} else {
 			/* SIG_I out */
 			struct hash_signature sig;
-			passert(sizeof(sig.ptr/*array*/) >= RSA_MAX_OCTETS);
 			sig = v1_sign_hash_RSA(c, &hash, st->st_logger);
 			if (sig.len == 0) {
 				/* already logged */
@@ -1199,14 +1193,13 @@ stf_status main_inI3_outR3(struct state *st, struct msg_digest *md)
 	/* send certificate if we have one and auth is RSA */
 	const struct cert *mycert = c->local->config->host.cert.nss_cert != NULL ? &c->local->config->host.cert : NULL;
 
-	bool send_cert = (st->st_oakley.auth == OAKLEY_RSA_SIG &&
-			  mycert != NULL &&
-			  ((c->local->config->host.sendcert == CERT_SENDIFASKED &&
-			    st->hidden_variables.st_v1_got_certrequest) ||
-			   c->local->config->host.sendcert == CERT_ALWAYSSEND));
+	pexpect(st->st_clonedfrom == SOS_NOBODY); /* ISAKMP */
+	bool cert_requested = (st->st_v1_requested_ca != NULL);
+	bool send_cert = (st->st_oakley.auth == OAKLEY_RSA_SIG && mycert != NULL &&
+			  ((c->local->config->host.sendcert == CERT_SENDIFASKED && cert_requested) ||
+			   (c->local->config->host.sendcert == CERT_ALWAYSSEND)));
 
-	bool send_authcerts = (send_cert &&
-			  c->send_ca != CA_SEND_NONE);
+	bool send_authcerts = (send_cert && c->send_ca != CA_SEND_NONE);
 
 	/*****
 	 * From here on, if send_authcerts, we are obligated to:
@@ -1224,8 +1217,7 @@ stf_status main_inI3_outR3(struct state *st, struct msg_digest *md)
 	}
 
 	doi_log_cert_thinking(st->st_oakley.auth, cert_ike_type(mycert),
-			      c->local->config->host.sendcert,
-			      st->hidden_variables.st_v1_got_certrequest,
+			      c->local->config->host.sendcert, cert_requested,
 			      send_cert, send_authcerts);
 
 	/*
@@ -1322,7 +1314,6 @@ stf_status main_inI3_outR3(struct state *st, struct msg_digest *md)
 		} else {
 			/* SIG_R out */
 			struct hash_signature sig;
-			passert(sizeof(sig.ptr/*array*/) >= RSA_MAX_OCTETS);
 			sig = v1_sign_hash_RSA(c, &hash, st->st_logger);
 			if (sig.len == 0) {
 				/* already logged */
@@ -1560,16 +1551,16 @@ static void send_v1_notification(struct logger *logger,
 				 uint8_t protoid)
 {
 	pb_stream r_hdr_pbs;
-	monotime_t n = mononow();
+	const monotime_t now = mononow();
 
 	switch (type) {
 	case v1N_PAYLOAD_MALFORMED:
 		/* only send one per second. */
 		/* ??? this depends on monotime_t having a one-second granularity */
-		if (monobefore(last_malformed, n))
+		if (monobefore(last_malformed, now))
 			return;
 
-		last_malformed = n;
+		last_malformed = now;
 
 		/*
 		 * If a state gets too many of these, delete it.
@@ -1849,13 +1840,13 @@ void send_v1_delete(struct state *st)
 		if (st->st_ah.present) {
 			*ns = said_from_address_protocol_spi(st->st_connection->local->host.addr,
 							     &ip_protocol_ah,
-							     st->st_ah.our_spi);
+							     st->st_ah.inbound.spi);
 			ns++;
 		}
 		if (st->st_esp.present) {
 			*ns = said_from_address_protocol_spi(st->st_connection->local->host.addr,
 							     &ip_protocol_esp,
-							     st->st_esp.our_spi);
+							     st->st_esp.inbound.spi);
 			ns++;
 		}
 
