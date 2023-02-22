@@ -1,3 +1,11 @@
+libreswan (4.9-2) unstable; urgency=medium
+
+  * Fix CVE-2023-23009
+    (this is an attempted fix, upstream has not confirmed it yet
+    at https://github.com/libreswan/libreswan/issues/954)
+
+ -- Daniel Kahn Gillmor <dkg@fifthhorseman.net>  Wed, 22 Feb 2023 15:13:07 -0500
+
 libreswan (4.9-1) unstable; urgency=medium
 
   [ Daniel Kahn Gillmor ]
