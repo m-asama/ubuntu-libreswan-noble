@@ -1,3 +1,11 @@
+libreswan (4.10-1) unstable; urgency=medium
+
+  * new upstream version
+    - fixes CVE-2023-23009 (Closes: #1031821)
+    - fixes some IKEv1 overdeletion
+
+ -- Daniel Kahn Gillmor <dkg@fifthhorseman.net>  Fri, 03 Mar 2023 10:04:35 -0500
+
 libreswan (4.9-2) unstable; urgency=medium
 
   * Fix CVE-2023-23009
