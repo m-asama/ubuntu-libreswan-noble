@@ -1,3 +1,13 @@
+libreswan (4.12-1) unstable; urgency=medium
+
+  * New upstream version
+   - fixes CVE-2023-38710
+   - fixes CVE-2023-38711
+   - fixes CVE-2023-38712
+  * Move from libcurl4-nss to libcurl4-gnutls (Closes: #1038912)
+
+ -- Daniel Kahn Gillmor <dkg@fifthhorseman.net>  Thu, 10 Aug 2023 11:15:45 -0400
+
 libreswan (4.11-1) unstable; urgency=medium
 
   * New upstream version

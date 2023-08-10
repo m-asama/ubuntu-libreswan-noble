@@ -211,6 +211,26 @@ struct impairment impairments[] = {
 	A("event-sa-replace", STATE_EVENT_HANDLER, EVENT_SA_REPLACE,
 	  "trigger the replace event", "SA"),
 
+	V("v1_remote_quick_id", v1_remote_quick_id, "set the remote quick ID",
+	  .unsigned_help = "value to set quick id too"),
+
+	V("v1_isakmp_delete_payload", v1_isakmp_delete_payload,
+	  "corrupt outgoing ISAKMP delete payload",
+	  .how_keywords = &impair_emit_keywords),
+
+	V("v1_ipsec_delete_payload", v1_ipsec_delete_payload,
+	  "corrupt outgoing IPsec delete payload",
+	  .how_keywords = &impair_emit_keywords),
+
+#define U(VALUE, HELP, ...) \
+	{ .what = #VALUE, .action = CALL_IMPAIR_UPDATE, .value = &impair.VALUE, .help = HELP, .sizeof_value = sizeof(impair.VALUE), .unsigned_help = "<unsigned>", ##__VA_ARGS__, }
+
+	U(v2_delete_protoid, "corrupt the IKEv2 Delete protocol ID"),
+	U(v2n_rekey_sa_protoid, "corrupt the IKEv2 REKEY CHILD notify protocol ID"),
+	U(v2_proposal_protoid, "corrupt the IKEv2 proposal substructure protocol ID"),
+
+#undef U
+
 #undef V
 #undef A
 
