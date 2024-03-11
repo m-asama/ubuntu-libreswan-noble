@@ -1,0 +1,49 @@
+From: Daniel Kahn Gillmor <dkg@fifthhorseman.net>
+Date: Mon, 11 Mar 2024 17:17:33 -0400
+Subject: fix trivial orthography
+
+---
+ configs/d.ipsec.conf/ipsec-max-bytes.xml | 2 +-
+ programs/pluto/kernel_xfrm.c             | 2 +-
+ testing/libvirt/freebsd/transmogrify.sh  | 2 +-
+ 3 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/configs/d.ipsec.conf/ipsec-max-bytes.xml b/configs/d.ipsec.conf/ipsec-max-bytes.xml
+index 52a8c56..f865205 100644
+--- a/configs/d.ipsec.conf/ipsec-max-bytes.xml
++++ b/configs/d.ipsec.conf/ipsec-max-bytes.xml
+@@ -26,7 +26,7 @@
+       each of these keys: the hard limit which is the total number of
+       bytes that a given key can encrypt, and the soft limit which is
+       the number of bytes that can be encrypted before a renegotiation
+-      of the IPsec SA is initiated.  Normally the renegotation (via
++      of the IPsec SA is initiated.  Normally the renegotiation (via
+       the IKE SA) is completed before the
+       <replaceable>ipsec-max-bytes</replaceable> value is reached.
+     </para>
+diff --git a/programs/pluto/kernel_xfrm.c b/programs/pluto/kernel_xfrm.c
+index cfcfb5a..ce413db 100644
+--- a/programs/pluto/kernel_xfrm.c
++++ b/programs/pluto/kernel_xfrm.c
+@@ -2016,7 +2016,7 @@ static void netlink_kernel_sa_expire(struct nlmsghdr *n, struct logger *logger)
+ 
+ 	if ((ue->hard && impair.ignore_hard_expire) ||
+ 	    (!ue->hard && impair.ignore_soft_expire)) {
+-		dbg("IMPAIR is supress a %s EXPIRE event",
++		dbg("IMPAIR is suppress a %s EXPIRE event",
+ 		    ue->hard ? "hard" : "soft");
+ 	}
+ 
+diff --git a/testing/libvirt/freebsd/transmogrify.sh b/testing/libvirt/freebsd/transmogrify.sh
+index c37a7c0..c848a12 100755
+--- a/testing/libvirt/freebsd/transmogrify.sh
++++ b/testing/libvirt/freebsd/transmogrify.sh
+@@ -30,7 +30,7 @@ mv /tmp/fstab /etc/fstab
+ chsh -s /usr/local/bin/bash root
+ cp -v /pool/${PREFIX}freebsd.bash_profile /root/.bash_profile
+ 
+-# supress motd
++# suppress motd
+ touch /root/.hushlogin
+ 
+ cp -v /pool/${PREFIX}freebsd.rc.conf /etc/rc.conf

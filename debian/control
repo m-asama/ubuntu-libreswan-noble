@@ -30,9 +30,9 @@ Build-Depends:
  libsystemd-dev,
  libunbound-dev (>= 1.6.5~),
  man2html,
- pkg-config,
+ pkgconf,
  po-debconf,
- systemd,
+ systemd-dev,
  xmlto,
 Homepage: https://libreswan.org/
 
