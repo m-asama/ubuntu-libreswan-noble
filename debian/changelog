@@ -1,3 +1,10 @@
+libreswan (4.14-1) unstable; urgency=medium
+
+  * New upstream release (Closes: #1066059)
+    - fixes CVE-2024-2357
+
+ -- Daniel Kahn Gillmor <dkg@fifthhorseman.net>  Mon, 11 Mar 2024 22:01:21 -0400
+
 libreswan (4.12-3) unstable; urgency=medium
 
   * build-depend on systemd-dev, not systemd (Closes: #1060534)
