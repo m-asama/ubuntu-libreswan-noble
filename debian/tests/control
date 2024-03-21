@@ -1,5 +1,5 @@
 Tests: opportunistic
-Restrictions: needs-root, isolation-machine, needs-internet
+Restrictions: needs-root, isolation-machine, needs-internet, skippable
 Depends:
  dnsutils,
  iputils-ping,
@@ -14,7 +14,7 @@ Depends:
  @,
 
 Tests: cavp
-Restrictions: needs-internet, allow-stderr
+Restrictions: needs-internet, allow-stderr, skippable
 Depends:
  bzip2,
  ca-certificates,

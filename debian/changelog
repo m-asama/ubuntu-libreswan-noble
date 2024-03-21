@@ -1,3 +1,14 @@
+libreswan (4.14-1ubuntu1) noble; urgency=medium
+
+  * Merge with Debian; remaining changes:
+    - d/tests/control: make opportunistic and cavp skippable if builder
+      doesn't have access to internet.
+    - d/tests/opportunistic: if ping or wget fails then exit 77 to skip
+      the test.
+    - d/tests/cavp: if wget fails then exit 77 to skip the test.
+
+ -- Matthias Klose <doko@ubuntu.com>  Fri, 22 Mar 2024 00:55:36 +0100
+
 libreswan (4.14-1) unstable; urgency=medium
 
   * New upstream release (Closes: #1066059)
@@ -19,6 +30,17 @@ libreswan (4.12-2) unstable; urgency=medium
 
  -- Daniel Kahn Gillmor <dkg@fifthhorseman.net>  Mon, 11 Mar 2024 17:19:53 -0400
 
+libreswan (4.12-1ubuntu1) noble; urgency=medium
+
+  * Merge from Debian unstable, remaining changes:
+    - d/tests/control: make opportunistic and cavp skippable if builder
+      doesn't have access to internet.
+    - d/tests/opportunistic: if ping or wget fails then exit 77 to skip
+      the test.
+    - d/tests/cavp: if wget fails then exit 77 to skip the test.
+
+ -- Steve Langasek <steve.langasek@ubuntu.com>  Sun, 19 Nov 2023 21:17:27 -0800
+
 libreswan (4.12-1) unstable; urgency=medium
 
   * New upstream version
@@ -29,12 +51,34 @@ libreswan (4.12-1) unstable; urgency=medium
 
  -- Daniel Kahn Gillmor <dkg@fifthhorseman.net>  Thu, 10 Aug 2023 11:15:45 -0400
 
+libreswan (4.11-1ubuntu1) mantic; urgency=low
+
+  * Merge from Debian unstable. Remaining changes:
+    - d/tests/control: make opportunistic and cavp skippable if builder
+      doesn't have access to internet.
+    - d/tests/opportunistic: if ping or wget fails then exit 77 to skip
+      the test.
+    - d/tests/cavp: if wget fails then exit 77 to skip the test.
+
+ -- Steve Langasek <steve.langasek@ubuntu.com>  Fri, 16 Jun 2023 00:02:12 -0700
+
 libreswan (4.11-1) unstable; urgency=medium
 
   * New upstream version
     - fixes CVE-2023-30570 (Closes: #1035542)
 
  -- Daniel Kahn Gillmor <dkg@fifthhorseman.net>  Fri, 02 Jun 2023 17:53:00 -0400
+
+libreswan (4.10-2ubuntu1) mantic; urgency=low
+
+  * Merge from Debian unstable. Remaining changes:
+    - d/tests/control: make opportunistic and cavp skippable if builder
+      doesn't have access to internet.
+    - d/tests/opportunistic: if ping or wget fails then exit 77 to skip
+      the test.
+    - d/tests/cavp: if wget fails then exit 77 to skip the test.
+
+ -- Steve Langasek <steve.langasek@ubuntu.com>  Tue, 02 May 2023 12:42:03 +0200
 
 libreswan (4.10-2) unstable; urgency=medium
 
@@ -58,6 +102,17 @@ libreswan (4.9-2) unstable; urgency=medium
 
  -- Daniel Kahn Gillmor <dkg@fifthhorseman.net>  Wed, 22 Feb 2023 15:13:07 -0500
 
+libreswan (4.9-1ubuntu1) lunar; urgency=low
+
+  * Merge from Debian unstable. Remaining changes:
+    - d/tests/control: make opportunistic and cavp skippable if builder
+      doesn't have access to internet.
+    - d/tests/opportunistic: if ping or wget fails then exit 77 to skip
+      the test.
+    - d/tests/cavp: if wget fails then exit 77 to skip the test.
+
+ -- Steve Langasek <steve.langasek@ubuntu.com>  Tue, 24 Jan 2023 21:33:45 -0800
+
 libreswan (4.9-1) unstable; urgency=medium
 
   [ Daniel Kahn Gillmor ]
@@ -76,6 +131,28 @@ libreswan (4.9-1) unstable; urgency=medium
   * d/copyright: update years to relevant years
 
  -- Daniel Kahn Gillmor <dkg@fifthhorseman.net>  Thu, 19 Jan 2023 17:41:25 -0500
+
+libreswan (4.7-1ubuntu2) lunar; urgency=medium
+
+  * No-change rebuild against libldap-2
+
+ -- Steve Langasek <steve.langasek@ubuntu.com>  Thu, 15 Dec 2022 19:50:52 +0000
+
+libreswan (4.7-1ubuntu1) kinetic; urgency=low
+
+  * Merge from Debian unstable. Remaining changes:
+    - d/tests/control: make opportunistic and cavp skippable if builder
+      doesn't have access to internet.
+    - d/tests/opportunistic: if ping or wget fails then exit 77 to skip
+      the test.
+    - d/tests/cavp: if wget fails then exit 77 to skip the test.
+  * Dropped changes, superseded upstream:
+    - d/patches/fix-libselinux3.1-deprecated.patch: this fixes current
+      ftbfs with libselinux3.1.
+    - d/patches/fix-ftbfs-s390x.patch: fix maybe-uninitialized
+      warning/error.
+
+ -- Steve Langasek <steve.langasek@ubuntu.com>  Fri, 07 Oct 2022 22:28:57 -0700
 
 libreswan (4.7-1) unstable; urgency=medium
 
@@ -173,6 +250,39 @@ libreswan (4.1-1) unstable; urgency=medium
   * avoid shipping accidental backup files
 
  -- Daniel Kahn Gillmor <dkg@fifthhorseman.net>  Tue, 12 Jan 2021 09:24:42 -0500
+
+libreswan (3.32-3ubuntu3) impish; urgency=medium
+
+  * No-change rebuild due to OpenLDAP soname bump.
+
+ -- Sergio Durigan Junior <sergio.durigan@canonical.com>  Mon, 21 Jun 2021 17:53:28 -0400
+
+libreswan (3.32-3ubuntu2) groovy; urgency=medium
+
+  * d/tests/opportunistic and d/tests/cavp: fix how it exit 77 to skip
+    the test in case of ping, wget, dig failures.
+
+ -- Eduardo Barretto <eduardo.barretto@canonical.com>  Mon, 24 Aug 2020 16:37:54 -0300
+
+libreswan (3.32-3ubuntu1) groovy; urgency=medium
+
+  * d/tests/control: make opportunistic and cavp skippable if builder
+    doesn't have access to internet.
+  * d/tests/opportunistic: if ping or wget fails then exit 77 to skip
+    the test.
+  * d/tests/cavp: if wget fails then exit 77 to skip the test.
+  * d/patches/fix-libselinux3.1-deprecated.patch: this fixes current
+    ftbfs with libselinux3.1.
+  * d/patches/fix-ftbfs-s390x.patch: fix maybe-uninitialized
+    warning/error.
+
+ -- Eduardo Barretto <eduardo.barretto@canonical.com>  Fri, 21 Aug 2020 12:00:11 -0300
+
+libreswan (3.32-3build1) groovy; urgency=medium
+
+  * No-change rebuild against libldns3.
+
+ -- Logan Rosen <logan@ubuntu.com>  Tue, 30 Jun 2020 19:40:37 -0400
 
 libreswan (3.32-3) unstable; urgency=medium
 
@@ -506,3 +616,4 @@ libreswan (3.18-1) experimental; urgency=low
   * Initial upload to debian experimental (Closes: #773459)
 
  -- Daniel Kahn Gillmor <dkg@fifthhorseman.net>  Sun, 19 Jun 2016 23:39:14 -0400
+
