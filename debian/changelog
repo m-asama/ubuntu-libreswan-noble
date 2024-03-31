@@ -1,3 +1,9 @@
+libreswan (4.14-1ubuntu2) noble; urgency=medium
+
+  * No-change rebuild for CVE-2024-3094
+
+ -- Steve Langasek <steve.langasek@ubuntu.com>  Sun, 31 Mar 2024 19:34:08 +0000
+
 libreswan (4.14-1ubuntu1) noble; urgency=medium
 
   * Merge with Debian; remaining changes:
