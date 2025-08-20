@@ -36,6 +36,8 @@
 # include <netinet/in.h> 	/* for IP_RECVERR */
 #endif
 
+#include <netinet/udp.h>
+
 #include "lsw_socket.h"
 
 #include "defs.h"
@@ -298,6 +300,15 @@ struct iface_endpoint *bind_iface_endpoint(struct iface_dev *ifd,
 		BIND_ERROR("setsockopt(SOL_SOCKET, SO_REUSEADDR)");
 		close(fd);
 		return NULL;
+	}
+
+	if (port.hport == NAT_IKE_UDP_PORT) {
+		int udp_gro = 1;
+		if (setsockopt(fd, SOL_UDP, UDP_GRO, &udp_gro, sizeof(int)) < 0) {
+			BIND_ERROR("setsockopt(SOL_UDP, UDP_GRO)");
+			close(fd);
+			return NULL;
+		}
 	}
 
 #ifdef SO_PRIORITY
